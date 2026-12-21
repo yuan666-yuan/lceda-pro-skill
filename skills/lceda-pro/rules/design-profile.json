@@ -1,0 +1,582 @@
+{
+  "version": 3,
+  "name": "jlc-2layer-senior-default",
+  "description": "嘉立创 2 层板资深 PCB 工程师默认调教档（v3.3 避坑与可制造性强化版）：1oz 铜、IPC-2152 载流校核、模块化紧凑布局、排针顺位解缠、阻容成排对齐与丝印规整；AI 手工布线强化顶层主导（>=80%）、底层完整 GND 参考面（跳线<=220mil）、焊盘正交中心扇出、总线河道伴行、严控过孔预算（晶振 0 孔、单网<=2 孔）、高速 3W 防串扰与 0 跨槽回流、SMD 地焊盘就近下地孔防孤岛。",
+  "units": "mil",
+  "board": {
+    "copperLayers": 2,
+    "baseCopperOz": 1,
+    "edgeClearanceMil": 40,
+    "traceEdgeClearanceMil": 12
+  },
+  "netPatterns": {
+    "ground": [
+      "^GND",
+      "^AGND$",
+      "^DGND$",
+      "^PGND$",
+      "^GNDA$",
+      "^GNDD$",
+      "^SGND$",
+      "^CGND$",
+      "^FGND$",
+      "^0V$",
+      "^VSS"
+    ],
+    "power": [
+      "^VCC",
+      "^VDD",
+      "^VBAT",
+      "^VIN",
+      "^VBUS",
+      "^\\+?3V3",
+      "^\\+?5V",
+      "^\\+?12V",
+      "^\\+?24V",
+      "^\\+?1V8",
+      "^\\+?2V5",
+      "^PWR",
+      "^AVDD",
+      "^DVDD",
+      "^PVDD",
+      "^VDDA",
+      "^VDDD",
+      "^VREF",
+      "^VSYS",
+      "^VOUT",
+      "^VCORE"
+    ],
+    "highCurrent": [
+      "^MOTOR",
+      "^VCHG",
+      "^BAT_?P",
+      "^VDRV",
+      "^COIL",
+      "^HEATER"
+    ],
+    "switching": [
+      "^SW\\d*$",
+      "^LX\\d*$",
+      "^PH\\d*$",
+      "^PHASE",
+      "^BUCK_?SW",
+      "^BOOST_?SW",
+      "^DCDC_?SW",
+      "^BOOT\\d*$",
+      "^BST\\d*$"
+    ],
+    "analogSensitive": [
+      "^FB\\d*$",
+      "^VFB",
+      "^VSENSE",
+      "^COMP\\d*$",
+      "^ADC",
+      "^AIN",
+      "^MIC",
+      "^AUDIO",
+      "^NTC",
+      "^IREF"
+    ],
+    "highSpeed": [
+      "^CLK",
+      "CLK$",
+      "^XTAL",
+      "^OSC",
+      "^HSE",
+      "^LSE",
+      "^MCLK",
+      "^BCLK",
+      "^USB_?D[+-]?[PNM]?$",
+      "^D[+-]$",
+      "^MISO",
+      "MISO$",
+      "^MOSI",
+      "MOSI$",
+      "^SCK",
+      "SCK$",
+      "^SCLK",
+      "SCLK$",
+      "^QSPI",
+      "^SDIO",
+      "^SDMMC",
+      "^ETH_",
+      "^RMII_",
+      "^RGMII_",
+      "^MIPI",
+      "^CSI_",
+      "^DSI_",
+      "^HDMI",
+      "^DDR",
+      "^SWDIO",
+      "SWDIO$",
+      "^SWCLK",
+      "SWCLK$",
+      "^JTAG",
+      "^(JTCK|JTMS|JTDI|JTDO|JTRST)$",
+      "^CAN_?[HL]$",
+      "^CAN[HL]$",
+      "^RS485"
+    ],
+    "diffPairs": [
+      [
+        "USB_DP",
+        "USB_DM"
+      ]
+    ],
+    "autoDetectDiffPairs": true,
+    "analogGround": [
+      "^AGND",
+      "^GNDA",
+      "^ANALOG_?GND",
+      "^GND_?ANALOG"
+    ],
+    "digitalGround": [
+      "^DGND",
+      "^GNDD",
+      "^DIGITAL_?GND",
+      "^GND_?DIG"
+    ]
+  },
+  "widthMil": {
+    "signal": 6,
+    "power": 16,
+    "ground": 16,
+    "highCurrent": 24,
+    "switching": 24,
+    "highSpeed": 8,
+    "analogSensitive": 8,
+    "diffPair": 6,
+    "neckMin": 5
+  },
+  "clearanceMil": {
+    "signal": 6,
+    "pad": 6,
+    "highCurrent": 8,
+    "highSpeed": 8,
+    "diffGap": 6,
+    "diffGuard": 18,
+    "holeToHole": 10,
+    "edge": 15,
+    "min1oz": 4,
+    "min2oz": 6.3
+  },
+  "via": {
+    "signal": {
+      "hole": 12,
+      "diameter": 20
+    },
+    "power": {
+      "hole": 16,
+      "diameter": 28
+    },
+    "highCurrent": {
+      "hole": 20,
+      "diameter": 36
+    },
+    "switching": {
+      "hole": 16,
+      "diameter": 28
+    },
+    "highSpeed": {
+      "hole": 12,
+      "diameter": 20
+    },
+    "groundStitch": {
+      "hole": 12,
+      "diameter": 20,
+      "viaType": 0,
+      "gndPadVia": true,
+      "gndPadViaMaxDistMil": 55,
+      "spacing": 140,
+      "gridSpacing": 260,
+      "edgeInsetMil": 40,
+      "returnViaRadiusMil": 35,
+      "returnViaMaxDistMil": 65,
+      "clearanceMil": 12,
+      "holeToHoleMil": 12,
+      "maxVias": 90
+    }
+  },
+  "placement": {
+    "gridMil": 10,
+    "componentClearanceMil": 20,
+    "icCourtyardExtraMil": 35,
+    "gndCorridorExtraMil": 15,
+    "edgeClearanceMil": 40,
+    "iterations": 180,
+    "restarts": 8,
+    "seed": 12345,
+    "legalizeMaxIterations": 3000,
+    "legalizeSearchStepMil": 20,
+    "allowRotation": true,
+    "allowConnectorRotation": true,
+    "allowIcRotation": false,
+    "uniformPassiveOrientation": true,
+    "orientGndPadOutward": true,
+    "crossingPenaltyMil": 45,
+    "compactPullWeight": 0.18,
+    "targetDensityRange": [
+      0.2,
+      0.5
+    ],
+    "alignPolishMil": 25,
+    "bankAlignToleranceMil": 35,
+    "bankUniformPitch": true,
+    "regulatorPatterns": [
+      "^U\\d",
+      "^VR\\d",
+      "^LDO",
+      "^DCDC"
+    ],
+    "ledPatterns": [
+      "^LED\\d*",
+      "^D\\d+"
+    ],
+    "switchPatterns": [
+      "^SW\\d",
+      "^KEY\\d*",
+      "^BTN\\d*",
+      "^K\\d+"
+    ],
+    "passivePairWeight": 3.2,
+    "regulatorClusterWeight": 3.6,
+    "netWeights": {
+      "signal": 1,
+      "power": 0.15,
+      "ground": 0,
+      "highSpeed": 2.5,
+      "highCurrent": 0.5,
+      "switching": 3.5,
+      "analogSensitive": 1.8
+    },
+    "connectorPatterns": [
+      "^J\\d",
+      "^USB",
+      "^CON",
+      "^CN",
+      "^HDR",
+      "^P\\d",
+      "^DC\\d",
+      "^SW\\d"
+    ],
+    "fixedPatterns": [
+      "^MH\\d",
+      "^H\\d",
+      "^TP\\d"
+    ],
+    "icPatterns": [
+      "^U\\d",
+      "^IC\\d",
+      "^Q\\d"
+    ],
+    "decouplingPatterns": [
+      "^C\\d"
+    ],
+    "decouplingWeight": 4.5,
+    "decouplingMaxDistanceMil": 100,
+    "crystalPatterns": [
+      "^Y\\d",
+      "^X\\d",
+      "^XTAL"
+    ],
+    "crystalWeight": 5,
+    "loadCapWeight": 5,
+    "crystalMaxDistanceMil": 150,
+    "crystalLoadCapMaxDistanceMil": 120,
+    "esdPatterns": [
+      "^TVS\\d*",
+      "^ESD\\d*",
+      "^D\\d+",
+      "^Z\\d+"
+    ],
+    "esdWeight": 4.5,
+    "inductorPatterns": [
+      "^L\\d",
+      "^T\\d"
+    ],
+    "centerMainIC": true,
+    "edgeHugConnectors": true,
+    "connectorEdgeMarginMil": 0,
+    "antennaPatterns": [
+      "^ANT",
+      "^U_ANT",
+      "^AE\\d",
+      "^RF_?ANT",
+      "^WIFI_?ANT",
+      "^BT_?ANT"
+    ],
+    "edgeHugAntennas": true,
+    "antennaEdgeMarginMil": 0,
+    "antennaKeepawayMil": 120,
+    "silkscreen": {
+      "autoTidy": true,
+      "hideValueOnSilk": true,
+      "allowedOrientations": [
+        0,
+        90
+      ],
+      "passiveFontSizeMil": 32,
+      "passiveLineWidthMil": 5,
+      "icFontSizeMil": 40,
+      "icLineWidthMil": 6,
+      "minFontSizeMil": 28,
+      "minLineWidthMil": 4.5,
+      "padClearanceMil": 6,
+      "bodyGapMil": 8
+    }
+  },
+  "routing": {
+    "forbidAcute": true,
+    "forbidRightAngle": false,
+    "simplifyCollinear": true,
+    "primaryLayer": 1,
+    "bottomMaxJumperMil": 220,
+    "maxBottomRatio2Layer": 0.25,
+    "minPadExitMil": 12,
+    "maxDetourRatio": 1.85,
+    "maxStairTurns": 4,
+    "crystalMaxVias": 0,
+    "highSpeedMaxVias": 2,
+    "signalMaxViasPerNet": 2,
+    "maxAvgViasPerSignalNet": 1.5,
+    "highSpeedSpacingFactor": 3,
+    "crosstalkParallelMinMil": 80,
+    "busRiverMaxBundle": 5,
+    "gndPourChannelMinMil": 24,
+    "layerDirections": {
+      "1": "H",
+      "2": "V"
+    },
+    "routeMode": "no-ground",
+    "pourNets": [
+      "GND"
+    ],
+    "ignoreNets": [
+      "GND",
+      "AGND",
+      "PGND",
+      "DGND",
+      "GNDA",
+      "GNDD"
+    ],
+    "autoConfirm": false
+  },
+  "pour": {
+    "enabled": true,
+    "layers": {
+      "top": [
+        "GND"
+      ],
+      "bottom": [
+        "GND"
+      ]
+    },
+    "fillMethod": "solid",
+    "preserveSilos": false,
+    "pourPriority": 0,
+    "lineWidthMil": 8,
+    "insetMil": 12,
+    "keepout": {
+      "refreshSkillKeepouts": true,
+      "excludePads": true,
+      "categories": {
+        "antenna": {
+          "patterns": [
+            "^ANT",
+            "^U_ANT",
+            "^AE\\d",
+            "^RF_?ANT",
+            "^WIFI_?ANT",
+            "^BT_?ANT"
+          ],
+          "layers": "all",
+          "mountingRuleTypes": [
+            2,
+            5,
+            6,
+            7,
+            8
+          ],
+          "otherRuleTypes": [
+            2,
+            5,
+            6,
+            7,
+            8
+          ],
+          "marginMil": 80,
+          "excludePads": true
+        },
+        "crystal": {
+          "patterns": [
+            "^Y\\d",
+            "^X\\d",
+            "^XTAL"
+          ],
+          "layers": [
+            "top",
+            "bottom"
+          ],
+          "mountingRuleTypes": [
+            5
+          ],
+          "otherRuleTypes": [
+            5
+          ],
+          "marginMil": 15,
+          "excludePads": true
+        },
+        "inductor": {
+          "patterns": [
+            "^L\\d",
+            "^T\\d"
+          ],
+          "layers": [
+            "top",
+            "bottom"
+          ],
+          "mountingRuleTypes": [
+            5,
+            7
+          ],
+          "otherRuleTypes": [
+            5
+          ],
+          "marginMil": 15,
+          "excludePads": true
+        },
+        "mountingHole": {
+          "patterns": [
+            "^MH\\d",
+            "^H\\d"
+          ],
+          "layers": [
+            "top",
+            "bottom"
+          ],
+          "mountingRuleTypes": [
+            5,
+            7
+          ],
+          "otherRuleTypes": [
+            5,
+            7
+          ],
+          "marginMil": 35,
+          "excludePads": true
+        }
+      },
+      "componentPatterns": [
+        "^ANT",
+        "^Y\\d",
+        "^X\\d",
+        "^RF_?ANT",
+        "^U_ANT",
+        "^AE\\d",
+        "^L\\d",
+        "^T\\d"
+      ],
+      "marginMil": 20,
+      "ruleTypes": [
+        5,
+        7
+      ],
+      "layers": [
+        "top",
+        "bottom"
+      ]
+    }
+  },
+  "review": {
+    "checks": [
+      "acuteAngle",
+      "rightAngle",
+      "traceWidth",
+      "traceClearance",
+      "ratline",
+      "decoupling",
+      "crystal",
+      "keepout",
+      "antenna",
+      "highSpeed",
+      "diffPair",
+      "returnVia",
+      "pour",
+      "stitching",
+      "viaOnPad",
+      "viaSize",
+      "annularRing",
+      "copperEdge",
+      "overlap",
+      "short",
+      "bounds",
+      "spaceUtilization",
+      "placementAlignment",
+      "gndPadAccess",
+      "silkscreen",
+      "viaBudget",
+      "groundSlot",
+      "padExit",
+      "routeNeatness",
+      "crosstalk3W",
+      "analogGround",
+      "busLength",
+      "diffPairHighSpeed",
+      "clockNet",
+      "capBody",
+      "parallelSpacing",
+      "weakJunction",
+      "danglingStub"
+    ],
+    "failOn": [
+      "acuteAngle",
+      "ratline",
+      "short",
+      "traceWidth",
+      "keepout",
+      "annularRing"
+    ],
+    "maxFindings": 80,
+    "minViaHoleMil": 6,
+    "minViaDiameterMil": 12,
+    "minAnnularRingMil": 4,
+    "minTraceWidth1ozMil": 4,
+    "minTraceWidth2ozMil": 6.3,
+    "minClearance1ozMil": 4,
+    "minClearance2ozMil": 6.3,
+    "traceEdgeClearanceMil": 12,
+    "allowConnectorOverhangMil": 200,
+    "highSpeedMaxVias": 2,
+    "returnViaMaxDistMil": 80,
+    "diffPairMaxSkewMil": 50,
+    "antennaMaxEdgeDistanceMil": 250,
+    "antennaComponentClearanceMil": 100,
+    "crystalLoadCapMaxDistanceMil": 120,
+    "minBoardDensityRatio": 0.16,
+    "maxBoardDensityRatio": 0.56,
+    "minPassiveAlignmentRatio": 0.55,
+    "gndEscapeClearanceMil": 14,
+    "silkMinFontSizeMil": 28,
+    "silkMinLineWidthMil": 4.5,
+    "silkPadClearanceMil": 4,
+    "crystalMaxVias": 0,
+    "signalMaxViasPerNet": 2,
+    "maxAvgViasPerSignalNet": 1.5,
+    "bottomMaxJumperMil": 220,
+    "maxBottomRatio2Layer": 0.25,
+    "maxDetourRatio": 1.85,
+    "highSpeedSpacingFactor": 3,
+    "crosstalkParallelMinMil": 80,
+    "crystalTraceMaxLengthMil": 400,
+    "highSpeedBusMaxDeltaMil": 200,
+    "highSpeedDiffPairMaxSkewMil": 20,
+    "highSpeedViaLengthMil": 20,
+    "highSpeedClockMaxLengthMil": 4000,
+    "highSpeedClockMaxVias": 2,
+    "highSpeedClockSpacingFactor": 3,
+    "parallelSpacingFactor": 3,
+    "parallelSpacingMinMil": 80,
+    "neckDownMinMil": 6,
+    "neckDownMaxLenMil": 60
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "_comment": "抄画示例：分压器 + 2 颗去耦电容。C25744=0402 10k 电阻，C14663=0603 100nF 电容。explicit 坐标沿用本机 P3 实机自动布局结果（1170x825 图页，y 向上）。",
+  "components": [
+    { "designator": "R1", "library": "C25744", "value": "10k", "x": 100, "y": 740 },
+    { "designator": "R2", "library": "C25744", "value": "10k", "x": 220, "y": 740 },
+    { "designator": "C1", "library": "C14663", "value": "100nF", "x": 420, "y": 740 },
+    { "designator": "C2", "library": "C14663", "value": "100nF", "x": 620, "y": 740 }
+  ],
+  "nets": [
+    { "net": "VCC_3V3", "pins": ["R1.1", "C1.1", "C2.1"] },
+    { "net": "SIG", "pins": ["R1.2", "R2.1"] },
+    { "net": "GND", "pins": ["R2.2", "C1.2", "C2.2"] }
+  ]
+}

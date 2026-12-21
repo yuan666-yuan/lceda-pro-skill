@@ -1,0 +1,1651 @@
+{
+  "skill": "lceda-pro",
+  "version": "5.5.0",
+  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.5.0 全通用提速与质量增强版）：含批量器件引脚探测（sch_probe_parts）、看图草稿校验与抄画（带模糊引脚提示）、PCB 快照与铜厚探测、分区布局（zones）与合法化、AI 显式手工落线与实心铜皮（pcb_route 支持 fills[]/thermalVias/onlyMissing/suggestedFix 偏移建议与异网间距硬拦截；禁用 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST）、严格求解器（viaClearanceStrict 默认 true + guidedRoutes 关键网骨架引导 + autoNeckDown 细脚渐缩 + autoBatch 自动分批裁剪）、38 项审板（含 weakJunction 同网弱接头与 danglingStub 残尾）、精确单地网防旁路缝合与铺铜、官方 DRC、生产三件套，以及 9 个零依赖离线 Node 工具；工具总数 28。",
+  "transport": {
+    "cli": "lceda-pro",
+    "sessionCommand": "lceda-pro open --path <project> --headless",
+    "invokeCommand": "lceda-pro invoke --session <sessionId> --code-file <script> --args <json> --timeout <ms>",
+    "closeCommand": "lceda-pro session close --session <sessionId> --destroy",
+    "successEnvelope": {
+      "ok": true,
+      "value": "{tool result}",
+      "logs": [],
+      "durationMs": 0
+    },
+    "failureEnvelope": {
+      "ok": false,
+      "error": {
+        "code": "string",
+        "message": "string"
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "create_project",
+      "script": "scripts/js/create_project.js",
+      "description": "新建工程，并自动成对创建原理图 + PCB（通过 createBoard）。返回工程 UUID、Board、原理图/图页 UUID、PCB UUID。",
+      "canvasRequired": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "工程友好名称（必填，唯一）"
+          },
+          "projectName": {
+            "type": "string",
+            "description": "工程链接名，仅 a-zA-Z0-9-；省略自动生成"
+          },
+          "description": {
+            "type": "string",
+            "description": "工程描述"
+          },
+          "fileFormat": {
+            "type": "string",
+            "enum": [
+              "eprj3",
+              "eprj2"
+            ],
+            "default": "eprj3",
+            "description": "工程格式；仅离线/半离线模式生效"
+          },
+          "schematicPages": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1,
+            "description": "原理图图页数量"
+          },
+          "createPcb": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否创建关联 PCB"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "additionalProperties": false
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "add_component",
+      "script": "scripts/js/add_component.js",
+      "description": "在原理图放置元件（Source API，不需要打开图页）：按器件名或立创C编号查库，设位号/Value/业务参数，返回图元 ID 与回读结果。",
+      "canvasRequired": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "designator": {
+            "type": "string",
+            "description": "位号，如 R1 / C12 / U3"
+          },
+          "library": {
+            "type": "string",
+            "description": "器件名称（模糊搜索）或立创 C 编号，如 C25744"
+          },
+          "libraryUuid": {
+            "type": "string",
+            "description": "指定库 UUID；省略时按全库搜索"
+          },
+          "value": {
+            "type": "string",
+            "description": "Value 参数，如 10k / 100nF"
+          },
+          "params": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "其他业务属性键值对，如 {\"Footprint\":\"R0603\"}"
+          },
+          "x": {
+            "type": "number",
+            "description": "锚点 X，原理图单位 0.01inch；省略按 300 起自动网格"
+          },
+          "y": {
+            "type": "number",
+            "description": "锚点 Y，原理图单位 0.01inch；省略按 300 起自动网格"
+          },
+          "rotation": {
+            "type": "number",
+            "default": 0,
+            "description": "旋转角度（度）"
+          },
+          "mirror": {
+            "type": "boolean",
+            "default": false,
+            "description": "是否镜像"
+          },
+          "subPartName": {
+            "type": "string",
+            "description": "多子部件器件时指定"
+          },
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称；省略取第一个 Board"
+          },
+          "page": {
+            "type": "string",
+            "description": "指定图页名称；省略取该原理图第一页"
+          }
+        },
+        "required": [
+          "designator",
+          "library"
+        ],
+        "additionalProperties": false
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "sch_probe_parts",
+      "script": "scripts/js/sch_probe_parts.js",
+      "description": "通用器件与引脚批量只读探测工具：并发查询任意立创 C 编号/关键词，一次返回真实 UUID、封装、排序后的全部引脚号/精确引脚名（可选坐标与出线边），相同料号自动去重，彻底消除 sch_from_spec 盲猜引脚试错。",
+      "canvasRequired": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "parts": {
+            "type": "array",
+            "description": "候选器件列表（字符串或 {query, designator, libraryUuid, subPartName} 对象）"
+          },
+          "concurrency": {
+            "type": "integer",
+            "default": 6,
+            "minimum": 1,
+            "maximum": 12
+          },
+          "includePinCoords": {
+            "type": "boolean",
+            "default": false
+          },
+          "maxCandidates": {
+            "type": "integer",
+            "default": 2
+          }
+        },
+        "required": [
+          "parts"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "wire_schematic",
+      "script": "scripts/js/wire_schematic.js",
+      "description": "按两枚引脚的实际连接点坐标画水平/垂直折线并指定网络（Source API），支持自定义折点。",
+      "canvasRequired": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "net": {
+            "type": "string",
+            "description": "网络名称，如 VCC_3V3 / GND / SIG_A"
+          },
+          "from": {
+            "type": "object",
+            "properties": {
+              "designator": {
+                "type": "string"
+              },
+              "pin": {
+                "type": "string"
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false,
+            "description": "起点引脚；designator+pin，或直接给 x/y 显式坐标（几何接口不可用时的旁路）"
+          },
+          "to": {
+            "type": "object",
+            "properties": {
+              "designator": {
+                "type": "string"
+              },
+              "pin": {
+                "type": "string"
+              },
+              "x": {
+                "type": "number"
+              },
+              "y": {
+                "type": "number"
+              }
+            },
+            "additionalProperties": false,
+            "description": "终点引脚；designator+pin，或直接给 x/y 显式坐标"
+          },
+          "waypoints": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "number"
+              },
+              "minItems": 2,
+              "maxItems": 2
+            },
+            "description": "中间折点 [[x,y],...]（原理图单位）"
+          },
+          "route": {
+            "type": "string",
+            "enum": [
+              "h-first",
+              "v-first"
+            ],
+            "default": "h-first",
+            "description": "无折点时的 L 型走法"
+          },
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称"
+          },
+          "page": {
+            "type": "string",
+            "description": "指定图页名称"
+          }
+        },
+        "required": [
+          "net",
+          "from",
+          "to"
+        ],
+        "additionalProperties": false
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "sch_from_spec",
+      "script": "scripts/js/sch_from_spec.js",
+      "description": "按「器件清单 + 网络表」JSON 抄画原理图：查库放置器件、可自动布局、按 hybrid/wires/labels 自动导线或网络标签；电源/地默认用真正的 GND/VCC 网络符号（powerFlags:false 可退回标签），并用 sch_Netlist 逐引脚核对。只做复刻，不做电路设计；默认失败回滚。业务 ok=true 时仍必须检查 data.verification.netlist.ok。",
+      "canvasRequired": false,
+      "opensDocument": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "spec": {
+            "type": [
+              "object",
+              "string"
+            ],
+            "description": "spec 对象或 JSON 字符串，与 specFile 二选一。结构：{components:[...],nets:[...]}；详见 references/schematic-copy.md"
+          },
+          "specFile": {
+            "type": "string",
+            "description": "spec JSON 文件绝对路径（需要客户端允许脚本读文件）；与 spec 二选一，spec 优先"
+          },
+          "board": {
+            "type": "string",
+            "description": "Board 名称；省略取第一个 Board"
+          },
+          "page": {
+            "type": "string",
+            "description": "图页名称，如 P2；省略取该原理图第一页"
+          },
+          "layout": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "explicit"
+            ],
+            "description": "省略：全部器件有 x/y 则 explicit，否则 auto"
+          },
+          "wireMode": {
+            "type": "string",
+            "enum": [
+              "hybrid",
+              "wires",
+              "labels"
+            ],
+            "default": "hybrid"
+          },
+          "labelThreshold": {
+            "type": "integer",
+            "minimum": 2,
+            "default": 4
+          },
+          "wireNets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "labelNets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "options": {
+            "type": "object",
+            "properties": {
+              "pageBounds": {
+                "type": "object",
+                "properties": {
+                  "minX": {
+                    "type": "number"
+                  },
+                  "minY": {
+                    "type": "number"
+                  },
+                  "maxX": {
+                    "type": "number"
+                  },
+                  "maxY": {
+                    "type": "number"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "snap": {
+                "type": "boolean",
+                "default": true
+              },
+              "grid": {
+                "type": "number",
+                "default": 10
+              },
+              "margin": {
+                "type": "number",
+                "default": 40
+              },
+              "gapX": {
+                "type": "number",
+                "default": 80
+              },
+              "gapY": {
+                "type": "number",
+                "default": 100
+              },
+              "clusterGapX": {
+                "type": "number",
+                "default": 160
+              },
+              "clusterGapY": {
+                "type": "number",
+                "default": 160
+              },
+              "stubLengths": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "default": [
+                  20,
+                  40,
+                  60
+                ]
+              },
+              "verifyNetlist": {
+                "type": "boolean",
+                "default": true
+              },
+              "verifyTimeoutMs": {
+                "type": "integer",
+                "minimum": 3000,
+                "default": 30000
+              }
+            },
+            "additionalProperties": false
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json（netPatterns/pageBounds 等）"
+          },
+          "rollbackOnFailure": {
+            "type": "boolean",
+            "default": true
+          },
+          "powerFlags": {
+            "type": "boolean",
+            "default": true,
+            "description": "GND/VCC 等电源/地网络用真正的网络符号（POWER/GROUND/ANALOG_GROUND/PROTECT_GROUND）；false 退回短引线+网络标签"
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "spec"
+            ]
+          },
+          {
+            "required": [
+              "specFile"
+            ]
+          }
+        ],
+        "additionalProperties": false
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "sync_to_pcb",
+      "script": "scripts/js/sync_to_pcb.js",
+      "description": "打开并激活 PCB，把原理图变更导入 PCB（pcb_Document.importChanges force=true），保存并回读器件与网络。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称；省略取第一个"
+          },
+          "pcb": {
+            "type": "string",
+            "description": "指定 PCB 名称；省略取 Board 关联 PCB"
+          },
+          "force": {
+            "type": "boolean",
+            "default": true,
+            "description": "无头同步必须 true"
+          },
+          "save": {
+            "type": "boolean",
+            "default": true,
+            "description": "导入后保存 PCB"
+          },
+          "verify": {
+            "type": "boolean",
+            "default": true,
+            "description": "回读器件/网络核对"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "run_drc",
+      "script": "scripts/js/run_drc.js",
+      "description": "运行原理图 DRC（sch_Drc.check 详细模式）与/或 PCB DRC（pcb_Drc.checkDetailed），返回分类计数与违规明细。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "target": {
+            "type": "string",
+            "enum": [
+              "schematic",
+              "pcb",
+              "both"
+            ],
+            "default": "both"
+          },
+          "strict": {
+            "type": "boolean",
+            "default": true,
+            "description": "严格模式（warning 也计入不通过）"
+          },
+          "maxItems": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200,
+            "default": 50,
+            "description": "每个目标最多返回的违规明细条数"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "export_gerber",
+      "script": "scripts/js/export_gerber.js",
+      "description": "打开并激活 PCB，导出 Gerber（zips）到指定绝对目录，落盘后存在性校验。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "outputDir": {
+            "type": "string",
+            "description": "绝对输出目录，如 C:/work/out（不存在会自动创建）"
+          },
+          "fileName": {
+            "type": "string",
+            "default": "Gerber",
+            "description": "输出文件名前缀"
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "mm",
+              "inch"
+            ],
+            "default": "mm"
+          },
+          "colorSilkscreen": {
+            "type": "boolean",
+            "default": false,
+            "description": "是否导出嘉立创彩色丝印文件"
+          },
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称"
+          }
+        },
+        "required": [
+          "outputDir"
+        ],
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "export_bom",
+      "script": "scripts/js/export_bom.js",
+      "description": "导出 BOM（xlsx/csv）到指定绝对目录并校验落盘。默认从原理图导出，失败时回退 PCB 制造数据。",
+      "canvasRequired": false,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "outputDir": {
+            "type": "string",
+            "description": "绝对输出目录"
+          },
+          "fileName": {
+            "type": "string",
+            "default": "BOM",
+            "description": "输出文件名前缀"
+          },
+          "fileType": {
+            "type": "string",
+            "enum": [
+              "xlsx",
+              "csv"
+            ],
+            "default": "xlsx"
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "schematic",
+              "pcb"
+            ],
+            "default": "schematic"
+          },
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称"
+          }
+        },
+        "required": [
+          "outputDir"
+        ],
+        "additionalProperties": false
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "pcb_inspect",
+      "script": "scripts/js/pcb_inspect.js",
+      "description": "只读 PCB 快照：器件/焊盘/网络/飞线/板框/层/叠层铜厚/铺铜/过孔/走线统计；含 boardSpec（尺寸/铜层数/叠层/铜厚，供板子规格自检）。布局布线前的事实底稿。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "includePins": {
+            "type": "boolean",
+            "default": true
+          },
+          "includeComponents": {
+            "type": "boolean",
+            "default": true
+          },
+          "maxRatlines": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 20000,
+            "default": 5000
+          },
+          "maxRatNets": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 20
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_place",
+      "script": "scripts/js/pcb_place.js",
+      "description": "基于电气原理与量产美学的 PCB 布局引擎（v3.2，不调用官方 autoLayout）：五大功能簇绑定（真去耦贴 IC 电源脚且 GND 朝外、晶振+对称负载电容、ESD 贴连接器、LDO/DCDC 电源簇靠近入口、LED+电阻/按键+RC 成对伴随）、排针/接插件平行贴边与 0/90/180/270° 总线顺位旋转解缠（联立优化 HPWL 与飞线交叉数 crossings）、阻容成排成列对齐（Bank Alignment）与统一朝向、板面空间利用率紧凑聚拢与防孤岛扇出走廊、丝印位号自动避焊盘与 0°/90° 规范化（pcb_PrimitiveAttribute）、纯几何合法化与 PLACEMENT_NOT_LEGAL 质量关卡。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "fixed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "禁止移动的位号"
+          },
+          "only": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "只移动这些位号"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          },
+          "save": {
+            "type": "boolean",
+            "default": true
+          },
+          "maxItems": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 200
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json 的任意叶子；完整结构见该文件。lceda-run.ps1 默认注入默认档；-ProfileFile 换档，-NoProfile 关闭。"
+          },
+          "allowRotation": {
+            "type": "boolean",
+            "description": "允许非锁定阻容感 0/90/180/270° 旋转解缠（默认跟 profile）"
+          },
+          "allowIcRotation": {
+            "type": "boolean",
+            "description": "允许 IC 旋转（默认 false 以维持 Pin 1 方向一致）"
+          },
+          "allowConnectorRotation": {
+            "type": "boolean",
+            "description": "允许未锁定排针/接插件 0/90/180/270° 顺位翻转以解开总线飞线交叉（默认 true）"
+          },
+          "tidySilkscreen": {
+            "type": "boolean",
+            "description": "布局后自动规整位号丝印：避让裸露焊盘、隐藏冗长 Value、统一 0°/90° 阅读方向并消除归属歧义（默认 true）"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_route_plan",
+      "script": "scripts/js/pcb_route_plan.js",
+      "description": "布线前只读规划器（v3.2，每次手工布线前必跑）：输出 7 类网络分类与建议线宽/过孔、IPC-2152 载流、工程 DRC 硬下限（board.planRules）；返回增强版 routeContext（含 pads、padExits 矩形 SMD 焊盘正交中心扇出点、busGroups 成组总线河道排序与留缝建议、decouplingOrder 电源先经去耦焊盘顺序、viaBudget 晶振0孔与全板过孔预算、groundStrategy 2层底层完整地策略、ratlines/lines/vias）。禁用自动布线。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "Board 名称；省略取第一个 Board"
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json；本工具的 netPatterns/widthMil/via/placement/pour.keepout/review 分类与检查阈值都会用到"
+          },
+          "routeMode": {
+            "type": "string",
+            "enum": [
+              "no-ground",
+              "signals",
+              "all"
+            ],
+            "default": "no-ground",
+            "description": "与 pcb_route 保持一致：no-ground 跳过地；signals 只走信号；ignoreNets/pourNets 始终排除"
+          },
+          "routingNets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "只计划这些网络（与 pcb_route 同义）"
+          },
+          "ignoreNets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "includeGeometry": {
+            "type": "boolean",
+            "default": true,
+            "description": "false 时不展开 routeContext.pads/ratlines/lines/vias（省输出）；默认 true"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_diffpair",
+      "script": "scripts/js/pcb_diffpair.js",
+      "description": "按 profile.netPatterns.diffPairs（或显式 pairs）在 PCB DRC 中创建差分对定义；只创建缺失的差分对，已有同网络对跳过，同名不同网络记为冲突且不覆盖；不改走线。为 pcb_route / pcb_review 的差分对检查提供 DRC 定义。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "pairs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "p": {
+                  "type": "string"
+                },
+                "n": {
+                  "type": "string"
+                },
+                "positiveNet": {
+                  "type": "string"
+                },
+                "negativeNet": {
+                  "type": "string"
+                }
+              },
+              "additionalProperties": true
+            },
+            "description": "显式差分对列表；{name?, p/positiveNet, n/negativeNet}。省略时用 profile.netPatterns.diffPairs"
+          },
+          "create": {
+            "type": "boolean",
+            "default": true,
+            "description": "false 时只检查不创建"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          },
+          "save": {
+            "type": "boolean",
+            "default": true
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json"
+          },
+          "autoDetect": {
+            "type": "boolean",
+            "description": "启用基于命名规范的自动差分对发现（默认跟 profile.netPatterns.autoDetectDiffPairs）"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_route",
+      "script": "scripts/js/pcb_route.js",
+      "description": "AI 手工走线落线器（禁用自动布线，v5.3）：只执行显式 routes/vias，dryRun 与落线前均自动校验异网线-线/线-焊盘/线-过孔/过孔-铜/孔-孔间距与短路（有违规默认返回 CLEARANCE_VIOLATION 拒绝通过），并执行 7 项美学/SI 预检；支持 clearExisting 作用域清理与并发引脚读取提速。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "routes": {
+            "type": "array",
+            "description": "AI 显式指定的走线路径（mil 坐标）。每项是一层上的一条 45° 折线；跨层用 vias 汇接。",
+            "items": {
+              "type": "object",
+              "required": [
+                "net",
+                "layer",
+                "points"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "net": {
+                  "type": "string"
+                },
+                "layer": {
+                  "type": "integer",
+                  "description": "启用铜层 ID（1=顶层、2=底层…）"
+                },
+                "widthMil": {
+                  "type": "number",
+                  "description": "线宽 mil；省略取 profile 分类值；低于工程/工艺下限会抬高"
+                },
+                "points": {
+                  "type": "array",
+                  "minItems": 2,
+                  "items": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 2,
+                    "items": {
+                      "type": "number"
+                    }
+                  }
+                },
+                "vias": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "x": {
+                        "type": "number"
+                      },
+                      "y": {
+                        "type": "number"
+                      },
+                      "holeMil": {
+                        "type": "number"
+                      },
+                      "diameterMil": {
+                        "type": "number"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "vias": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "net",
+                "x",
+                "y"
+              ],
+              "additionalProperties": true,
+              "properties": {
+                "net": {
+                  "type": "string"
+                },
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "holeMil": {
+                  "type": "number"
+                },
+                "diameterMil": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false,
+            "description": "true=只做几何/规则校验，不写回、不需要确认"
+          },
+          "confirmed": {
+            "type": "boolean",
+            "default": false,
+            "description": "用户已确认手工走线方案，允许写回；false 且非 dryRun 时返回 NEED_CONFIRMATION"
+          },
+          "autoConfirm": {
+            "type": "boolean",
+            "default": false,
+            "description": "用户明确授权自动确认（只有用户明确授权时才能用）"
+          },
+          "allowRightAngle": {
+            "type": "boolean",
+            "default": false
+          },
+          "allowAnyAngle": {
+            "type": "boolean",
+            "default": false,
+            "description": "默认 false，只接受水平/垂直/45°线段；true 允许任意角度，但锐角仍被拒绝"
+          },
+          "simplifyCollinear": {
+            "type": "boolean",
+            "default": true,
+            "description": "自动合并同一直线上的冗余中间折点（默认 true）"
+          },
+          "strictQuality": {
+            "type": "boolean",
+            "default": false,
+            "description": "true 时若检出 padExit/stairStep/detour/bottomJumper/viaBudget/slotCrossing/crosstalk3W 任一美学或回流缺陷则直接拒绝落线（返回 ROUTE_QUALITY_REJECTED）"
+          },
+          "save": {
+            "type": "boolean",
+            "default": true
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json（用于网类默认线宽/过孔/下限）。lceda-run.ps1 默认注入。"
+          },
+          "checkClearance": {
+            "type": "boolean",
+            "default": true,
+            "description": "是否执行异网间距/短路拦截（默认 true）"
+          },
+          "minClearanceMil": {
+            "type": "number",
+            "description": "异网最小铜距 mil（默认按板厚/oz 下限）"
+          },
+          "allowClearanceViolation": {
+            "type": "boolean",
+            "default": false,
+            "description": "显式放行间距违规（慎用，默认 false）"
+          },
+          "clearExisting": {
+            "type": "boolean",
+            "default": false,
+            "description": "落线前按作用域原子删除旧走线与旧过孔"
+          },
+          "clearNets": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "配合 clearExisting 限定清理网络清单"
+          },
+          "viaType": {
+            "type": "integer",
+            "default": 0,
+            "description": "过孔类型（0=通孔 THROUGH）"
+          }
+        }
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_route_solve",
+      "script": "scripts/js/pcb_route_solve.js",
+      "canvasRequired": false,
+      "description": "本 skill 自研离线确定性布线求解器（v5.3，非嘉立创官方自动布线，纯 Node）：TypedArray+二叉堆 A* + 走廊优先 + 层感知启发式（默认 heuristicWeight=1.25）+ 默认 viaClearanceStrict=true（0 过孔间距违规）+ rip-up 与面向目标侧剥洋葱重排 + busGroups 高速等长/差分对。关键网默认拒绝标记 manualRequired；结果须经 pcb_route dryRun 异网间距门禁与人工确认落线。",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "routeContext": {
+            "type": "object",
+            "description": "pcb_route_plan 的 routeContext（建议按批次瘦身）：pads/ratlines/lines/vias/boardBox/keepouts/padExits，单位 mil"
+          },
+          "nets": {
+            "type": "array",
+            "description": "待布普通信号网 [{net,widthMil?,from?,to?}]；或用 netNames 字符串数组",
+            "items": {
+              "type": "object"
+            }
+          },
+          "netNames": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "options": {
+            "type": "object",
+            "description": "gridMil(默认5)/clearanceMil(默认6)/layers/viaPenaltyMil(180)/turnPenaltyMil(25)/bottomCostFactor(1.6)/nearObstaclePenaltyMil(3)/maxExpansions(500000)/heuristicWeight(默认1.25)/corridorFirst(默认true)/corridorMarginMil(240)/viaClearanceStrict(默认true)/ripUp(默认true)/ripUpDetourRatio(1.8)/ripUpRounds(6)/ripUpMaxBlockers(4)/allowCritical(默认false)/allowBusGroup(默认false)/busGroups"
+          }
+        }
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "pcb_pour",
+      "script": "scripts/js/pcb_pour.js",
+      "description": "铺铜与分级 EMC 禁布（v3.0）：天线全层净空、晶振保底面/内层完整地、电感安装层禁线禁铜、安装孔退铜；默认刷新旧 KEEPOUT_*；内电层单网优先匹配；20H 板边退让。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "all",
+              "pour",
+              "keepout",
+              "rebuild"
+            ],
+            "default": "all"
+          },
+          "layers": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "description": "覆盖 profile.pour.layers，如 {\"top\":[\"GND\"],\"bottom\":[\"GND\"]}"
+          },
+          "fillMethod": {
+            "type": "string",
+            "enum": [
+              "solid",
+              "45grid",
+              "90grid"
+            ],
+            "default": "solid"
+          },
+          "preserveSilos": {
+            "type": "boolean",
+            "default": false
+          },
+          "pourPriority": {
+            "type": "number",
+            "default": 0
+          },
+          "lineWidthMil": {
+            "type": "number",
+            "default": 8
+          },
+          "insetMil": {
+            "type": "number",
+            "default": 0
+          },
+          "rebuild": {
+            "type": "boolean",
+            "default": true
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          },
+          "save": {
+            "type": "boolean",
+            "default": true
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json 的任意叶子；完整结构见该文件。lceda-run.ps1 默认注入默认档；-ProfileFile 换档，-NoProfile 关闭。"
+          },
+          "refreshSkillKeepouts": {
+            "type": "boolean",
+            "default": true,
+            "description": "重建前自动清理旧 KEEPOUT_* 区域（绝不碰用户自定义区域）"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_review",
+      "script": "scripts/js/pcb_review.js",
+      "description": "38 项资深 SI/PI/EMC/DFM 与几何体检（含圆弧/ARC 折线/焊盘铺铜、v3.7 高速总线 3 项、v4.0 capBody/parallelSpacing、v5.4 weakJunction 同网弱接头与 danglingStub 残尾/重复线）；不能替代官方 run_drc。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "acuteAngle",
+                "rightAngle",
+                "traceWidth",
+                "traceClearance",
+                "ratline",
+                "decoupling",
+                "crystal",
+                "keepout",
+                "antenna",
+                "highSpeed",
+                "diffPair",
+                "returnVia",
+                "pour",
+                "stitching",
+                "viaOnPad",
+                "viaSize",
+                "annularRing",
+                "copperEdge",
+                "overlap",
+                "short",
+                "bounds",
+                "spaceUtilization",
+                "placementAlignment",
+                "gndPadAccess",
+                "silkscreen",
+                "viaBudget",
+                "groundSlot",
+                "padExit",
+                "routeNeatness",
+                "crosstalk3W",
+                "analogGround",
+                "busLength",
+                "diffPairHighSpeed",
+                "clockNet",
+                "capBody",
+                "parallelSpacing"
+              ]
+            },
+            "description": "默认 profile.review.checks 全部"
+          },
+          "layers": {
+            "type": "object",
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "description": "覆盖 profile.pour.layers 供铺铜检查"
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile.json 的任意叶子；完整结构见该文件。lceda-run.ps1 默认注入默认档；-ProfileFile 换档，-NoProfile 关闭。"
+          },
+          "highSpeed": {
+            "type": "object",
+            "description": "v3.7 高速总线检查配置：{busGroups:[{id,nets,maxDeltaMil?200,viaLengthMil?20}], diffPairs:[{name,pNet,nNet,maxSkewMil?20,pitchMil?,spacingToleranceMil?2,spacingJumpMil?5,maxSpacingJumps?0}], clockNets:[{net,maxLengthMil?4000,maxVias?2,spacingFactor?3}], options?:{viaLengthMil?20,...}}。不传 = 原 31 项行为完全不变。阈值/字段的默认值见 references/batch-routing.md 与 VERSION-HISTORY.md。"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_rules",
+      "script": "scripts/js/pcb_rules.js",
+      "description": "将按 profile 分类的网络类（GND/POWER/HIGH_CURRENT/SWITCHING/HIGH_SPEED/ANALOG）及可选等长组增量同步到 PCB 官方 DRC（只增不删，幂等安全）。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称"
+          },
+          "classPrefix": {
+            "type": "string",
+            "default": "SKILL_",
+            "description": "自动生成网络类名前缀"
+          },
+          "netClasses": {
+            "type": "object",
+            "description": "自定义网络类映射 { className: [net1, net2] }；省略时按 profile 自动分类"
+          },
+          "equalLengthGroups": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "nets": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              },
+              "required": [
+                "name",
+                "nets"
+              ]
+            },
+            "description": "可选等长网络组定义"
+          },
+          "includeRuleConfig": {
+            "type": "boolean",
+            "default": false,
+            "description": "是否附带 getCurrentRuleConfiguration() 快照"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          },
+          "save": {
+            "type": "boolean",
+            "default": true
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile*.json"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_stitch",
+      "script": "scripts/js/pcb_stitch.js",
+      "description": "自动化 GND 缝合地孔（默认 viaType=0 THROUGH，跳过 THT 焊盘，矩形焊盘与 hole2Hole 避障；v5.4 严格按精确单地网名缝合，其余地网按异网避障，防止跨地混缝旁路防反接/采样/隔离边界）。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称"
+          },
+          "net": {
+            "type": "string",
+            "description": "目标地网络名；省略自动匹配 GND"
+          },
+          "modes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "gndPadVia",
+                "returnVia",
+                "perimeter",
+                "grid"
+              ]
+            },
+            "default": [
+              "gndPadVia",
+              "returnVia",
+              "perimeter",
+              "grid"
+            ],
+            "description": "启用的缝合模式"
+          },
+          "holeMil": {
+            "type": "number",
+            "description": "孔径 mil（默认跟 profile.via.groundStitch.hole）"
+          },
+          "diameterMil": {
+            "type": "number",
+            "description": "外径 mil（默认跟 profile.via.groundStitch.diameter）"
+          },
+          "spacingMil": {
+            "type": "number",
+            "description": "板边围栏间距 mil"
+          },
+          "gridSpacingMil": {
+            "type": "number",
+            "description": "内部网格间距 mil"
+          },
+          "edgeInsetMil": {
+            "type": "number",
+            "description": "板边内缩距离 mil"
+          },
+          "clearanceMil": {
+            "type": "number",
+            "description": "避障安全间距 mil"
+          },
+          "maxVias": {
+            "type": "number",
+            "default": 200,
+            "description": "单次最大打孔数上限"
+          },
+          "rebuildPour": {
+            "type": "boolean",
+            "default": true,
+            "description": "打完后自动重算覆铜"
+          },
+          "dryRun": {
+            "type": "boolean",
+            "default": false
+          },
+          "save": {
+            "type": "boolean",
+            "default": true
+          },
+          "profile": {
+            "type": "object",
+            "description": "局部覆盖 rules/design-profile*.json"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "export_pnp",
+      "script": "scripts/js/export_pnp.js",
+      "description": "导出嘉立创 SMT 贴片坐标文件（Pick and Place / CPL，支持 csv/xlsx、mm/mil）并落盘核验，与 export_gerber/export_bom 构成完整生产三件套。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "required": [
+          "outputDir"
+        ],
+        "properties": {
+          "outputDir": {
+            "type": "string",
+            "description": "绝对输出目录路径"
+          },
+          "fileName": {
+            "type": "string",
+            "default": "PickAndPlace",
+            "description": "输出文件名（不含扩展名）"
+          },
+          "fileType": {
+            "type": "string",
+            "enum": [
+              "csv",
+              "xlsx"
+            ],
+            "default": "csv",
+            "description": "文件格式"
+          },
+          "unit": {
+            "type": "string",
+            "enum": [
+              "mm",
+              "mil"
+            ],
+            "default": "mm",
+            "description": "坐标单位"
+          },
+          "board": {
+            "type": "string",
+            "description": "指定 Board 名称"
+          }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "inspect_to_inventory",
+      "script": "scripts/js/inspect_to_inventory.js",
+      "canvasRequired": false,
+      "description": "v5.1 零依赖纯 Node 数据桥接：将 pcb_route_plan 或 pcb_inspect 的 JSON 输出（mil）转换为内嵌 yyy Python 工具链可直接消费的标准 mm 格式（snapshot / place / inventory）。",
+      "cli": "node scripts/js/inspect_to_inventory.js <input.json> [--format snapshot|place|inventory] [--output out.json] [--edge-band-mm 2.5]",
+      "args": {
+        "input": {
+          "type": "string",
+          "required": true,
+          "description": "pcb_route_plan 或 pcb_inspect 输出的 JSON 文件路径"
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "snapshot",
+            "place",
+            "inventory"
+          ],
+          "default": "snapshot"
+        },
+        "output": {
+          "type": "string",
+          "description": "输出 JSON 文件路径（省略则打印到 stdout）"
+        },
+        "edgeBandMm": {
+          "type": "number",
+          "default": 2.5,
+          "description": "仅 format=place 时使用的板边带宽度（mm）"
+        }
+      },
+      "runtime": "node-offline"
+    },
+    {
+      "name": "pcb_calc",
+      "script": "scripts/js/pcb_calc.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "零依赖 Node 离线工程计算器（IPC-2221 线宽/载流、过孔载流、IPC-2141 微带/带状线单端与差分阻抗、IPC-2221B 电气间距、延迟、热过孔、λ/20 缝合孔、20H、过孔电感、PDN 目标阻抗、电源路径评级，共 14 项命令）。",
+      "cli": "node scripts/js/pcb_calc.js <width|current|table|via|z0|zdiff|spacing|delay|thermal|viafence|inset|viaind|pdn|path> [args...]",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "args": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "highspeed_check",
+      "script": "scripts/js/highspeed_check.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "零依赖 Node 高速总线离线检查器（busLength 总线等长、diffPairHighSpeed 差分对内差/平均间距/间距突变、clockNet 时钟长度/过孔/3W 间距），同时内嵌供 pcb_review 调用。",
+      "cli": "node scripts/js/highspeed_check.js <input.json>",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "segments": {
+            "type": "array"
+          },
+          "vias": {
+            "type": "array"
+          },
+          "busGroups": {
+            "type": "array"
+          },
+          "diffPairs": {
+            "type": "array"
+          },
+          "clockNets": {
+            "type": "array"
+          },
+          "options": {
+            "type": "object"
+          }
+        }
+      }
+    },
+    {
+      "name": "skill_doctor",
+      "script": "scripts/js/skill_doctor.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "v5.3 零依赖 Node 环境与工具链体检：检测 Node.js、lceda-pro CLI、Python 真实可用性（识别 Windows 应用商店占位程序）、shapely/pypdf 可选依赖及 tools.json/skill.yaml 清单一致性。",
+      "cli": "node scripts/js/skill_doctor.js [--text] [--live]",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "type": "boolean",
+            "default": false
+          },
+          "live": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      }
+    },
+    {
+      "name": "pcb_route_gate",
+      "script": "scripts/js/pcb_route_gate.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "v5.3 零依赖 Node 离线走线门禁（移植自 pcb_route_gate.py / pcb_spacing.py）：RT-13 斜线长度/占比统计、零长段/非 45° 段/超细线宽硬拦截、同层异网 3W 平行间距初筛。",
+      "cli": "node scripts/js/pcb_route_gate.js <routes-or-snapshot.json> [--report-mm 2.0] [--spacing-factor 3] [--min-parallel-mil 80]",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "routes": {
+            "type": "array"
+          },
+          "lines": {
+            "type": "array"
+          },
+          "reportMm": {
+            "type": "number",
+            "default": 2
+          },
+          "spacingFactor": {
+            "type": "number",
+            "default": 3
+          }
+        }
+      }
+    },
+    {
+      "name": "pcb_delivery_check",
+      "script": "scripts/js/pcb_delivery_check.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "v5.4 零依赖 Node 离线交付验收：飞线清零、IPC-2221 功率最窄段、开尔文采样、泪滴覆盖、BOM/CPL/原生应装/DNP 四方集合对账，并自动计算导出目录逐文件 SHA-256 生成 delivery-manifest.json。",
+      "cli": "node scripts/js/pcb_delivery_check.js <snapshot.json> [--export-dir path]",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "powerSpecs": {
+            "type": "array"
+          },
+          "kelvinPairs": {
+            "type": "array"
+          },
+          "exportDir": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "spec_draft_validate",
+      "script": "scripts/js/spec_draft_validate.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "v5.3 看参考图抄画原理图 spec 草稿校验器：校验位号重复/引脚冲突/未定义器件/易错 C 编号（如 C1523），若存在任何读图不确定项（uncertain）强制返回 UNCERTAIN_ITEMS_REMAINING 拦截，确认清零后可输出干净 spec 给 sch_from_spec。",
+      "cli": "node scripts/js/spec_draft_validate.js <draft-spec.json> [--clean-out clean-spec.json]",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "components": {
+            "type": "array"
+          },
+          "nets": {
+            "type": "array"
+          },
+          "uncertain": {
+            "type": "array"
+          }
+        }
+      }
+    },
+    {
+      "name": "pcb_junction_audit",
+      "script": "scripts/js/pcb_junction_audit.js",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "description": "v5.4 零依赖 Node 同网接头与残尾离线审计（独立于官方 DRC）：筛查同网同层线-线/线-焊盘/线-过孔边缘擦边细颈弱接头（支持旋转矩形/圆/椭圆焊盘与局部连通图排除附带重叠）、整板悬空残尾、完全重合回头线及疑似孤立信号过孔。",
+      "cli": "node scripts/js/pcb_junction_audit.js <input.json> [--output report.json]",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": true,
+        "properties": {
+          "units": {
+            "type": "string",
+            "enum": [
+              "mil",
+              "mm"
+            ]
+          },
+          "lines": {
+            "type": "array"
+          },
+          "pads": {
+            "type": "array"
+          },
+          "vias": {
+            "type": "array"
+          },
+          "objects": {
+            "type": "array"
+          }
+        }
+      }
+    }
+  ],
+  "errorContract": {
+    "cliEnvelope": "顶层 ok=false 表示桥接/会话/脚本层失败，读 error.code/message",
+    "businessEnvelope": "value.ok=false 表示业务操作未达成，读 code/message；value.project 为操作后工程状态",
+    "exitCodes": {
+      "0": "成功",
+      "2": "CLI 层失败",
+      "3": "业务层失败"
+    },
+    "codes": [
+      "NO_PROJECT",
+      "NO_BOARD",
+      "NO_SCHEMATIC",
+      "NO_PCB",
+      "DEVICE_NOT_FOUND",
+      "PIN_NOT_FOUND",
+      "INVALID_ROUTE",
+      "CREATE_FAILED",
+      "OPEN_DOC_FAILED",
+      "CANVAS_API_UNAVAILABLE",
+      "IMPORT_FAILED",
+      "EXPORT_FAILED",
+      "SAVE_FAILED",
+      "SOURCE_ERROR",
+      "EXECUTION_ERROR",
+      "INVALID_PARAM",
+      "INVALID_SPEC",
+      "UNKNOWN_COMPONENT",
+      "PIN_CONFLICT",
+      "MISSING_POSITION",
+      "SPEC_READ_FAILED",
+      "READBACK_FAILED",
+      "POUR_DISABLED",
+      "NO_COMPONENTS",
+      "NO_MOVABLE_COMPONENTS",
+      "NO_BOARD_OUTLINE",
+      "NOT_FOUND",
+      "INVALID_ARGS",
+      "PROFILE_NOT_FOUND",
+      "PROFILE_INVALID",
+      "NEED_CONFIRMATION",
+      "API_UNAVAILABLE",
+      "NO_GROUND_NET",
+      "MANUAL_ROUTING_REQUIRED",
+      "UNKNOWN_NET",
+      "INVALID_LAYER",
+      "PLACEMENT_NOT_LEGAL",
+      "ROUTE_QUALITY_REJECTED"
+    ]
+  },
+  "profiles": {
+    "default": "rules/design-profile.json",
+    "fourLayer": "rules/design-profile-4layer.json",
+    "tuning": "rules/tuning.md",
+    "note": "pcb_place / pcb_route_plan / pcb_rules / pcb_diffpair / pcb_route / pcb_pour / pcb_stitch / pcb_review / sch_from_spec 接受 args.profile；lceda-run.ps1 默认注入 design-profile.json，lceda-pcb-e2e.ps1 根据实际铜层数自动选择 2/4 层档。"
+  }
+}

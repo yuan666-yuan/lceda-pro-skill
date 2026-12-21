@@ -1,0 +1,504 @@
+# DeepSeek Harness Skill 配置
+# 安装：把整个 lceda-pro/ 目录放到 C:\Users\<你>\.agents\skills\lceda-pro\
+# DSH 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
+name: lceda-pro
+version: 5.5.0
+description: >-
+  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.5.0 全通用提速与质量增强版）：
+  禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 sch_probe_parts 批量引脚探测、
+  lceda-run 落盘摘要、zones 分区布局、guidedRoutes 关键网骨架引导、autoBatch 自动分批裁剪、
+  autoNeckDown 细脚渐缩、fills[] 实心铜皮+散热过孔阵列、onlyMissing 增量补线与 suggestedFix 偏移建议。
+  含 28 个零依赖工具（19 画布/Source API 工具 + 9 离线 Node 工具），38 项审板、多地防旁路保护与四方对账+SHA-256 交付清单。
+entry: SKILL.md
+toolsFile: tools.json
+
+profiles:
+  default: rules/design-profile.json
+  fourLayer: rules/design-profile-4layer.json
+  tuning: rules/tuning.md
+  note: "pcb_place/pcb_route_plan/pcb_rules/pcb_diffpair/pcb_route/pcb_pour/pcb_stitch/pcb_review/sch_from_spec 接受 args.profile；lceda-run.ps1 默认注入默认档，lceda-pcb-e2e.ps1 自动按铜层数选 2/4 层档。"
+
+runtime:
+  platform: windows
+  executable: lceda-pro
+  minVersion: "4.1.70"
+  transport: local-bridge
+  sessionModel: one-editor-window-one-session
+
+preconditions:
+  - id: client-running
+    check: "lceda-pro doctor"
+    expect: "ok=true && value.connected=true"
+  - id: run-mode
+    check: "lceda-pro mode query"
+    expect: "OFFLINE 或 HALF_OFFLINE"
+    onFail: "在线模式需要从 pro.lceda.cn 加载编辑器模块；网络受限时画布 API 会挂起。请用户在客户端切离线/半离线并重启。"
+  - id: external-interaction
+    check: "导出工具返回 SAVE_FAILED / 权限错误"
+    expect: "客户端已开启外部交互/文件导出权限"
+  - id: editor-modules
+    check: "客户端安装目录 resources/app/assets/pro-pcb、pro-sch 的版本与客户端同版"
+    expect: "同版；在线模式下还需能访问 pro.lceda.cn"
+    onFail: "版本不匹配且在线拉取被拦时，openDocument(PCB) 会永久挂起；需重装/升级客户端或恢复网络。"
+  - id: one-session
+    check: "lceda-pro session list"
+    expect: "复用已有 cli session；结束时 session close --destroy"
+
+invoke:
+  command: 'lceda-pro invoke --session <sessionId> --code-file <script> --args <json> --timeout <ms>'
+  successEnvelope: '{"ok":true,"value":<tool result>}'
+  failureEnvelope: '{"ok":false,"error":{"code":...,"message":...}}'
+  businessCheck: 'value.ok === true'
+
+tools:
+  - name: create_project
+    script: scripts/js/create_project.js
+    description: 新建工程并自动成对创建原理图+PCB
+    inputSchema:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, description: 工程友好名称 }
+        projectName: { type: string }
+        description: { type: string }
+        fileFormat: { type: string, enum: [eprj3, eprj2], default: eprj3 }
+        schematicPages: { type: integer, minimum: 1, default: 1 }
+        createPcb: { type: boolean, default: true }
+
+  - name: add_component
+    script: scripts/js/add_component.js
+    description: 原理图放元件并设置位号/Value/参数
+    inputSchema:
+      type: object
+      required: [designator, library]
+      additionalProperties: false
+      properties:
+        designator: { type: string }
+        library: { type: string, description: 器件名或立创 C 编号 }
+        libraryUuid: { type: string }
+        value: { type: string }
+        params: { type: object, additionalProperties: { type: string } }
+        x: { type: number }
+        y: { type: number }
+        rotation: { type: number, default: 0 }
+        mirror: { type: boolean, default: false }
+        subPartName: { type: string }
+        board: { type: string }
+        page: { type: string }
+
+  - name: sch_probe_parts
+    script: scripts/js/sch_probe_parts.js
+    description: 通用器件与引脚批量只读探测工具（并发查询、同料号去重、返回精确封装与排序引脚列表）
+    inputSchema:
+      type: object
+      required: [parts]
+      additionalProperties: false
+      properties:
+        parts: { type: array }
+        concurrency: { type: integer, minimum: 1, maximum: 12, default: 6 }
+        includePinCoords: { type: boolean, default: false }
+        maxCandidates: { type: integer, default: 2 }
+
+  - name: wire_schematic
+    script: scripts/js/wire_schematic.js
+    description: 两枚引脚之间画水平/垂直折线并指定网络
+    inputSchema:
+      type: object
+      required: [net, from, to]
+      additionalProperties: false
+      properties:
+        net: { type: string }
+        from: { type: object, properties: { designator: { type: string }, pin: { type: string }, x: { type: number }, y: { type: number } }, description: 'designator+pin 或显式 x/y 坐标' }
+        to: { type: object, properties: { designator: { type: string }, pin: { type: string }, x: { type: number }, y: { type: number } }, description: 'designator+pin 或显式 x/y 坐标' }
+        waypoints: { type: array, items: { type: array, items: { type: number }, minItems: 2, maxItems: 2 } }
+        route: { type: string, enum: [h-first, v-first], default: h-first }
+        board: { type: string }
+        page: { type: string }
+
+  - name: sch_from_spec
+    script: scripts/js/sch_from_spec.js
+    description: >-
+      按「器件清单 + 网络表」JSON 抄画原理图：查库放器件、可自动布局、自动导线/网络标签；
+      电源/地默认用真正的 GND/VCC 网络符号（powerFlags:false 可退回标签），并用 sch_Netlist 逐引脚核对；
+      只做复刻、不做电路设计，默认失败回滚。
+      完整规格见 references/schematic-copy.md。
+    inputSchema:
+      type: object
+      anyOf:
+        - required: [spec]
+        - required: [specFile]
+      additionalProperties: false
+      properties:
+        spec: { type: [object, string], description: "spec 对象或 JSON 字符串，与 specFile 二选一" }
+        specFile: { type: string, description: "spec JSON 文件绝对路径（需要客户端允许脚本读文件）" }
+        board: { type: string }
+        page: { type: string, description: "图页名称，如 P2；省略取第一页" }
+        layout: { type: string, enum: [auto, explicit], description: "省略时按是否全部有 x/y 决定" }
+        wireMode: { type: string, enum: [hybrid, wires, labels], default: hybrid }
+        powerFlags: { type: boolean, default: true, description: "GND/VCC 用网络符号；false 退回短引线+网络标签" }
+        labelThreshold: { type: integer, minimum: 2, default: 4 }
+        wireNets: { type: array, items: { type: string } }
+        labelNets: { type: array, items: { type: string } }
+        options: { type: object, description: "pageBounds/snap/grid/margin/gap/clusterGap/stubLengths/verifyNetlist/verifyTimeoutMs；完整 schema 见 tools.json" }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        rollbackOnFailure: { type: boolean, default: true }
+
+  - name: sync_to_pcb
+    script: scripts/js/sync_to_pcb.js
+    description: 原理图变更导入 PCB（importChanges force=true）并保存/回读
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        pcb: { type: string }
+        force: { type: boolean, default: true }
+        save: { type: boolean, default: true }
+        verify: { type: boolean, default: true }
+
+  - name: run_drc
+    script: scripts/js/run_drc.js
+    description: 原理图 DRC + PCB DRC，返回分类计数与明细
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        target: { type: string, enum: [schematic, pcb, both], default: both }
+        strict: { type: boolean, default: true }
+        maxItems: { type: integer, minimum: 1, maximum: 200, default: 50 }
+
+  - name: export_gerber
+    script: scripts/js/export_gerber.js
+    description: 导出 Gerber zip 到绝对目录并校验落盘
+    inputSchema:
+      type: object
+      required: [outputDir]
+      additionalProperties: false
+      properties:
+        outputDir: { type: string }
+        fileName: { type: string, default: Gerber }
+        unit: { type: string, enum: [mm, inch], default: mm }
+        colorSilkscreen: { type: boolean, default: false }
+        board: { type: string }
+
+  - name: export_bom
+    script: scripts/js/export_bom.js
+    description: 导出 BOM（xlsx/csv）到绝对目录并校验落盘
+    inputSchema:
+      type: object
+      required: [outputDir]
+      additionalProperties: false
+      properties:
+        outputDir: { type: string }
+        fileName: { type: string, default: BOM }
+        fileType: { type: string, enum: [xlsx, csv], default: xlsx }
+        source: { type: string, enum: [schematic, pcb], default: schematic }
+        board: { type: string }
+
+  - name: pcb_inspect
+    script: scripts/js/pcb_inspect.js
+    description: 只读 PCB 快照：器件/焊盘/网络/飞线/板框/层/叠层铜厚/铺铜/过孔/走线统计；含 boardSpec（尺寸/铜层数/叠层/铜厚）
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        includePins: { type: boolean, default: true }
+        includeComponents: { type: boolean, default: true }
+        maxRatlines: { type: integer, minimum: 100, maximum: 20000, default: 5000 }
+        maxRatNets: { type: integer, minimum: 1, default: 20 }
+
+  - name: pcb_place
+    script: scripts/js/pcb_place.js
+    description: >-
+      本 Skill 的坐标布局优化（显式 component.modify，不调用官方 autoLayout）：加权飞线 HPWL 最小化、
+      去耦电容贴 IC、连接器/天线贴边、主 IC 居中、防重叠、纯几何合法化 + 官方飞线复读；
+      只移动未锁定 / 未被 fixed 指定 / 被 only 选中的器件。
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        fixed: { type: array, items: { type: string } }
+        only: { type: array, items: { type: string } }
+        dryRun: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        maxItems: { type: integer, minimum: 1, default: 200 }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+
+  - name: pcb_route_plan
+    script: scripts/js/pcb_route_plan.js
+    description: >-
+      手工布线前只读检查（每次 pcb_route 前必跑）：网络分类/建议线宽与过孔、VCC/GND/电源/大电流/
+      高速/差分网络、疑似电源网络、禁布器件/现有禁布区、差分对定义；从当前工程读取板框/铜层数/叠层铜厚
+      与工程 DRC 最小线宽/孔径/外径/孔距；返回 routeContext（pads/ratlines/lines/vias，mil）供 AI 自己画线。
+      routingEngine.mode='manual'，不提供也不调用自动布线。
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        routeMode: { type: string, enum: [no-ground, signals, all], default: no-ground }
+        routingNets: { type: array, items: { type: string } }
+        ignoreNets: { type: array, items: { type: string } }
+        includeGeometry: { type: boolean, default: true, description: "false 时不展开 routeContext.pads/ratlines/lines/vias" }
+
+  - name: pcb_diffpair
+    script: scripts/js/pcb_diffpair.js
+    description: >-
+      按 profile.netPatterns.diffPairs（或显式 pairs）在 PCB DRC 中创建差分对定义；
+      只创建缺失的差分对，已有同网络对跳过，同名不同网络记为冲突且不覆盖；不改走线。
+      为 pcb_route / pcb_review 的差分对检查提供 DRC 定义。
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        pairs:
+          type: array
+          description: "显式差分对：{name?, p/positiveNet, n/negativeNet}；省略用 profile.netPatterns.diffPairs"
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              name: { type: string }
+              p: { type: string }
+              n: { type: string }
+              positiveNet: { type: string }
+              negativeNet: { type: string }
+        create: { type: boolean, default: true, description: "false 时只检查不创建" }
+        dryRun: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+
+  - name: pcb_route
+    script: scripts/js/pcb_route.js
+    description: >-
+      AI 手工走线落线器（禁用自动布线；不调用 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST）。
+      只执行显式 routes/vias：先用 pcb_route_plan 的 routeContext 由 AI 自己决定 45° 路径，
+      再 dryRun:true 校验、confirmed:true,dryRun:false 落线。无 routes 返回 MANUAL_ROUTING_REQUIRED；
+      默认只接受水平/垂直/45°段与 ≤45° 转角，线宽/过孔按 profile 与工程 DRC 下限抬高。
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        routes:
+          type: array
+          description: "AI 显式走线：每项是一条 45° 折线；跨层用 vias 连接"
+          items:
+            type: object
+            required: [net, layer, points]
+            additionalProperties: true
+            properties:
+              net: { type: string }
+              layer: { type: integer }
+              widthMil: { type: number }
+              points:
+                type: array
+                minItems: 2
+                items:
+                  type: array
+                  minItems: 2
+                  maxItems: 2
+                  items: { type: number }
+        vias:
+          type: array
+          items:
+            type: object
+            required: [net, x, y]
+            additionalProperties: true
+            properties:
+              net: { type: string }
+              x: { type: number }
+              y: { type: number }
+              holeMil: { type: number }
+              diameterMil: { type: number }
+        dryRun: { type: boolean, default: false, description: "true=只校验，不写回、无需确认" }
+        confirmed: { type: boolean, default: false, description: "用户已确认手工走线；false 且非 dryRun 时返回 NEED_CONFIRMATION" }
+        autoConfirm: { type: boolean, default: false, description: "用户明确授权时方可使用" }
+        allowRightAngle: { type: boolean, default: false }
+        allowAnyAngle: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+
+  - name: pcb_pour
+    script: scripts/js/pcb_pour.js
+    description: >-
+      铺铜/禁铺：按板框在配置层创建覆铜区（默认 2 层 top/bottom GND；4 层档含内层），
+      并为 RF/晶振/电感/天线等创建禁布区；信号网络默认不铺。
+      布线前可用 action=keepout 只建禁布区（ruleTypes [5,7] 同时禁布线/禁铜），布线后 action=all 铺铜。
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        action: { type: string, enum: [all, pour, keepout], default: all }
+        layers: { type: object, description: "覆盖 profile.pour.layers；完整结构见 tools.json" }
+        fillMethod: { type: string, enum: [solid, 45grid, 90grid], default: solid }
+        preserveSilos: { type: boolean, default: false }
+        pourPriority: { type: number, default: 0 }
+        lineWidthMil: { type: number, default: 8 }
+        insetMil: { type: number, default: 0 }
+        rebuild: { type: boolean, default: true }
+        dryRun: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+
+  - name: pcb_review
+    script: scripts/js/pcb_review.js
+    description: >-
+      启发式电气/DFM 体检：锐角/直角、线宽、剩余飞线、去耦/晶振距离、禁布器件下走线/过孔、
+      天线靠边/净空、高速网络过孔、差分对长度差/未定义、铺铜、过孔压盘/尺寸、重叠、短路、板框；
+      业务 ok 后仍需看 data.passed，不能替代官方 run_drc。
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        checks: { type: array, items: { type: string } }
+        layers: { type: object, description: "覆盖 profile.pour.layers" }
+        profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+
+  - name: pcb_rules
+    script: scripts/js/pcb_rules.js
+    description: 将分类网络类与可选等长组增量同步到 PCB 官方 DRC（只增不删，幂等安全）
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        classPrefix: { type: string, default: 'SKILL_' }
+        netClasses: { type: object }
+        equalLengthGroups: { type: array }
+        includeRuleConfig: { type: boolean, default: false }
+        dryRun: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        profile: { type: object }
+
+  - name: pcb_stitch
+    script: scripts/js/pcb_stitch.js
+    description: 自动打入 GND 缝合孔（SUTURE=2）：高速伴随回流地孔 + 板边屏蔽围栏 + 铜面网格，带几何避障与原子回滚
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        net: { type: string }
+        modes: { type: array, items: { type: string, enum: [returnVia, perimeter, grid] } }
+        holeMil: { type: number }
+        diameterMil: { type: number }
+        spacingMil: { type: number }
+        gridSpacingMil: { type: number }
+        edgeInsetMil: { type: number }
+        clearanceMil: { type: number }
+        maxVias: { type: number, default: 200 }
+        rebuildPour: { type: boolean, default: true }
+        dryRun: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        profile: { type: object }
+
+  - name: export_pnp
+    script: scripts/js/export_pnp.js
+    description: 导出嘉立创 SMT 贴片坐标文件（CPL，支持 csv/xlsx、mm/mil）并落盘校验
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [outputDir]
+      properties:
+        outputDir: { type: string }
+        fileName: { type: string, default: 'PickAndPlace' }
+        fileType: { type: string, enum: [csv, xlsx], default: csv }
+        unit: { type: string, enum: [mm, mil], default: mm }
+        board: { type: string }
+
+  - name: pcb_route_solve
+    script: scripts/js/pcb_route_solve.js
+    runtime: node-offline
+    description: 离线确定性布线求解器（v5.3，默认 viaClearanceStrict:true、走廊优先、层感知启发式、rip-up+剥洋葱重排、busGroups）
+
+  - name: inspect_to_inventory
+    script: scripts/js/inspect_to_inventory.js
+    runtime: node-offline
+    description: 零依赖 Node 数据桥接：pcb_inspect/pcb_route_plan 转 yyy snapshot/place/inventory 格式
+
+  - name: pcb_calc
+    script: scripts/js/pcb_calc.js
+    runtime: node-offline
+    description: 零依赖 Node 离线工程计算器（14 项 IPC-2221/2141/2221B 计算）
+
+  - name: highspeed_check
+    script: scripts/js/highspeed_check.js
+    runtime: node-offline
+    description: 零依赖 Node 高速总线离线检查（busLength / diffPairHighSpeed / clockNet）
+
+  - name: skill_doctor
+    script: scripts/js/skill_doctor.js
+    runtime: node-offline
+    description: 零依赖 Node 环境与工具链自检（Node / lceda-pro / Python Store 占位符检测 / 清单一致性）
+
+  - name: pcb_route_gate
+    script: scripts/js/pcb_route_gate.js
+    runtime: node-offline
+    description: 零依赖 Node RT-13 斜线统计与 3W 平行间距离线质量门禁
+
+  - name: pcb_delivery_check
+    script: scripts/js/pcb_delivery_check.js
+    runtime: node-offline
+    description: 零依赖 Node 离线交付验收 + 功率 IPC-2221 + 开尔文采样 + 泪滴 + 三件套核查
+
+  - name: spec_draft_validate
+    script: scripts/js/spec_draft_validate.js
+    runtime: node-offline
+    description: 看图抄画 spec 草稿校验器（uncertain 未确认项强制拦截并导出干净 spec）
+
+  - name: pcb_junction_audit
+    script: scripts/js/pcb_junction_audit.js
+    runtime: node-offline
+    description: 零依赖 Node 同网弱接头（边缘擦边细颈）、悬空残尾、重复回头线与孤立过孔离线审计
+
+errorContract:
+  cliLayer: '顶层 ok=false → 桥接/会话/脚本失败；读 error.code'
+  businessLayer: 'value.ok=false → 业务未达成；读 value.code / value.message / value.project'
+  exitCodes: { '0': 成功, '2': CLI 层失败, '3': 业务层失败 }
+  codes:
+    - NO_PROJECT
+    - NO_BOARD
+    - NO_SCHEMATIC
+    - NO_PCB
+    - DEVICE_NOT_FOUND
+    - PIN_NOT_FOUND
+    - INVALID_ARGS
+    - INVALID_ROUTE
+    - CLEARANCE_VIOLATION
+    - UNCERTAIN_ITEMS_REMAINING
+    - INVALID_PARAM
+    - INVALID_SPEC
+    - UNKNOWN_COMPONENT
+    - PIN_CONFLICT
+    - MISSING_POSITION
+    - SPEC_READ_FAILED
+    - READBACK_FAILED
+    - CREATE_FAILED
+    - OPEN_DOC_FAILED
+    - CANVAS_API_UNAVAILABLE
+    - IMPORT_FAILED
+    - EXPORT_FAILED
+    - SAVE_FAILED
+    - POUR_DISABLED
+    - NO_COMPONENTS
+    - NO_MOVABLE_COMPONENTS
+    - NO_BOARD_OUTLINE
+    - MANUAL_ROUTING_REQUIRED
+    - UNKNOWN_NET
+    - INVALID_LAYER
+    - NOT_FOUND
+    - PROFILE_NOT_FOUND
+    - PROFILE_INVALID
+    - NEED_CONFIRMATION
+    - API_UNAVAILABLE
+    - NO_GROUND_NET
+    - SOURCE_ERROR
+    - EXECUTION_ERROR
