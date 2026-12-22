@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "commonjs",
+  "description": "CommonJS scope for the bundled lceda-pro skill scripts (the host plugin package itself is ESM). This keeps scripts/js/*.js and scripts/test/*.js runnable with plain node from the installed plugin path."
+}

@@ -59,48 +59,76 @@ function Get-CandidateDirs {
     return $dirs | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
 }
 
+function Get-RunningEditorPaths {
+    # v5.6（蒸馏 JLC_CLI_SKILL）：运行中的编辑器自带 CLI 与已启动/已加载的版本同源，
+    # 多版本共存时它比 PATH 或最高版本更可靠。
+    $foundPaths = New-Object System.Collections.Generic.List[string]
+    if ($env:OS -eq 'Windows_NT') {
+        foreach ($procName in @('lceda-pro', 'easyeda-pro')) {
+            foreach ($p in @(Get-Process -Name $procName -ErrorAction SilentlyContinue)) {
+                try {
+                    $pp = $p.Path
+                    if ($pp -and (Test-Path -LiteralPath $pp -PathType Leaf) -and -not $foundPaths.Contains($pp)) {
+                        $foundPaths.Add($pp)
+                    }
+                } catch { }
+            }
+        }
+    }
+    return $foundPaths
+}
+
 function Invoke-CliCapture {
     param([string]$Exe, [string[]]$CliArgs, [int]$Timeout = 20)
 
-    $tmp = [IO.Path]::GetTempFileName()
-    $errFile = "$tmp.err"
+    $proc = $null
     try {
-        $options = @{
-            FilePath = $Exe
-            ArgumentList = $CliArgs
-            PassThru = $true
-            RedirectStandardOutput = $tmp
-            RedirectStandardError = $errFile
-            ErrorAction = 'Stop'
+        # v5.6：改用 System.Diagnostics.Process，才能在 GUI 子系统 CLI 上可靠拿到 ExitCode
+        # （Start-Process -PassThru 在本机对 lceda-pro.exe 返回的 ExitCode 为空）。
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $Exe
+        $argParts = @()
+        foreach ($a in @($CliArgs)) {
+            if ($null -eq $a) { $argParts += '""'; continue }
+            if ($a -notmatch '[\s"]') { $argParts += $a; continue }
+            $escaped = $a -replace '(\\*)"', '$1$1\"'
+            $escaped = $escaped -replace '(\\+)$', '$1$1'
+            $argParts += ('"' + $escaped + '"')
         }
-        if ($env:OS -eq 'Windows_NT') { $options.WindowStyle = 'Hidden' }
-        else { $options.NoNewWindow = $true }
-        $p = Start-Process @options
+        $psi.Arguments = ($argParts -join ' ')
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        if ($env:OS -eq 'Windows_NT') { $psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden }
         try {
-            if (-not $p.WaitForExit($Timeout * 1000)) {
-                try { $p.Kill() } catch { }
-                return @{ ok = $false; text = ''; reason = 'timeout' }
-            }
-            $out = Get-Content -LiteralPath $tmp -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-        }
-        finally { $p.Dispose() }
+            $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+            $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+        } catch { }
 
+        $proc = [System.Diagnostics.Process]::Start($psi)
+        $outTask = $proc.StandardOutput.ReadToEndAsync()
+        $errTask = $proc.StandardError.ReadToEndAsync()
+        if (-not $proc.WaitForExit($Timeout * 1000)) {
+            try { $proc.Kill() } catch { }
+            return @{ ok = $false; text = ''; reason = 'timeout'; exitCode = $null }
+        }
+        $null = $proc.WaitForExit(1000)
+        $out = $outTask.Result
+        $err = $errTask.Result
+        $exitCode = $proc.ExitCode
         if ([string]::IsNullOrWhiteSpace($out)) {
-            $errText = ''
-            if (Test-Path $errFile) {
-                $errText = (Get-Content -Path $errFile -Raw -ErrorAction SilentlyContinue)
-            }
-            $reason = if ([string]::IsNullOrWhiteSpace($errText)) { 'empty output' } else { $errText.Trim() }
-            return @{ ok = $false; text = ''; reason = $reason }
+            $reason = if ([string]::IsNullOrWhiteSpace($err)) { 'empty output' } else { $err.Trim() }
+            return @{ ok = $false; text = ''; reason = $reason; exitCode = $exitCode }
         }
 
-        return @{ ok = $true; text = [string]$out; reason = '' }
+        return @{ ok = $true; text = [string]$out; reason = ''; exitCode = $exitCode }
     }
     catch {
-        return @{ ok = $false; text = ''; reason = $_.Exception.Message }
+        return @{ ok = $false; text = ''; reason = $_.Exception.Message; exitCode = $null }
     }
     finally {
-        Remove-Item -Path $tmp, $errFile -Force -ErrorAction SilentlyContinue
+        if ($proc) { try { $proc.Dispose() } catch { } }
     }
 }
 
@@ -168,21 +196,34 @@ foreach ($dist in $Distributions) {
     $exeName = if ($IsWindows -or $env:OS -eq 'Windows_NT') { "$($dist.Name).exe" } else { $dist.Name }
     $exePath = $null
     $installDir = $null
+    $source = $null
 
-    # 1) PATH
-    $cmd = Get-Command $dist.Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) {
-        $exePath = $cmd.Source
+    # 1) 运行中的编辑器（版本同源，最优先）
+    $runningPaths = @(Get-RunningEditorPaths | Where-Object {
+        [IO.Path]::GetFileNameWithoutExtension($_) -ieq $dist.Name
+    })
+    if ($runningPaths.Count -gt 0) {
+        $exePath = $runningPaths[0]
         $installDir = Split-Path -Parent $exePath
+        $source = 'running-editor'
     }
 
-    # 2) 常见安装目录
+    # 2) PATH
+    $cmd = Get-Command $dist.Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $exePath -and $cmd) {
+        $exePath = $cmd.Source
+        $installDir = Split-Path -Parent $exePath
+        $source = 'PATH'
+    }
+
+    # 3) 常见安装目录
     if (-not $exePath) {
         foreach ($dir in Get-CandidateDirs) {
             $try = Join-Path $dir $exeName
             if (Test-Path -LiteralPath $try -PathType Leaf) {
                 $exePath = $try
                 $installDir = $dir
+                $source = 'common-dir'
                 break
             }
         }
@@ -239,6 +280,8 @@ foreach ($dist in $Distributions) {
         cliCapable   = $cliCapable
         probed       = $probed
         helpIsNode   = $helpIsNode
+        source       = $source
+        running      = ($source -eq 'running-editor')
     })
 }
 
@@ -259,27 +302,31 @@ $result.Add('onPath', $null)
 $result.Add('version', $null)
 $result.Add('cliCapable', $null)
 $result.Add('probed', $false)
+$result.Add('source', $null)
+$result.Add('running', $false)
 $result.Add('installations', $found.ToArray())
 $result.Add('warnings', $warnings.ToArray())
 
 if ($found.Count -gt 0) {
-    # 选择：优先 CLI 可用 + 版本高；都相同则取第一个
-    $best = $found | Sort-Object @{ Expression = { if ($_.cliCapable) { 0 } else { 1 } } },
+    # 选择（v5.6）：运行中的编辑器优先，其次 CLI 可用 + 版本高；都相同则取第一个
+    $best = $found | Sort-Object @{ Expression = { if ($_.running) { 0 } else { 1 } } },
+                                @{ Expression = { if ($_.cliCapable) { 0 } else { 1 } } },
                                 @{ Expression = { try { [version]$_.version } catch { [version]'0.0.0' } }; Descending = $true } |
             Select-Object -First 1
 
     $result['selectedReason'] = if ($found.Count -gt 1) {
-        'multiple installations found; picked the highest CLI-capable version'
+        if ($best.running) { 'multiple installations found; picked the running editor installation' }
+        else { 'multiple installations found; picked the highest CLI-capable version' }
     } else { 'single installation' }
 
     foreach ($k in @('distribution', 'edition', 'product', 'installDir', 'executable',
-                     'command', 'onPath', 'version', 'cliCapable', 'probed')) {
+                     'command', 'onPath', 'version', 'cliCapable', 'probed', 'source', 'running')) {
         $result[$k] = $best.$k
     }
 
     if ($found.Count -gt 1) {
         $names = ($found | ForEach-Object { "$($_.distribution) $($_.version)" }) -join ', '
-        $warnings.Add("检测到多个安装：$names。请向用户确认驱动哪一个，不要混用。")
+        $warnings.Add("检测到多个安装：$names。已选 $($best.distribution) $($best.version)（$($best.source)）；不要混用不同安装的 CLI。")
     }
     if (-not $best.onPath) {
         $warnings.Add("命令不在 PATH 上；请使用带引号的绝对路径：$($best.executable)")
@@ -300,20 +347,40 @@ if ($Doctor -and $result['ok']) {
     $doc.Add('connected', $false)
     $doc.Add('endpoint', $null)
     $doc.Add('bridgeVersion', $null)
+    $doc.Add('exitCode', $r.exitCode)
+    $doc.Add('versionMatch', $null)
+    $doc.Add('resultChannel', $null)
+    $doc.Add('passed', $false)
+    $doc.Add('reasons', @())
     $doc.Add('raw', $r.text)
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($r.exitCode -ne 0) { $reasons.Add("doctor 退出码非 0：$($r.exitCode)") }
+    if (-not $r.ok) { $reasons.Add('doctor 无输出或无法执行：' + $r.reason) }
     if ($r.ok -and -not [string]::IsNullOrWhiteSpace($r.text)) {
         try {
             $j = $r.text | ConvertFrom-Json
             $doc['ok'] = [bool]$j.ok
+            if ($j.ok -ne $true) { $reasons.Add('doctor 信封 ok !== true') }
             if ($j.value) {
                 $doc['connected'] = [bool]$j.value.connected
                 $doc['endpoint'] = $j.value.endpoint
                 $doc['bridgeVersion'] = $j.value.bridgeVersion
-            }
+                $doc['versionMatch'] = $j.value.versionMatch
+                $doc['resultChannel'] = $j.value.resultChannel
+                if ($j.value.connected -ne $true) { $reasons.Add('value.connected !== true') }
+                if ($j.value.versionMatch -ne $true) { $reasons.Add('value.versionMatch !== true') }
+                if ($j.value.resultChannel -eq $false) { $reasons.Add('value.resultChannel === false（结果通道不可用）') }
+            } else { $reasons.Add('doctor 缺少 value') }
         } catch {
             $warnings.Add('doctor 输出不是合法 JSON。')
+            $reasons.Add('doctor 输出不是合法 JSON')
         }
+    } elseif ($r.ok -and [string]::IsNullOrWhiteSpace($r.text)) {
+        $reasons.Add('doctor 无输出')
     }
+    $doc['passed'] = ($reasons.Count -eq 0)
+    $doc['reasons'] = $reasons.ToArray()
+    if (-not $doc['passed']) { $warnings.Add('doctor 接入判据未通过：' + ($reasons -join '；')) }
     $result['doctor'] = $doc
 }
 
@@ -400,12 +467,14 @@ if ($Text) {
     Write-Output ("安装目录  : {0}" -f $result['installDir'])
     Write-Output ("可执行    : {0}" -f $result['executable'])
     Write-Output ("在 PATH 上: {0}" -f $result['onPath'])
+    Write-Output ("发现来源  : {0} (running={1})" -f $result['source'], $result['running'])
     Write-Output ("版本      : {0}" -f $(if ($result['version']) { $result['version'] } else { '未知' }))
     Write-Output ("CLI 可用  : {0}" -f $(if ($null -eq $result['cliCapable']) { '未探测' } else { $result['cliCapable'] }))
     if ($result.Contains('doctor')) {
         $d = $result['doctor']
-        Write-Output ("doctor    : connected={0} endpoint={1} runtime={2}" -f `
-            $d['connected'], $d['endpoint'], $d['bridgeVersion'])
+        Write-Output ("doctor    : connected={0} versionMatch={1} resultChannel={2} endpoint={3} runtime={4} passed={5}" -f `
+            $d['connected'], $d['versionMatch'], $d['resultChannel'], $d['endpoint'], $d['bridgeVersion'], $d['passed'])
+        foreach ($rn in @($d['reasons'])) { if ($rn) { Write-Output ("doctor 原因: {0}" -f $rn) } }
     }
     Write-Output ("Node.js   : available={0} version={1}" -f $nodeInfo['available'], $(if ($nodeInfo['version']) { $nodeInfo['version'] } else { '未知' }))
     Write-Output ("Python    : available={0} version={1} storeStub={2}" -f $pyInfo['available'], $(if ($pyInfo['version']) { $pyInfo['version'] } else { '无' }), $pyInfo['isStoreStub'])

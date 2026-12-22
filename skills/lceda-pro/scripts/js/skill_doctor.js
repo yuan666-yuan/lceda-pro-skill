@@ -34,6 +34,47 @@ function whichAll(name) {
   return r.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
 }
 
+// v5.6（蒸馏 JLC_CLI_SKILL）：优先使用「当前正在运行的编辑器」同一安装目录里的 CLI，
+// 避免多版本共存时 PATH/最高版本指向另一份客户端而 versionMatch=false。
+function runningEditorPaths() {
+  if (process.platform !== 'win32') return [];
+  const ps = "Get-Process -Name lceda-pro,easyeda-pro -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ }";
+  const r = runSafe('powershell', ['-NoProfile', '-Command', ps], 5000);
+  // 其中一个进程名不存在时 PowerShell 仍会输出另一个的路径，但退出码可能是 1；
+  // 所以这里只看 stdout，不要求 status===0（实际是否同源由 doctor 的 versionMatch 验证）。
+  if (!r.stdout) return [];
+  const out = [];
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const p = line.trim();
+    if (p && fs.existsSync(p) && !out.includes(p)) out.push(p);
+  }
+  return out;
+}
+
+// doctor 的严格接入判据（来自 JLC_CLI_SKILL scripts/check.ps1 的验收口径）：
+// 退出码 0、信封 ok===true、value.connected===true、value.versionMatch===true，且 resultChannel 未明确为 false。
+function evaluateDoctor(exitCode, rawOrObj) {
+  const reasons = [];
+  let j = rawOrObj;
+  if (typeof rawOrObj === 'string') {
+    const txt = rawOrObj.trim();
+    if (!txt) return { pass: false, reasons: ['doctor 无输出（不能凭空输出确认连接）'] };
+    try { j = JSON.parse(txt); } catch (e) { return { pass: false, reasons: ['doctor 输出不是合法 JSON'] }; }
+  }
+  if (exitCode !== 0) reasons.push('doctor 退出码非 0：' + exitCode);
+  if (!j || j.ok !== true) reasons.push('doctor 信封 ok !== true');
+  const v = (j && j.value) || {};
+  if (v.connected !== true) reasons.push('value.connected !== true');
+  if (v.versionMatch !== true) reasons.push('value.versionMatch !== true');
+  if (v.resultChannel === false) reasons.push('value.resultChannel === false（结果通道不可用）');
+  return {
+    pass: reasons.length === 0, reasons,
+    connected: v.connected === true,
+    versionMatch: v.versionMatch === true,
+    resultChannel: v.resultChannel === undefined || v.resultChannel === null ? null : v.resultChannel === true,
+  };
+}
+
 function checkPython() {
   const out = {
     available: false,
@@ -87,20 +128,30 @@ function checkPython() {
 }
 
 function checkLceda(live) {
-  const out = { found: false, executable: null, version: null, liveDoctor: null, liveMode: null, note: '' };
+  const out = { found: false, executable: null, source: null, running: false, version: null,
+    liveDoctor: null, liveMode: null, doctorVerdict: null, note: '' };
   const cands = [];
-  if (process.env.LCEDA_PRO_EXE && fs.existsSync(process.env.LCEDA_PRO_EXE)) cands.push(process.env.LCEDA_PRO_EXE);
+  const add = (p, source) => {
+    if (!p || !fs.existsSync(p)) return;
+    if (!cands.some((c) => c.path.toLowerCase() === p.toLowerCase())) cands.push({ path: p, source });
+  };
+  for (const p of runningEditorPaths()) add(p, 'running-editor');
+  if (process.env.LCEDA_PRO_EXE) add(process.env.LCEDA_PRO_EXE, 'env:LCEDA_PRO_EXE');
   for (const name of ['lceda-pro', 'easyeda-pro']) {
-    for (const p of whichAll(name)) cands.push(p);
+    for (const p of whichAll(name)) add(p, 'PATH');
   }
   for (const p of ['D:\\lceda-pro\\lceda-pro.exe', 'C:\\Program Files\\lceda-pro\\lceda-pro.exe']) {
-    if (fs.existsSync(p)) cands.push(p);
+    add(p, 'common-dir');
   }
-  const exe = cands[0] || null;
-  if (!exe) {
+  if (!cands.length) {
     out.note = '未找到 lceda-pro / easyeda-pro 客户端；仅离线 Node 工具可用。';
     return out;
   }
+  const picked = cands[0];
+  const exe = picked.path;
+  out.source = picked.source;
+  out.running = picked.source === 'running-editor';
+  out.candidateCount = cands.length;
   out.found = true;
   out.executable = exe.replace(/\\/g, '/');
   if (process.platform === 'win32') {
@@ -118,10 +169,12 @@ function checkLceda(live) {
   if (live) {
     const dr = runSafe(exe, ['doctor'], 10000);
     try { out.liveDoctor = JSON.parse(dr.stdout); } catch (e) { out.liveDoctor = { ok: false, raw: dr.stdout || dr.stderr }; }
+    out.doctorVerdict = evaluateDoctor(dr.status, dr.stdout || '');
     const mr = runSafe(exe, ['mode', 'query'], 10000);
     try { out.liveMode = JSON.parse(mr.stdout); } catch (e) { out.liveMode = { ok: false, raw: mr.stdout || mr.stderr }; }
   }
-  out.note = '已检测到客户端 CLI：' + out.executable + (out.version ? ' (v' + out.version + ')' : '');
+  out.note = '已检测到客户端 CLI：' + out.executable + (out.version ? ' (v' + out.version + ')' : '')
+    + (out.running ? ' [运行中的编辑器]' : ' [' + out.source + ']');
   return out;
 }
 
@@ -139,13 +192,19 @@ function checkManifest() {
 
 function runDoctor(opts) {
   const o = opts || {};
+  const live = !!o.live || !!o.strict;
   const nodeInfo = { available: true, version: process.version, major: Number(process.version.replace(/^v/, '').split('.')[0]) || 0 };
   const pythonInfo = checkPython();
-  const lcedaInfo = checkLceda(!!o.live);
+  const lcedaInfo = checkLceda(live);
   const manifest = checkManifest();
   const warnings = [];
   if (!lcedaInfo.found) warnings.push(lcedaInfo.note);
   if (!manifest.ok) warnings.push('tools.json 与 skill.yaml 版本不一致');
+  const doctorPass = lcedaInfo.doctorVerdict ? lcedaInfo.doctorVerdict.pass : null;
+  if (live && lcedaInfo.found && doctorPass === false) {
+    warnings.push('doctor 接入判据未通过：' + lcedaInfo.doctorVerdict.reasons.join('；'));
+  }
+  const strictPass = !o.strict || doctorPass === true;
 
   return {
     ok: nodeInfo.available && manifest.ok,
@@ -155,31 +214,38 @@ function runDoctor(opts) {
     lceda: lcedaInfo,
     python: pythonInfo,
     manifest,
+    gate: { liveRequested: live, doctorPass, strictRequested: !!o.strict, strictPass },
     warnings,
     recommendations: [
-      '全部 27 个工具均为零依赖 Node / 官方 lceda-pro CLI，无需安装 Python。',
+      '全部 ' + (manifest.toolCount || '?') + ' 个工具均为零依赖 Node / 官方 lceda-pro CLI，无需安装 Python。',
       '多步 PCB 操作请用 lceda-run.ps1 -Session <sid> -KeepSession 复用单会话，避免重复 open 预热延迟。',
     ],
   };
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { runDoctor, checkPython, checkLceda, checkManifest };
+  module.exports = { runDoctor, checkPython, checkLceda, checkManifest, evaluateDoctor, runningEditorPaths };
 }
 
 if (require.main === module) {
   const args = process.argv.slice(2);
-  const live = args.includes('--live');
+  const live = args.includes('--live') || args.includes('--strict');
+  const strict = args.includes('--strict');
   const text = args.includes('--text');
-  const res = runDoctor({ live });
+  const res = runDoctor({ live, strict });
   if (text) {
     console.log('=== lceda-pro Skill 环境体检 (v' + (res.manifest.toolsVersion || '?') + ') ===');
     console.log('Node.js   :', res.node.version, '(OK)');
     console.log('lceda-pro :', res.lceda.found ? res.lceda.executable + (res.lceda.version ? ' v' + res.lceda.version : '') : '未找到');
     console.log('Python    :', res.python.available ? res.python.version + ' (' + res.python.executable + ')' : '不可用' + (res.python.isStoreStub ? ' [Windows Store 占位程序]' : ''));
     console.log('清单一致  :', res.manifest.ok ? 'OK (' + res.manifest.toolCount + ' tools)' : '不一致');
+    if (res.gate.liveRequested) {
+      console.log('接入判据  :', res.gate.doctorPass === true ? 'PASS' : res.gate.doctorPass === false ? 'FAIL' : '未执行');
+      if (res.lceda.doctorVerdict && !res.lceda.doctorVerdict.pass) console.log('            ', res.lceda.doctorVerdict.reasons.join('；'));
+    }
     for (const w of res.warnings) console.log('警告      :', w);
   } else {
     process.stdout.write(JSON.stringify(res, null, 2) + '\n');
   }
+  if (strict && !res.gate.strictPass) process.exitCode = 2;
 }

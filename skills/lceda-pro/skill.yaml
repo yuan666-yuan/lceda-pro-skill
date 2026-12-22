@@ -2,13 +2,15 @@
 # 安装：把整个 lceda-pro/ 目录放到 C:\Users\<你>\.agents\skills\lceda-pro\
 # DSH 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
 name: lceda-pro
-version: 5.5.0
+author: yuan666-yuan
+version: 5.7.0
 description: >-
-  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.5.0 全通用提速与质量增强版）：
+  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.7.0 全方位增强版）：
   禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 sch_probe_parts 批量引脚探测、
   lceda-run 落盘摘要、zones 分区布局、guidedRoutes 关键网骨架引导、autoBatch 自动分批裁剪、
   autoNeckDown 细脚渐缩、fills[] 实心铜皮+散热过孔阵列、onlyMissing 增量补线与 suggestedFix 偏移建议。
-  含 28 个零依赖工具（19 画布/Source API 工具 + 9 离线 Node 工具），38 项审板、多地防旁路保护与四方对账+SHA-256 交付清单。
+  含 29 个零依赖工具（20 画布/Source API 工具 + 9 离线 Node 工具），38 项审板、多地防旁路保护与四方对账+SHA-256 交付清单。
+  v5.7 增补：多候选布局精修/IC 旋转/拥塞预估、PathFinder-lite 协商/QFP 成组逃逸/回流孔建议/135° 蛇形、原理图零碰撞门禁/功能框/PinMux 校验、pcb_board_setup 板框与叠层规则计划、sync 差异报告。
 entry: SKILL.md
 toolsFile: tools.json
 
@@ -16,7 +18,7 @@ profiles:
   default: rules/design-profile.json
   fourLayer: rules/design-profile-4layer.json
   tuning: rules/tuning.md
-  note: "pcb_place/pcb_route_plan/pcb_rules/pcb_diffpair/pcb_route/pcb_pour/pcb_stitch/pcb_review/sch_from_spec 接受 args.profile；lceda-run.ps1 默认注入默认档，lceda-pcb-e2e.ps1 自动按铜层数选 2/4 层档。"
+  note: "pcb_place/pcb_board_setup/pcb_route_plan/pcb_rules/pcb_diffpair/pcb_route/pcb_pour/pcb_stitch/pcb_review/sch_from_spec 接受 args.profile；lceda-run.ps1 默认注入默认档，lceda-pcb-e2e.ps1 自动按铜层数选 2/4 层档。"
 
 runtime:
   platform: windows
@@ -28,7 +30,8 @@ runtime:
 preconditions:
   - id: client-running
     check: "lceda-pro doctor"
-    expect: "ok=true && value.connected=true"
+    expect: "退出码 0 && ok=true && value.connected=true && value.versionMatch=true && value.resultChannel != false"
+    onFail: "多版本共存时改用运行中的编辑器自带 CLI（skill_doctor.js --live --strict 可优先探测）；空输出/缺字段不算成功。"
   - id: run-mode
     check: "lceda-pro mode query"
     expect: "OFFLINE 或 HALF_OFFLINE"
@@ -141,12 +144,13 @@ tools:
         wireNets: { type: array, items: { type: string } }
         labelNets: { type: array, items: { type: string } }
         options: { type: object, description: "pageBounds/snap/grid/margin/gap/clusterGap/stubLengths/verifyNetlist/verifyTimeoutMs；完整 schema 见 tools.json" }
+        collisionGate: { type: string, enum: [error, warn, off], default: error, description: "碰撞门禁；explicit 布局默认只 warn" }
         profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
         rollbackOnFailure: { type: boolean, default: true }
 
   - name: sync_to_pcb
     script: scripts/js/sync_to_pcb.js
-    description: 原理图变更导入 PCB（importChanges force=true）并保存/回读
+    description: 原理图变更导入 PCB（importChanges force=true）并保存/回读前后 diff
     inputSchema:
       type: object
       additionalProperties: false
@@ -209,6 +213,25 @@ tools:
         maxRatlines: { type: integer, minimum: 100, maximum: 20000, default: 5000 }
         maxRatNets: { type: integer, minimum: 1, default: 20 }
 
+  - name: pcb_board_setup
+    script: scripts/js/pcb_board_setup.js
+    description: 板框生成/替换计划、叠层核对、pcb_calc 兼容 rulePlan 与板级 keepoutPlan；默认 dryRun，官方 API 不可用给手工坐标且 UNMEASURED
+    inputSchema:
+      type: object
+      additionalProperties: true
+      properties:
+        board: { type: string }
+        outline: { type: object, description: "rectangle{width,height,cornerRadius} 或 polygon{points}；units=mil/mm" }
+        units: { type: string, enum: [mil, mm], default: mil }
+        dryRun: { type: boolean, default: true }
+        confirmed: { type: boolean, default: false }
+        replace: { type: boolean, default: false }
+        stackup: { type: [string, object], description: "22 套预设 code 或显式 layers/outerCuOz/innerCuOz" }
+        mountingHoles: { type: array, description: "仅计划孔位/孔径/板边距离，不打孔" }
+        includeKeepout: { type: boolean, default: true }
+        save: { type: boolean, default: true }
+        profile: { type: object }
+
   - name: pcb_place
     script: scripts/js/pcb_place.js
     description: >-
@@ -226,6 +249,7 @@ tools:
         save: { type: boolean, default: true }
         maxItems: { type: integer, minimum: 1, default: 200 }
         profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        candidateIndex: { type: integer, minimum: 0, description: "选择 candidates 中的候选序号；省略选最优" }
 
   - name: pcb_route_plan
     script: scripts/js/pcb_route_plan.js
@@ -417,7 +441,7 @@ tools:
   - name: pcb_route_solve
     script: scripts/js/pcb_route_solve.js
     runtime: node-offline
-    description: 离线确定性布线求解器（v5.3，默认 viaClearanceStrict:true、走廊优先、层感知启发式、rip-up+剥洋葱重排、busGroups）
+    description: 离线确定性布线求解器（viaClearanceStrict:true、guidedRoutes、autoBatch、busGroups、negotiation、QFP 逃逸、suggestedReturnVias、trapezoid135）
 
   - name: inspect_to_inventory
     script: scripts/js/inspect_to_inventory.js
@@ -427,7 +451,7 @@ tools:
   - name: pcb_calc
     script: scripts/js/pcb_calc.js
     runtime: node-offline
-    description: 零依赖 Node 离线工程计算器（14 项 IPC-2221/2141/2221B 计算）
+    description: 零依赖 Node 离线工程计算器（15 项含 stackups；z0/zdiff 可用 --stackup 套用 22 套嘉立创叠层预设）
 
   - name: highspeed_check
     script: scripts/js/highspeed_check.js
@@ -437,7 +461,7 @@ tools:
   - name: skill_doctor
     script: scripts/js/skill_doctor.js
     runtime: node-offline
-    description: 零依赖 Node 环境与工具链自检（Node / lceda-pro / Python Store 占位符检测 / 清单一致性）
+    description: 零依赖 Node 环境与工具链自检（运行中编辑器优先；--live 严格 doctor 判据；--strict 失败退出 2）
 
   - name: pcb_route_gate
     script: scripts/js/pcb_route_gate.js
@@ -499,6 +523,7 @@ errorContract:
     - PROFILE_INVALID
     - NEED_CONFIRMATION
     - API_UNAVAILABLE
+    - DRC_WRITE_UNCONFIRMED
     - NO_GROUND_NET
     - SOURCE_ERROR
     - EXECUTION_ERROR

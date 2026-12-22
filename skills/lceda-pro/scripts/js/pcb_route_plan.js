@@ -44,6 +44,9 @@ const DEFAULTS = {
     primaryLayer: 1, bottomMaxJumperMil: 220, minPadExitMil: 12, crystalMaxVias: 0,
     highSpeedMaxVias: 2, signalMaxViasPerNet: 2, maxAvgViasPerSignalNet: 1.5,
     highSpeedSpacingFactor: 3, busRiverMaxBundle: 5, gndPourChannelMinMil: 24,
+    // v5.7 padExits 代码 fallback（profile 未升级也可运行）：仅同侧单排周边密脚成组。
+    padEscapeGroupMinPins: 4, padEscapeDensePitchMil: 50, padEscapeRowToleranceMil: 3,
+    padEscapeLengthMil: 0, padEscapeDirection: 'straight',
   },
   placement: { icPatterns: ['^U\\d', '^IC\\d', '^Q\\d'], decouplingPatterns: ['^C\\d'], crystalPatterns: ['^Y\\d', '^X\\d', '^XTAL'], antennaPatterns: ['^ANT', '^U_ANT', '^AE\\d', '^RF_?ANT'] },
   pour: { keepout: { componentPatterns: ['^ANT', '^Y\\d', '^X\\d', '^RF_?ANT', '^U_ANT', '^AE\\d', '^L\\d', '^T\\d'], marginMil: 20, ruleTypes: [5, 7], layers: ['top', 'bottom'] } },
@@ -352,6 +355,92 @@ try {
       comps.push({ designator, box, rawPadCount: pads.length, nets: Array.from(new Set(nets)) });
     } catch (e) { W.push('读取器件失败：' + msgOf(e)); }
   }
+  // ---------- v5.7 QFP/SOIC 周边单排密脚成组逃逸 ----------
+  // 仅重排“同器件、同层、同侧、同单排”的现有 padExits；多排 BGA 不进入本逻辑。
+  const escapeFailed = [];
+  const escapeGroups = [];
+  const escapeMinPins = Math.max(2, Math.floor(num(RT.padEscapeGroupMinPins, 4)));
+  const escapeDensePitch = Math.max(1, num(RT.padEscapeDensePitchMil, 50));
+  const escapeRowTol = Math.max(0.1, num(RT.padEscapeRowToleranceMil, 3));
+  const escapeStyle = /^(45|diagonal45|diagonal|trapezoid135)$/i.test(String(RT.padEscapeDirection || 'straight')) ? 'diagonal45' : 'straight';
+  const exitForPad = (p) => padExits.find((e) => e.designator === p.designator && String(e.padNumber) === String(p.padNumber));
+  function orient2(a, b, c) { return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]); }
+  function escapeSegmentsCross(a, b, c, d) {
+    const o1 = orient2(a, b, c), o2 = orient2(a, b, d), o3 = orient2(c, d, a), o4 = orient2(c, d, b);
+    return ((o1 > 1e-7 && o2 < -1e-7) || (o1 < -1e-7 && o2 > 1e-7)) && ((o3 > 1e-7 && o4 < -1e-7) || (o3 < -1e-7 && o4 > 1e-7));
+  }
+  for (const comp of comps) {
+    const cpads = padRecords.filter((p) => p.designator === comp.designator && exitForPad(p));
+    if (cpads.length < escapeMinPins) continue;
+    const cx = comp.box ? (comp.box.minX + comp.box.maxX) / 2 : 0;
+    const cy = comp.box ? (comp.box.minY + comp.box.maxY) / 2 : 0;
+    const buckets = new Map();
+    for (const p of cpads) {
+      const e = exitForPad(p), axis = e.axis;
+      const side = axis === 'H' ? (p.x >= cx ? 'right' : 'left') : (p.y >= cy ? 'top' : 'bottom');
+      const key = [p.layer || 1, axis, side].join('|');
+      const list = buckets.get(key) || []; list.push({ p, e, side }); buckets.set(key, list);
+    }
+    for (const [key, list] of buckets) {
+      if (list.length < escapeMinPins) continue;
+      const axis = list[0].e.axis, side = list[0].side;
+      list.sort((a, b) => axis === 'H' ? (a.p.y - b.p.y || Number(a.p.padNumber) - Number(b.p.padNumber)) : (a.p.x - b.p.x || Number(a.p.padNumber) - Number(b.p.padNumber)));
+      const rowCoords = list.map((x) => axis === 'H' ? x.p.x : x.p.y);
+      // 多排/阵列焊盘不是单排 QFP/SOIC 周边脚，保留旧逐盘输出，不做成组逃逸。
+      if (Math.max(...rowCoords) - Math.min(...rowCoords) > escapeRowTol) continue;
+      const pitches = [];
+      for (let i = 1; i < list.length; i++) pitches.push(axis === 'H' ? Math.abs(list[i].p.y - list[i - 1].p.y) : Math.abs(list[i].p.x - list[i - 1].p.x));
+      pitches.sort((a, b) => a - b);
+      const medianPitch = pitches.length ? pitches[Math.floor(pitches.length / 2)] : Infinity;
+      if (!(medianPitch > 0 && medianPitch <= escapeDensePitch)) continue;
+      const groupId = comp.designator + '.' + side;
+      const selected = new Set(list.map((x) => x.p));
+      // 先移除这一侧的旧逐盘锚点，再原子替换为一组；失败时输出 escapeFailed 而不留下半组。
+      for (let i = padExits.length - 1; i >= 0; i--) {
+        const e = padExits[i];
+        if (e.designator === comp.designator && Array.from(selected).some((x) => String(x.padNumber) === String(e.padNumber))) padExits.splice(i, 1);
+      }
+      const assigned = [];
+      let failure = '';
+      const used = new Set(padExits.map((e) => [round(e.exitX, 3), round(e.exitY, 3), e.layer || 1].join(',')));
+      for (let i = 0; i < list.length; i++) {
+        const p = list[i].p, old = list[i].e;
+        const configuredLen = num(RT.padEscapeLengthMil, num(RT.escapeLengthMil, 0));
+        const len = round(Math.max(minPadExit, configuredLen > 0 ? configuredLen : Math.max(p.width, p.height) / 2 + 8), 2);
+        const nx = side === 'right' ? 1 : (side === 'left' ? -1 : 0), ny = side === 'top' ? 1 : (side === 'bottom' ? -1 : 0);
+        const tx = axis === 'V' ? 1 : 0, ty = axis === 'H' ? 1 : 0;
+        const tangentSign = i < list.length / 2 ? -1 : 1;
+        const normalLen = escapeStyle === 'diagonal45' ? len / Math.SQRT2 : len;
+        const tangentLen = escapeStyle === 'diagonal45' ? tangentSign * len / Math.SQRT2 : 0;
+        const exitX = round(p.x + nx * normalLen + tx * tangentLen, 2), exitY = round(p.y + ny * normalLen + ty * tangentLen, 2);
+        const a = [p.x, p.y], b = [exitX, exitY];
+        const anchorKey = [round(exitX, 3), round(exitY, 3), old.layer || 1].join(',');
+        if (!(len > 0) || !isFinite(exitX) || !isFinite(exitY)) { failure = 'invalid-length-or-coordinate'; break; }
+        if (used.has(anchorKey)) { failure = 'duplicate-anchor:' + p.padNumber; break; }
+        if (cpads.some((q) => q !== p && Math.abs(q.x - exitX) <= q.width / 2 + 0.01 && Math.abs(q.y - exitY) <= q.height / 2 + 0.01)) { failure = 'anchor-pad-collision:' + p.padNumber; break; }
+        if (assigned.some((x) => {
+          const q = cpads.find((z) => String(z.padNumber) === String(x.padNumber));
+          return q && escapeSegmentsCross(a, b, [q.x, q.y], [x.exitX, x.exitY]);
+        })) { failure = 'crossing-escape:' + p.padNumber; break; }
+        assigned.push({
+          designator: p.designator, padNumber: p.padNumber, net: p.net, layer: old.layer,
+          axis, exitX, exitY, minStubMil: len,
+          escapeGroup: groupId, escapeIndex: i, escapeDirection: escapeStyle, escapeLengthMil: len,
+          side, pinOrder: axis === 'H' ? p.y : p.x,
+        });
+        used.add(anchorKey);
+      }
+      if (failure) {
+        const nets = Array.from(new Set(list.map((x) => x.p.net).filter(Boolean)));
+        escapeFailed.push({ code: 'escapeFailed', designator: comp.designator, side, padNumbers: list.map((x) => String(x.p.padNumber)), nets, reason: failure });
+        W.push('QFP/SOIC 成组逃逸失败 ' + groupId + ': ' + failure + '；该组未输出 padExits，请人工处理。');
+      } else {
+        for (const e of assigned) padExits.push(e);
+        escapeGroups.push({ group: groupId, designator: comp.designator, side, axis, direction: escapeStyle, pads: assigned.length, medianPitchMil: round(medianPitch, 3), padNumbers: assigned.map((e) => String(e.padNumber)) });
+      }
+    }
+  }
+
   const allNetSet = new Set(allNets.filter(Boolean));
   for (const n of padNetCount.keys()) allNetSet.add(n);
   const netNames = Array.from(allNetSet).sort();
@@ -550,6 +639,13 @@ try {
   };
   if (A.includeGeometry !== false) {
     routeGeometry.padExits = padExits;
+    routeGeometry.escapeGroups = escapeGroups;
+    routeGeometry.escapeFailed = escapeFailed;
+    routeGeometry.padEscapeConfig = {
+      groupMinPins: escapeMinPins, densePitchMil: escapeDensePitch, rowToleranceMil: escapeRowTol,
+      lengthMil: num(RT.padEscapeLengthMil, 0) > 0 ? num(RT.padEscapeLengthMil, 0) : 'legacy-pad-size-plus-8',
+      direction: escapeStyle, scope: 'single-row-qfp-soic-perimeter-only',
+    };
     routeGeometry.busGroups = busGroups;
     routeGeometry.decouplingOrder = decouplingOrder;
   }

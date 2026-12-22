@@ -1,7 +1,7 @@
 {
   "skill": "lceda-pro",
-  "version": "5.5.0",
-  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.5.0 全通用提速与质量增强版）：含批量器件引脚探测（sch_probe_parts）、看图草稿校验与抄画（带模糊引脚提示）、PCB 快照与铜厚探测、分区布局（zones）与合法化、AI 显式手工落线与实心铜皮（pcb_route 支持 fills[]/thermalVias/onlyMissing/suggestedFix 偏移建议与异网间距硬拦截；禁用 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST）、严格求解器（viaClearanceStrict 默认 true + guidedRoutes 关键网骨架引导 + autoNeckDown 细脚渐缩 + autoBatch 自动分批裁剪）、38 项审板（含 weakJunction 同网弱接头与 danglingStub 残尾）、精确单地网防旁路缝合与铺铜、官方 DRC、生产三件套，以及 9 个零依赖离线 Node 工具；工具总数 28。",
+  "version": "5.7.0",
+  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.7.0 全方位增强版）：29 个零依赖工具（20 画布/Source API + 9 离线 Node），含多候选布局/IC 旋转/局部精修/拥塞预估、协商布线/QFP 成组逃逸/回流孔建议/135° 蛇形、原理图零碰撞门禁/功能框/PinMux 校验、pcb_board_setup 板框与叠层规则计划、sync 前后差异报告；保留显式手工落线、异网间距门禁、人工确认、38 项审板与生产交付闭环。",
   "transport": {
     "cli": "lceda-pro",
     "sessionCommand": "lceda-pro open --path <project> --headless",
@@ -265,7 +265,7 @@
     {
       "name": "sch_from_spec",
       "script": "scripts/js/sch_from_spec.js",
-      "description": "按「器件清单 + 网络表」JSON 抄画原理图：查库放置器件、可自动布局、按 hybrid/wires/labels 自动导线或网络标签；电源/地默认用真正的 GND/VCC 网络符号（powerFlags:false 可退回标签），并用 sch_Netlist 逐引脚核对。只做复刻，不做电路设计；默认失败回滚。业务 ok=true 时仍必须检查 data.verification.netlist.ok。",
+      "description": "按器件清单与网络表抄画原理图：保留 Source 放置、hybrid 连线、网络符号和网表核对；v5.7 新增落盘前 collisionReport 零碰撞门禁、auto 一次放大间距重试、Bento-lite blocks 功能框与溢出报告。explicit 默认只 warn，文字尺寸为估算；标题/框 API 不可用只报告并标 UNMEASURED。",
       "canvasRequired": false,
       "opensDocument": true,
       "inputSchema": {
@@ -297,6 +297,12 @@
               "explicit"
             ],
             "description": "省略：全部器件有 x/y 则 explicit，否则 auto"
+          },
+          "collisionGate": {
+            "type": "string",
+            "enum": ["error", "warn", "off"],
+            "default": "error",
+            "description": "零碰撞门禁；explicit 布局默认只 warn，auto 默认 error 并重试一轮放大间距"
           },
           "wireMode": {
             "type": "string",
@@ -429,7 +435,7 @@
     {
       "name": "sync_to_pcb",
       "script": "scripts/js/sync_to_pcb.js",
-      "description": "打开并激活 PCB，把原理图变更导入 PCB（pcb_Document.importChanges force=true），保存并回读器件与网络。",
+      "description": "打开并激活 PCB，把原理图变更导入 PCB（pcb_Document.importChanges force=true），保存并回读器件与网络；新增同步前后 added/removed/renamedSuspects/net/footprint 差异报告，不改变导入语义。",
       "canvasRequired": true,
       "inputSchema": {
         "type": "object",
@@ -619,9 +625,44 @@
       "runtime": "lceda-invoke"
     },
     {
+      "name": "pcb_board_setup",
+      "script": "scripts/js/pcb_board_setup.js",
+      "description": "v5.7 板框/叠层/规则/板级禁布计划工具。支持矩形、圆角、多边形与 mil/mm；默认 dryRun:true，confirmed 才写，已有板框须 replace:true。只探测并调用官方 Polyline/DRC API；失败返回 API_UNAVAILABLE 与 GUI 坐标，不直写工程。安装孔和 keepout 仅计划。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": { "type": "string" },
+          "outline": {
+            "type": "object",
+            "description": "rectangle/rect：x,y,width,height,cornerRadius；polygon：points[[x,y],...] 或 [{x,y}]；units/unit=mil/mm"
+          },
+          "units": { "type": "string", "enum": ["mil", "mm"], "default": "mil" },
+          "dryRun": { "type": "boolean", "default": true },
+          "confirmed": { "type": "boolean", "default": false },
+          "replace": { "type": "boolean", "default": false },
+          "stackup": { "type": ["string", "object"], "description": "22 套预设 code，或 layers/outerCuOz/innerCuOz/prepregHmil/er 显式对象" },
+          "stackupCode": { "type": "string" },
+          "mountingHoles": { "type": "array", "description": "仅计划，不创建孔" },
+          "includeKeepout": { "type": "boolean", "default": true },
+          "connectorClearanceMil": { "type": "number", "default": 200 },
+          "connectorDirections": { "type": "object" },
+          "spec": { "type": "object", "description": "仅显式 highVoltageNets/highVoltage.clearance 才生成高压爬电计划" },
+          "currentA": { "type": "number", "default": 1 },
+          "tempRiseC": { "type": "number", "default": 10 },
+          "lineWidthMil": { "type": "number", "default": 6 },
+          "bboxToleranceMil": { "type": "number", "default": 0.5 },
+          "save": { "type": "boolean", "default": true },
+          "profile": { "type": "object" }
+        },
+        "additionalProperties": true
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
       "name": "pcb_place",
       "script": "scripts/js/pcb_place.js",
-      "description": "基于电气原理与量产美学的 PCB 布局引擎（v3.2，不调用官方 autoLayout）：五大功能簇绑定（真去耦贴 IC 电源脚且 GND 朝外、晶振+对称负载电容、ESD 贴连接器、LDO/DCDC 电源簇靠近入口、LED+电阻/按键+RC 成对伴随）、排针/接插件平行贴边与 0/90/180/270° 总线顺位旋转解缠（联立优化 HPWL 与飞线交叉数 crossings）、阻容成排成列对齐（Bank Alignment）与统一朝向、板面空间利用率紧凑聚拢与防孤岛扇出走廊、丝印位号自动避焊盘与 0°/90° 规范化（pcb_PrimitiveAttribute）、纯几何合法化与 PLACEMENT_NOT_LEGAL 质量关卡。",
+      "description": "多候选 PCB 布局引擎：保留功能簇绑定、贴边/分区/丝印与纯几何合法化，新增 IC 旋转进入精修移动集、确定性局部搜索、200mil 网格拥塞预估、前 K 个 restart 独立合法化与 candidates 代价分解；单调回退保证精修不劣于精修前最优合法解。",
       "canvasRequired": true,
       "inputSchema": {
         "type": "object",
@@ -666,7 +707,12 @@
           },
           "allowIcRotation": {
             "type": "boolean",
-            "description": "允许 IC 旋转（默认 false 以维持 Pin 1 方向一致）"
+            "description": "允许 IC 旋转（v5.7 默认 true；锁定/fixed/天线/连接器规则不变）"
+          },
+          "candidateIndex": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "选择 candidates 中按真实代价升序排列的候选；省略选 0（最优）"
           },
           "allowConnectorRotation": {
             "type": "boolean",
@@ -684,7 +730,7 @@
     {
       "name": "pcb_route_plan",
       "script": "scripts/js/pcb_route_plan.js",
-      "description": "布线前只读规划器（v3.2，每次手工布线前必跑）：输出 7 类网络分类与建议线宽/过孔、IPC-2152 载流、工程 DRC 硬下限（board.planRules）；返回增强版 routeContext（含 pads、padExits 矩形 SMD 焊盘正交中心扇出点、busGroups 成组总线河道排序与留缝建议、decouplingOrder 电源先经去耦焊盘顺序、viaBudget 晶振0孔与全板过孔预算、groundStrategy 2层底层完整地策略、ratlines/lines/vias）。禁用自动布线。",
+      "description": "布线前只读规划器：输出 7 类网络分类、建议线宽/过孔与工程 DRC 硬下限；routeContext 保留 pads/ratlines/lines/vias/busGroups，新增同器件同侧密脚互斥且不交叉的成组 QFP/SOIC padExits 逃逸锚点及 escapeFailed 清单；BGA 多排逃逸不在本版。",
       "canvasRequired": true,
       "inputSchema": {
         "type": "object",
@@ -972,7 +1018,7 @@
       "name": "pcb_route_solve",
       "script": "scripts/js/pcb_route_solve.js",
       "canvasRequired": false,
-      "description": "本 skill 自研离线确定性布线求解器（v5.3，非嘉立创官方自动布线，纯 Node）：TypedArray+二叉堆 A* + 走廊优先 + 层感知启发式（默认 heuristicWeight=1.25）+ 默认 viaClearanceStrict=true（0 过孔间距违规）+ rip-up 与面向目标侧剥洋葱重排 + busGroups 高速等长/差分对。关键网默认拒绝标记 manualRequired；结果须经 pcb_route dryRun 异网间距门禁与人工确认落线。",
+      "description": "本 skill 自研离线确定性布线求解器（v5.7，纯 Node）：TypedArray+二叉堆 A*、viaClearanceStrict、rip-up、busGroups，新增 PathFinder-lite history/present 协商、QFP 逃逸段、suggestedReturnVias 与 trapezoid135 蛇形。关键网仍默认 manualRequired；结果只作候选，须经 pcb_route dryRun 与人工确认。",
       "inputSchema": {
         "type": "object",
         "additionalProperties": true,
@@ -996,7 +1042,7 @@
           },
           "options": {
             "type": "object",
-            "description": "gridMil(默认5)/clearanceMil(默认6)/layers/viaPenaltyMil(180)/turnPenaltyMil(25)/bottomCostFactor(1.6)/nearObstaclePenaltyMil(3)/maxExpansions(500000)/heuristicWeight(默认1.25)/corridorFirst(默认true)/corridorMarginMil(240)/viaClearanceStrict(默认true)/ripUp(默认true)/ripUpDetourRatio(1.8)/ripUpRounds(6)/ripUpMaxBlockers(4)/allowCritical(默认false)/allowBusGroup(默认false)/busGroups"
+            "description": "既有 grid/clearance/layers/via/ripUp/busGroups 参数不变；新增 negotiation(默认true，false=v5.6逐字段兼容)、negotiationHistoryIncrement(1)、historyWeight(0.35)、presentPenaltyMil(40)、returnViaSuggestions(true)、returnViaMaxDistMil(80)、returnViaMinSignalVias(2)、serpentineStyle(trapezoid135|legacy)"
           }
         }
       },
@@ -1413,8 +1459,8 @@
       "script": "scripts/js/pcb_calc.js",
       "canvasRequired": false,
       "runtime": "node-offline",
-      "description": "零依赖 Node 离线工程计算器（IPC-2221 线宽/载流、过孔载流、IPC-2141 微带/带状线单端与差分阻抗、IPC-2221B 电气间距、延迟、热过孔、λ/20 缝合孔、20H、过孔电感、PDN 目标阻抗、电源路径评级，共 14 项命令）。",
-      "cli": "node scripts/js/pcb_calc.js <width|current|table|via|z0|zdiff|spacing|delay|thermal|viafence|inset|viaind|pdn|path> [args...]",
+      "description": "零依赖 Node 离线工程计算器（IPC-2221 线宽/载流、过孔载流、IPC-2141 微带/带状线单端与差分阻抗、IPC-2221B 电气间距、延迟、热过孔、λ/20 缝合孔、20H、过孔电感、PDN 目标阻抗、电源路径评级；v5.6 新增 stackups 与 z0/zdiff 的 --stackup，共 15 项命令、22 套嘉立创叠层预设）。",
+      "cli": "node scripts/js/pcb_calc.js <width|current|table|via|z0|zdiff|stackups|spacing|delay|thermal|viafence|inset|viaind|pdn|path> [args...]",
       "inputSchema": {
         "type": "object",
         "additionalProperties": true,
@@ -1468,8 +1514,8 @@
       "script": "scripts/js/skill_doctor.js",
       "canvasRequired": false,
       "runtime": "node-offline",
-      "description": "v5.3 零依赖 Node 环境与工具链体检：检测 Node.js、lceda-pro CLI、Python 真实可用性（识别 Windows 应用商店占位程序）、shapely/pypdf 可选依赖及 tools.json/skill.yaml 清单一致性。",
-      "cli": "node scripts/js/skill_doctor.js [--text] [--live]",
+      "description": "v5.6 零依赖 Node 环境与工具链体检：检测 Node.js、lceda-pro CLI、Python 真实可用性（识别 Windows 应用商店占位程序）、shapely/pypdf 可选依赖及 tools.json/skill.yaml 清单一致性；优先探测运行中的编辑器自带 CLI，--live 按 doctor 严格判据（退出码 0 + ok + connected + versionMatch，resultChannel 不为 false）裁定，--strict 失败退出 2。",
+      "cli": "node scripts/js/skill_doctor.js [--text] [--live] [--strict]",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -1479,6 +1525,10 @@
             "default": false
           },
           "live": {
+            "type": "boolean",
+            "default": false
+          },
+          "strict": {
             "type": "boolean",
             "default": false
           }
@@ -1541,7 +1591,7 @@
       "script": "scripts/js/spec_draft_validate.js",
       "canvasRequired": false,
       "runtime": "node-offline",
-      "description": "v5.3 看参考图抄画原理图 spec 草稿校验器：校验位号重复/引脚冲突/未定义器件/易错 C 编号（如 C1523），若存在任何读图不确定项（uncertain）强制返回 UNCERTAIN_ITEMS_REMAINING 拦截，确认清零后可输出干净 spec 给 sch_from_spec。",
+      "description": "看参考图抄画 spec 草稿校验器：保留位号/引脚/uncertain 校验，新增基于 spec 或 sch_probe_parts pinFunctions 的 PinMux 冲突、电源/地引脚完整性与去耦轨启发式检查；无功能数据明确 UNMEASURED，不内置 MCU 数据库。",
       "cli": "node scripts/js/spec_draft_validate.js <draft-spec.json> [--clean-out clean-spec.json]",
       "inputSchema": {
         "type": "object",
@@ -1634,6 +1684,7 @@
       "PROFILE_INVALID",
       "NEED_CONFIRMATION",
       "API_UNAVAILABLE",
+      "DRC_WRITE_UNCONFIRMED",
       "NO_GROUND_NET",
       "MANUAL_ROUTING_REQUIRED",
       "UNKNOWN_NET",

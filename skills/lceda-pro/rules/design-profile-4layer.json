@@ -137,6 +137,17 @@
       "^GND_?DIG"
     ]
   },
+  "autoRetryGapScale": 1.5,
+  "blockPadding": 20,
+  "blockTitleHeight": 30,
+  "blockWidth": 520,
+  "blockCategories": {
+    "POWER": ["LDO", "DC.?DC", "BUCK", "BOOST", "REGULATOR", "VREG", "^PWR"],
+    "CONTROL": ["^U\\d", "^IC\\d", "MCU", "CPU", "PROCESSOR"],
+    "INTERFACE": ["^J\\d", "^P\\d", "^CN\\d", "USB", "UART", "RS.?485", "ETHERNET"],
+    "ANALOG": ["^A\\d", "ADC", "DAC", "OPA", "SENSOR", "ANALOG"],
+    "DRIVER": ["^Q\\d", "^M\\d", "MOS", "DRIVER", "DRV"]
+  },
   "widthMil": {
     "signal": 5,
     "power": 16,
@@ -210,7 +221,7 @@
     "legalizeSearchStepMil": 20,
     "allowRotation": true,
     "allowConnectorRotation": true,
-    "allowIcRotation": false,
+    "allowIcRotation": true,
     "uniformPassiveOrientation": true,
     "orientGndPadOutward": true,
     "crossingPenaltyMil": 40,
@@ -308,6 +319,32 @@
     "edgeHugAntennas": true,
     "antennaEdgeMarginMil": 0,
     "antennaKeepawayMil": 120,
+    "topK": 3,
+    "congestion": {
+      "cellMil": 200,
+      "routingPitchMil": 12,
+      "maxWeightMil": 120,
+      "meanWeightMil": 20,
+      "overloadWeightMil": 80
+    },
+    "refinement": {
+      "enabled": true,
+      "iterations": 240,
+      "maxTimeMs": 1500,
+      "initialTemperatureMil": 80,
+      "cooling": 0.985,
+      "translationRadiusMil": 80
+    },
+    "costWeights": {
+      "overlap": 1000000000,
+      "outOfBounds": 1000000000,
+      "keepout": 1000000,
+      "zone": 1000000,
+      "edge": 1000000,
+      "decouplingDistanceMil": 0.5,
+      "crystalDistanceMil": 0.8,
+      "stickyDistanceMil": 0.08
+    },
     "silkscreen": {
       "autoTidy": true,
       "hideValueOnSilk": true,
@@ -330,6 +367,11 @@
     "forbidRightAngle": false,
     "simplifyCollinear": true,
     "minPadExitMil": 10,
+    "padEscapeGroupMinPins": 4,
+    "padEscapeDensePitchMil": 50,
+    "padEscapeRowToleranceMil": 3,
+    "padEscapeLengthMil": 0,
+    "padEscapeDirection": "straight",
     "maxDetourRatio": 1.8,
     "maxStairTurns": 4,
     "crystalMaxVias": 0,
@@ -358,7 +400,15 @@
       "GNDA",
       "GNDD"
     ],
-    "autoConfirm": false
+    "autoConfirm": false,
+    "negotiation": true,
+    "negotiationHistoryIncrement": 1,
+    "historyWeight": 0.35,
+    "presentPenaltyMil": 40,
+    "returnViaSuggestions": true,
+    "returnViaMaxDistMil": 80,
+    "returnViaMinSignalVias": 2,
+    "serpentineStyle": "trapezoid135"
   },
   "pour": {
     "enabled": true,
@@ -396,6 +446,7 @@
     "keepout": {
       "refreshSkillKeepouts": true,
       "excludePads": true,
+      "connectorClearanceMil": 200,
       "categories": {
         "antenna": {
           "patterns": [

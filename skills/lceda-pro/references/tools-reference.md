@@ -1,4 +1,4 @@
-# lceda-pro 工具参数详解、配置表与已知限制（v5.5.0）
+# lceda-pro 工具参数详解、配置表与已知限制（v5.6.0）
 
 > 本文件收纳从根 `SKILL.md` 移出的逐工具细节、profile 配置项与已知边界，按需查阅。日常快速入口与强制约束见根目录 `SKILL.md`。
 
@@ -57,3 +57,16 @@
 - **物理 SI/EMC 仿真**：本 Skill 提供几何/等长/间距/3W/过孔/回流检查与 IPC 估算公式，**不做**三维电磁场/信号完整性/阻抗实测仿真；高速阻抗与叠层必须以板厂叠层报告和实测为准。
 - **API 现查**：写扩展代码时优先用 `lceda-pro doc api --search/--class-name` 或 `lceda-pro doc format --search` 核对当前客户端真实签名；高频类见 `references/quick-ref/` 分片。
 - **headless 截图**：headless 下 `zoomToRegion` 可能不生效，截图仅作人工参考，不作为坐标验收依据。
+
+## 5. v5.6 新增（`pcb_calc` / `skill_doctor` / `detect-easyeda-cli.ps1`）
+
+- **`pcb_calc.js stackups [--layers N]`**：列出 `rules/jlc-stackups.json` 的 22 套嘉立创叠层预设（h/Dk/外内铜厚）；
+  `z0` / `zdiff` 新增 `--stackup <代码>`，仅外层 `microstrip` 自动带出 `h/t/er`；显式 `--h/--t/--er` 会覆盖预设。
+  `--type stripline` 仍要显式几何（不套 `--stackup`）。`stackups` 让命令总数变为 15（原 14 项不变）。
+  预设只是设计初筛；`z0`/`zdiff` 仍是近似式，详见 `references/jlc-stackup-impedance.md`。
+- **`skill_doctor.js --live`**：优先探测**运行中编辑器**同一安装目录的 CLI；新增 `lceda.source` / `running`、`doctorVerdict` 与 `gate`。
+  doctor 严格判据：退出码 0、信封 `ok`、`value.connected`、`value.versionMatch` 均为 true，且 `value.resultChannel` 不为 false。
+  加 `--strict`（隐含 `--live`）时该判据不通过或未找到客户端 → **退出码 2**；不加 `--strict` 的 `--live` 仍只报告、退出码 0。
+- **`detect-easyeda-cli.ps1`**：`-Doctor` 现在多输出 `exitCode` / `versionMatch` / `resultChannel` / `passed` / `reasons`，
+  并优先选运行中的编辑器；`-Text` 会打印「发现来源」。它用 `System.Diagnostics.Process` 取可靠退出码（`Start-Process -PassThru` 在本机对 `lceda-pro.exe` 取不到 `ExitCode`）。
+- **安装态修复**：`skill/package.json` 固定 CommonJS 作用域；插件根仍为 ESM。这样安装为 DSH 插件后 `node scripts/js/...` 才能直接运行。

@@ -1,5 +1,7 @@
 # v4.0 质量关卡与证据纪律（学习两套参考 skill 后写进本 skill 的可执行口径）
 
+> v5.6 补充：三值判定（PASS / FAIL / UNMEASURED）、证据失效传播、双轮重载幂等与改版影响分析见 [verification-ladder.md](verification-ladder.md)。
+
 > 参考来源（仅思路）：
 > - `yyy-skill`（MIT）：`references/compact-routing.md` RT-13/RT-14、`references/pcb-workflow.md`
 >   三条铁律、`references/known-limits.md` 三档报告、`scripts/pcb_route_gate.py` / `pcb_spacing.py`。

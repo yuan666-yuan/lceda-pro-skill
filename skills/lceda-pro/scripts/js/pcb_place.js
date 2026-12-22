@@ -21,7 +21,7 @@ const DEFAULTS = {
   placement: {
     gridMil: 10, componentClearanceMil: 20, icCourtyardExtraMil: 35, gndCorridorExtraMil: 15, edgeClearanceMil: 40, iterations: 180, restarts: 8, seed: 12345,
     legalizeMaxIterations: 3000, legalizeSearchStepMil: 20,
-    allowRotation: true, allowConnectorRotation: true, allowIcRotation: false,
+    allowRotation: true, allowConnectorRotation: true, allowIcRotation: true,
     uniformPassiveOrientation: true, orientGndPadOutward: true,
     crossingPenaltyMil: 45, compactPullWeight: 0.18, targetDensityRange: [0.2, 0.5],
     alignPolishMil: 25, bankAlignToleranceMil: 35, bankUniformPitch: true,
@@ -40,6 +40,19 @@ const DEFAULTS = {
     antennaPatterns: ['^ANT', '^U_ANT', '^AE\\d', '^RF_?ANT', '^WIFI_?ANT', '^BT_?ANT'],
     centerMainIC: true, edgeHugConnectors: true, connectorEdgeMarginMil: 0,
     edgeHugAntennas: true, antennaEdgeMarginMil: 0, antennaKeepawayMil: 120,
+    topK: 3,
+    congestion: {
+      cellMil: 200, routingPitchMil: 12, maxWeightMil: 120, meanWeightMil: 20, overloadWeightMil: 80,
+    },
+    refinement: {
+      enabled: true, iterations: 240, maxTimeMs: 1500,
+      initialTemperatureMil: 80, cooling: 0.985, translationRadiusMil: 80,
+    },
+    costWeights: {
+      overlap: 1000000000, outOfBounds: 1000000000, keepout: 1000000, zone: 1000000, edge: 1000000,
+      decouplingDistanceMil: 0.5, crystalDistanceMil: 0.8, stickyDistanceMil: 0.08,
+    },
+    decouplingMaxDistanceMil: 100, crystalMaxDistanceMil: 150,
     silkscreen: {
       autoTidy: true, hideValueOnSilk: true, allowedOrientations: [0, 90],
       passiveFontSizeMil: 32, passiveLineWidthMil: 5, icFontSizeMil: 40, icLineWidthMil: 6,
@@ -219,6 +232,54 @@ try {
   const edge = num(PL.edgeClearanceMil, 40);
   const clear = num(PL.componentClearanceMil, 20);
   const grid = Math.max(1, num(PL.gridMil, 10));
+  let copperLayers = Math.max(1, Math.round(num(P.board && P.board.copperLayers, 2)));
+  try {
+    if (eda.pcb_Layer && typeof eda.pcb_Layer.getTheNumberOfCopperLayers === 'function') {
+      copperLayers = Math.max(1, Math.round(num(await eda.pcb_Layer.getTheNumberOfCopperLayers(), copperLayers)));
+    }
+  } catch (e) { W.push('铜层数读取失败，拥塞容量按 ' + copperLayers + ' 层估算：' + msgOf(e)); }
+
+  // 禁布区既用于硬代价，也从网格可用面积中扣除。显式 rect 便于离线规划；
+  // 画布 Region 只读取 ID/bbox/layer/ruleType，不依赖任何自动布局 API。
+  const keepoutBoxes = [];
+  function addKeepoutBox(src, fallbackName) {
+    if (!src) return;
+    const r = src.rect || src.bounds || src;
+    const minX = num(r.minX != null ? r.minX : r.x1, NaN), maxX = num(r.maxX != null ? r.maxX : r.x2, NaN);
+    const minY = num(r.minY != null ? r.minY : r.y1, NaN), maxY = num(r.maxY != null ? r.maxY : r.y2, NaN);
+    if (![minX, maxX, minY, maxY].every(isFinite)) return;
+    let layers = Array.isArray(src.layers) ? src.layers.map(Number).filter(isFinite) : null;
+    if (!layers && src.layer != null && Number(src.layer) > 0) layers = [Number(src.layer)];
+    keepoutBoxes.push({
+      name: String(src.name || fallbackName || 'keepout'),
+      minX: Math.min(minX, maxX), maxX: Math.max(minX, maxX), minY: Math.min(minY, maxY), maxY: Math.max(minY, maxY),
+      layers,
+    });
+  }
+  const explicitKeepouts = (Array.isArray(A.keepouts) ? A.keepouts : []).concat(Array.isArray(PL.keepouts) ? PL.keepouts : []);
+  explicitKeepouts.forEach((k, i) => addKeepoutBox(k, 'explicit-' + i));
+  try {
+    if (eda.pcb_PrimitiveRegion && typeof eda.pcb_PrimitiveRegion.getAll === 'function') {
+      const regions = (await eda.pcb_PrimitiveRegion.getAll()) || [];
+      const ids = [];
+      for (const r of regions) {
+        const rt = typeof r.getState_RuleType === 'function' ? r.getState_RuleType() : (typeof r.getState_RuleTypes === 'function' ? r.getState_RuleTypes() : 5);
+        const rts = Array.isArray(rt) ? rt : [rt];
+        if (!rts.some((x) => Number(x) === 5 || Number(x) === 7)) continue;
+        const id = r.getState_PrimitiveId && r.getState_PrimitiveId();
+        if (id) ids.push({ id, region: r });
+      }
+      for (const it of ids) {
+        try {
+          const b = await eda.pcb_Primitive.getPrimitivesBBox([it.id]);
+          if (b) addKeepoutBox(Object.assign({}, b, {
+            name: it.region.getState_RegionName ? it.region.getState_RegionName() : it.id,
+            layer: it.region.getState_Layer ? it.region.getState_Layer() : 0,
+          }), it.id);
+        } catch (e) { W.push('禁布区 bbox 读取失败 ' + it.id + ': ' + msgOf(e)); }
+      }
+    }
+  } catch (e) { W.push('禁布区读取失败：' + msgOf(e)); }
 
   // ---------- 固定/可动 ----------
   const fixedSet = new Set((Array.isArray(A.fixed) ? A.fixed : []).map(String));
@@ -289,10 +350,10 @@ try {
         if (ip.ci === c.index || ip.net !== pNet) continue;
         const ic = comps[ip.ci];
         const d = Math.hypot(ic.cx + ip.dx - c.cx, ic.cy + ip.dy - c.cy);
-        if (!best || d < best.d) best = { d, ci: ip.ci, dx: ip.dx, dy: ip.dy, weight: dWeight, kind: 'decoupling' };
+        if (!best || d < best.d) best = { d, ci: ip.ci, dx: ip.dx, dy: ip.dy, net: pNet, weight: dWeight, kind: 'decoupling' };
       }
     }
-    if (best) { c.sticky = best; c.stickies.push(best); stickyCount += 1; }
+        if (best) { c.sticky = best; c.stickies.push(best); stickyCount += 1; }
   }
   // 2) 晶振 -> MCU 时钟脚；负载电容 -> 晶振
   const crystalSignalNets = new Map();
@@ -307,7 +368,7 @@ try {
         if (ip.ci === c.index || ip.net !== sn) continue;
         const ic = comps[ip.ci];
         const d = Math.hypot(ic.cx + ip.dx - c.cx, ic.cy + ip.dy - c.cy);
-        if (!best || d < best.d) best = { d, ci: ip.ci, dx: ip.dx, dy: ip.dy, weight: cWeight, kind: 'crystal' };
+        if (!best || d < best.d) best = { d, ci: ip.ci, dx: ip.dx, dy: ip.dy, net: sn, weight: cWeight, kind: 'crystal' };
       }
     }
     if (best) { c.stickies.push(best); crystalAttached += 1; }
@@ -502,6 +563,147 @@ try {
     else if (c.edge === 'bottom') p.y = b.minY;
     else if (c.edge === 'top') p.y = b.maxY;
     return p;
+  }
+
+  // ---------- v5.7：200mil 需求/容量拥塞网格（启发式预估，不是实测布通率） ----------
+  const congestionCfg = PL.congestion || {};
+  const congestionCell = Math.max(20, num(congestionCfg.cellMil, 200));
+  const congestionPitch = Math.max(1, num(congestionCfg.routingPitchMil, 12));
+  const congestionNx = Math.max(1, Math.ceil(boardW / congestionCell));
+  const congestionNy = Math.max(1, Math.ceil(boardH / congestionCell));
+  function rectIntersectionArea(a, b) {
+    return Math.max(0, Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX))
+      * Math.max(0, Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY));
+  }
+  function computeCongestion(posOf) {
+    const bins = [];
+    for (let y = 0; y < congestionNy; y += 1) {
+      for (let x = 0; x < congestionNx; x += 1) {
+        const minX = boardBox.minX + x * congestionCell, minY = boardBox.minY + y * congestionCell;
+        const maxX = Math.min(boardBox.maxX, minX + congestionCell), maxY = Math.min(boardBox.maxY, minY + congestionCell);
+        bins.push({ x, y, minX, minY, maxX, maxY, demandMil: 0, capacityMil: 0, usableAreaSqMil: 0, componentAreaSqMil: 0 });
+      }
+    }
+    const binAt = (x, y) => {
+      const bx = Math.max(0, Math.min(congestionNx - 1, Math.floor((x - boardBox.minX) / congestionCell)));
+      const by = Math.max(0, Math.min(congestionNy - 1, Math.floor((y - boardBox.minY) / congestionCell)));
+      return bins[by * congestionNx + bx];
+    };
+    // 局部网的焊盘飞线按曼哈顿需求长度分配到经过的网格；全局地网与 >8 盘网剔除。
+    for (const n of nets) {
+      if (n.cls === 'ground' || n.pads.length < 2 || n.pads.length > 8) continue;
+      for (let pi = 0; pi + 1 < n.pads.length; pi += 1) {
+        const a = n.pads[pi], b = n.pads[pi + 1];
+        if (a.ci === b.ci) continue;
+        const ca = comps[a.ci], cb = comps[b.ci], pa = posOf(ca), pb = posOf(cb);
+        const ra = rotVec(a.dx, a.dy, pa.dRot || 0, ca.layer), rb = rotVec(b.dx, b.dy, pb.dRot || 0, cb.layer);
+        const ax = pa.x + ra.dx, ay = pa.y + ra.dy, bx = pb.x + rb.dx, by = pb.y + rb.dy;
+        const len = Math.abs(bx - ax) + Math.abs(by - ay);
+        if (len <= 0.001) continue;
+        const touched = new Set();
+        const samples = Math.max(1, Math.ceil(Math.max(Math.abs(bx - ax), Math.abs(by - ay)) / (congestionCell * 0.5)));
+        for (let s = 0; s <= samples; s += 1) {
+          const t = s / samples, bin = binAt(ax + (bx - ax) * t, ay + (by - ay) * t);
+          touched.add(bin.y * congestionNx + bin.x);
+        }
+        for (const bi of touched) bins[bi].demandMil += len / touched.size;
+      }
+    }
+    const layerIds = Array.from({ length: copperLayers }, (_, i) => (i === 0 ? 1 : (i === 1 ? 2 : 14 + i)));
+    for (const bin of bins) {
+      let freeTotal = 0;
+      for (const layer of layerIds) {
+        let used = 0;
+        for (const c of comps) {
+          if (c.layer !== layer) continue;
+          const p = posOf(c), hw = halfW(c, p.dRot || 0), hh = halfH(c, p.dRot || 0);
+          const area = rectIntersectionArea(bin, { minX: p.x - hw, maxX: p.x + hw, minY: p.y - hh, maxY: p.y + hh });
+          used += area;
+          if (layer === 1 || layer === 2) bin.componentAreaSqMil += area;
+        }
+        for (const k of keepoutBoxes) if (!k.layers || k.layers.includes(layer)) used += rectIntersectionArea(bin, k);
+        const free = Math.max(0, (bin.maxX - bin.minX) * (bin.maxY - bin.minY) - used);
+        freeTotal += free;
+        bin.usableAreaSqMil += free;
+      }
+      bin.capacityMil = freeTotal / congestionPitch;
+      bin.ratio = bin.demandMil > 0 ? bin.demandMil / Math.max(1, bin.capacityMil) : 0;
+    }
+    let max = 0, sum = 0, overload = 0, demandBins = 0, overloadedDemandBins = 0;
+    for (const b of bins) {
+      if (b.ratio > max) max = b.ratio;
+      sum += b.ratio;
+      if (b.demandMil > 0) {
+        demandBins += 1;
+        if (b.ratio > 1) { overload += b.ratio - 1; overloadedDemandBins += 1; }
+      }
+    }
+    const hottest = bins.filter((b) => b.demandMil > 0).sort((a, b) => (b.ratio - a.ratio) || (b.demandMil - a.demandMil) || (a.y - b.y) || (a.x - b.x)).slice(0, 5).map((b) => ({
+      x: b.x, y: b.y,
+      bounds: { minX: round(b.minX), minY: round(b.minY), maxX: round(b.maxX), maxY: round(b.maxY) },
+      demandMil: round(b.demandMil), capacityMil: round(b.capacityMil), ratio: round(b.ratio, 4),
+      usableAreaSqMil: round(b.usableAreaSqMil), componentAreaSqMil: round(b.componentAreaSqMil),
+    }));
+    const mean = bins.length ? sum / bins.length : 0;
+    const cost = max * num(congestionCfg.maxWeightMil, 120)
+      + mean * num(congestionCfg.meanWeightMil, 20)
+      + overload * num(congestionCfg.overloadWeightMil, 80);
+    return {
+      cellMil: congestionCell, grid: { columns: congestionNx, rows: congestionNy }, copperLayers,
+      max: round(max, 4), mean: round(mean, 4), overload: round(overload, 4), cost,
+      hottest,
+      estimatedUnroutableRatio: round(demandBins ? overloadedDemandBins / demandBins : 0, 4),
+      metricKind: 'heuristic-demand-capacity-estimate', measuredRoutability: false,
+      note: '需求来自局部网焊盘飞线曼哈顿长度，容量来自扣除器件/禁布后的可用面积；仅为拥塞代理，不是实测布通率。',
+    };
+  }
+  const costWeights = PL.costWeights || {};
+  function costMetrics(posOf, hp, cr, ov) {
+    const congestion = computeCongestion(posOf);
+    let decouplingDistanceMil = 0, crystalDistanceMil = 0, stickyDistanceMil = 0;
+    let keepoutViolations = 0, zoneViolations = 0, edgeViolations = 0;
+    for (const c of comps) {
+      const p = posOf(c), dr = p.dRot || 0;
+      for (const st of (c.stickies || [])) {
+        const target = comps[st.ci], tp = posOf(target);
+        const rv = rotVec(st.dx || 0, st.dy || 0, tp.dRot || 0, target.layer);
+        let sx = p.x, sy = p.y;
+        if (st.kind === 'decoupling') {
+          const sp = c.pads.find((pad) => pad.net === st.net) || c.pads.find((pad) => classifyNet(pad.net) === 'power' || classifyNet(pad.net) === 'highCurrent');
+          if (sp) { const sr = rotVec(sp.dx, sp.dy, dr, c.layer); sx += sr.dx; sy += sr.dy; }
+        }
+        const dist = Math.hypot(sx - (tp.x + rv.dx), sy - (tp.y + rv.dy));
+        if (st.kind === 'decoupling') decouplingDistanceMil += dist;
+        else if (st.kind === 'crystal') crystalDistanceMil += dist;
+        else stickyDistanceMil += dist;
+      }
+      const cb = { minX: p.x - halfW(c, dr), maxX: p.x + halfW(c, dr), minY: p.y - halfH(c, dr), maxY: p.y + halfH(c, dr) };
+      for (const k of keepoutBoxes) {
+        if ((!k.layers || k.layers.includes(c.layer)) && rectIntersectionArea(cb, k) > 0.01) keepoutViolations += 1;
+      }
+      if (c.zone) {
+        const z = c.zone, zm = z.marginMil || 0;
+        if (cb.minX < z.minX + zm - 0.5 || cb.maxX > z.maxX - zm + 0.5 || cb.minY < z.minY + zm - 0.5 || cb.maxY > z.maxY - zm + 0.5) zoneViolations += 1;
+      }
+      if (c.edge) {
+        const b = boundsOf(c, dr);
+        if ((c.edge === 'left' && Math.abs(p.x - b.minX) > 0.5) || (c.edge === 'right' && Math.abs(p.x - b.maxX) > 0.5)
+          || (c.edge === 'bottom' && Math.abs(p.y - b.minY) > 0.5) || (c.edge === 'top' && Math.abs(p.y - b.maxY) > 0.5)) edgeViolations += 1;
+      }
+    }
+    const hardViolations = ov.pairs + ov.oob + keepoutViolations + zoneViolations + edgeViolations;
+    const cost = hp + cr * crossingPenalty + congestion.cost
+      + decouplingDistanceMil * num(costWeights.decouplingDistanceMil, 0.5)
+      + crystalDistanceMil * num(costWeights.crystalDistanceMil, 0.8)
+      + stickyDistanceMil * num(costWeights.stickyDistanceMil, 0.08)
+      + ov.pairs * num(costWeights.overlap, 1e9) + ov.oob * num(costWeights.outOfBounds, 1e9)
+      + keepoutViolations * num(costWeights.keepout, 1e6) + zoneViolations * num(costWeights.zone, 1e6)
+      + edgeViolations * num(costWeights.edge, 1e6);
+    return {
+      hp, cr, ov, congestion, cost, hardViolations,
+      decouplingDistanceMil, crystalDistanceMil, stickyDistanceMil,
+      keepoutViolations, zoneViolations, edgeViolations,
+    };
   }
   // 代表性飞线段集合（用于快速计算总线/信号交叉数，从源头解开排针与外围飞线麻花）
   const crossingPairs = [];
@@ -789,6 +991,7 @@ try {
   const baseline = hpwl(baselinePosOf);
   const baselineOv = overlapStats(baselinePosOf);
   const baselineCrossings = countCrossings(baselinePosOf);
+  const restartCandidates = [];
   let best = null;
   for (let r = 0; r < restarts; r += 1) {
     let init;
@@ -819,17 +1022,17 @@ try {
     const hp = hpwl((c) => pos.get(c.index));
     const cr = countCrossings((c) => pos.get(c.index));
     const score = hp + cr * crossingPenalty + ov.pairs * 1e9 + ov.oob * 1e9 + ov.area;
-    if (!best || score < best.score) best = { pos, hp, cr, ov, score, restart: r };
+    const candidate = { pos, hp, cr, ov, score, restart: r };
+    restartCandidates.push(candidate);
+    if (!best || score < best.score) best = candidate;
   }
 
+  function polishCandidate(best) {
   const legalized = legalizePositions(best.pos);
   best.ov = legalized.ov;
   best.hp = hpwl((c) => best.pos.get(c.index));
   best.cr = countCrossings((c) => best.pos.get(c.index));
   best.score = best.hp + best.cr * crossingPenalty + best.ov.pairs * 1e9 + best.ov.oob * 1e9 + best.ov.area;
-  if (legalized.relocated > 0) W.push('去重叠合法化：把 ' + legalized.relocated + ' 个夹在固定障碍之间的器件挪到了最近空位');
-  if (legalized.ov.pairs > 0) W.push('去重叠合法化后仍有 ' + legalized.ov.pairs + ' 对重叠（' + legalized.iterations + ' 次推开）');
-
   // ---------- 离散旋转解缠（排针顺位翻转 + 2脚阻容 GND 焊盘朝外） ----------
   function hpwlRot(posOf) {
     let total = 0;
@@ -868,7 +1071,7 @@ try {
   let rotatedCount = 0, connectorRotatedCount = 0;
   const allowRot = A.allowRotation != null ? !!A.allowRotation : PL.allowRotation !== false;
   const allowConnRot = A.allowConnectorRotation != null ? !!A.allowConnectorRotation : PL.allowConnectorRotation !== false;
-  const allowIcRot = A.allowIcRotation != null ? !!A.allowIcRotation : PL.allowIcRotation === true;
+  const allowIcRot = A.allowIcRotation != null ? !!A.allowIcRotation : PL.allowIcRotation !== false;
   if (allowRot) {
     const posWithRot = (c) => {
       const p = c.fixed ? { x: c.cx, y: c.cy } : best.pos.get(c.index);
@@ -925,7 +1128,8 @@ try {
       const m = byIdx.get(c.index);
       return { x: m.ax + m.ra.dx, y: m.ay + m.ra.dy, dRot: m.dRot || 0 };
     };
-    return { hp: hpwlRot(posOf), cr: countCrossings(posOf), ov: overlapStats(posOf), posOf };
+    const hp = hpwlRot(posOf), cr = countCrossings(posOf), ov = overlapStats(posOf);
+    return Object.assign(costMetrics(posOf, hp, cr, ov), { posOf });
   }
   let chosen = movable.map((c) => makeEntry(c, best.pos.get(c.index).x, best.pos.get(c.index).y, rotMap.get(c.index) || 0));
   const snapped = chosen.map(snapEntryAnchor);
@@ -998,6 +1202,156 @@ try {
     rotatedCount = 0; connectorRotatedCount = 0; banksAligned = 0;
     finalEval = evalLayout(chosen);
   }
+
+    // ---------- v5.7：确定性模拟退火 / 局部搜索 ----------
+    // 所有移动都经过完整代价复核；任何时刻保留当前最优合法解，超时不会退到半成品。
+    const preRefinementEval = finalEval;
+    const preRefinementEntries = chosen.slice();
+    const refineCfg = PL.refinement || {};
+    const refineIterations = Math.max(0, Math.floor(num(refineCfg.iterations, 240)));
+    const refineDeadline = now() + Math.max(0, num(refineCfg.maxTimeMs, 1500));
+    const refineRnd = mulberry32((num(PL.seed, 12345) + Math.imul(best.restart + 1, 0x9E3779B1)) >>> 0);
+    const refinement = {
+      enabled: refineCfg.enabled !== false && refineIterations > 0,
+      iterationsLimit: refineIterations, iterationsRun: 0, accepted: 0, timedOut: false,
+      attemptedMoves: { translate: 0, swap: 0, rotate90: 0 },
+      acceptedMoves: { translate: 0, swap: 0, rotate90: 0 },
+      beforeCost: round(preRefinementEval.cost, 4), afterCost: round(preRefinementEval.cost, 4),
+      reverted: false,
+    };
+    if (refinement.enabled && chosen.length) {
+      const rotationEligible = allowRot ? movable.filter((c) => !c.antenna && (!c.connector || allowConnRot) && (!c.isIc || allowIcRot)) : [];
+      let currentEntries = chosen.slice(), currentEval = finalEval;
+      let bestAnyEntries = chosen.slice(), bestAnyEval = finalEval;
+      let bestLegalEntries = finalEval.hardViolations === 0 ? chosen.slice() : null;
+      let bestLegalEval = finalEval.hardViolations === 0 ? finalEval : null;
+      const temperature0 = Math.max(0.01, num(refineCfg.initialTemperatureMil, 80));
+      const cooling = Math.max(0.8, Math.min(0.9999, num(refineCfg.cooling, 0.985)));
+      const radius = Math.max(grid, num(refineCfg.translationRadiusMil, 80));
+      for (let it = 0; it < refineIterations; it += 1) {
+        if ((it & 7) === 0 && now() >= refineDeadline) { refinement.timedOut = true; break; }
+        refinement.iterationsRun = it + 1;
+        const trial = currentEntries.slice();
+        const moveRoll = refineRnd();
+        let move = 'translate';
+        if (moveRoll >= 0.78 && rotationEligible.length) move = 'rotate90';
+        else if (moveRoll >= 0.58 && chosen.length > 1) move = 'swap';
+        refinement.attemptedMoves[move] += 1;
+        if (move === 'translate') {
+          const idx = Math.floor(refineRnd() * trial.length);
+          const cur = trial[idx];
+          const steps = Math.max(1, Math.round(radius / grid));
+          let dx = Math.round((refineRnd() * 2 - 1) * steps) * grid;
+          let dy = Math.round((refineRnd() * 2 - 1) * steps) * grid;
+          if (!dx && !dy) dx = (refineRnd() < 0.5 ? -1 : 1) * grid;
+          const center = clamp(cur.c, { x: cur.x + dx, y: cur.y + dy }, cur.dRot);
+          trial[idx] = makeEntry(cur.c, center.x, center.y, cur.dRot);
+        } else if (move === 'swap') {
+          let ia = Math.floor(refineRnd() * trial.length), ib = Math.floor(refineRnd() * trial.length);
+          if (ib === ia) ib = (ib + 1) % trial.length;
+          const a = trial[ia], b = trial[ib];
+          const pa = clamp(a.c, { x: b.x, y: b.y }, a.dRot), pb = clamp(b.c, { x: a.x, y: a.y }, b.dRot);
+          trial[ia] = makeEntry(a.c, pa.x, pa.y, a.dRot);
+          trial[ib] = makeEntry(b.c, pb.x, pb.y, b.dRot);
+        } else {
+          const candidates = [];
+          for (let i = 0; i < trial.length; i += 1) if (rotationEligible.includes(trial[i].c)) candidates.push(i);
+          if (!candidates.length) continue;
+          const idx = candidates[Math.floor(refineRnd() * candidates.length)], cur = trial[idx];
+          const dr = (cur.dRot + 90) % 360;
+          const center = clamp(cur.c, { x: cur.x, y: cur.y }, dr);
+          trial[idx] = makeEntry(cur.c, center.x, center.y, dr);
+        }
+        const trEv = evalLayout(trial);
+        const legal = trEv.hardViolations === 0;
+        const currentLegal = currentEval.hardViolations === 0;
+        const delta = trEv.cost - currentEval.cost;
+        const temp = temperature0 * Math.pow(cooling, it);
+        const accept = (!currentLegal || legal) && (delta <= 0 || (legal && refineRnd() < Math.exp(-delta / temp)));
+        if (accept) {
+          currentEntries = trial; currentEval = trEv;
+          refinement.accepted += 1; refinement.acceptedMoves[move] += 1;
+          if (trEv.cost < bestAnyEval.cost - 1e-7) { bestAnyEntries = trial.slice(); bestAnyEval = trEv; }
+          if (legal && (!bestLegalEval || trEv.cost < bestLegalEval.cost - 1e-7)) { bestLegalEntries = trial.slice(); bestLegalEval = trEv; }
+        }
+      }
+      if (refinement.timedOut && preRefinementEval.hardViolations === 0) {
+        // wall-clock 截断若保留“跑到哪里算哪里”，同 seed 的 candidates/statistics 会随机器负载变化。
+        // 超时统一提交精修前的最优合法解；iterationsRun/accepted 表示最终提交的精修量，故清零。
+        chosen = preRefinementEntries;
+        finalEval = preRefinementEval;
+        refinement.reverted = true;
+        refinement.revertReason = 'time-limit-deterministic-fallback';
+        refinement.iterationsRun = 0;
+        refinement.accepted = 0;
+        refinement.attemptedMoves = { translate: 0, swap: 0, rotate90: 0 };
+        refinement.acceptedMoves = { translate: 0, swap: 0, rotate90: 0 };
+        W.push('restart ' + best.restart + ' 精修达到时间上限，已确定性回退到精修前最优合法解');
+      } else if (bestLegalEval) {
+        // 初解非法时绝不因超时把已找到的合法解换成非法初解；保留当前最优合法解。
+        chosen = bestLegalEntries; finalEval = bestLegalEval;
+        if (refinement.timedOut) {
+          refinement.revertReason = 'time-limit-best-legal-preserved';
+          W.push('restart ' + best.restart + ' 精修达到时间上限，保留本次已找到的最优合法解');
+        }
+      }
+      else { chosen = bestAnyEntries; finalEval = bestAnyEval; }
+    }
+    refinement.afterCost = round(finalEval.cost, 4);
+    // 精修前的最优合法解是硬回退线：总代价变差即恢复，不用局部指标掩盖退化。
+    if (preRefinementEval.hardViolations === 0 && finalEval.cost > preRefinementEval.cost + 1e-7) {
+      chosen = preRefinementEntries;
+      finalEval = preRefinementEval;
+      refinement.reverted = true;
+      refinement.afterCost = round(finalEval.cost, 4);
+      W.push('restart ' + best.restart + ' 精修总代价高于精修前合法解，已回退');
+    }
+    refinement.improvement = round(preRefinementEval.cost - finalEval.cost, 4);
+    rotatedCount = chosen.filter((m) => !!m.dRot).length;
+    connectorRotatedCount = chosen.filter((m) => !!m.dRot && m.c.connector).length;
+    const rotatedIcs = chosen.filter((m) => m.c.isIc && m.dRot).map((m) => ({
+      designator: m.c.designator, fromRotation: m.c.rotation, toRotation: m.rot, deltaRotation: m.dRot,
+    }));
+    return {
+      restart: best.restart, chosen, finalEval, legalized, rotatedCount, connectorRotatedCount,
+      banksAligned, rotatedIcs, refinement, preRefinementEval,
+    };
+  }
+
+  // 前 K 个 restart 各自完整合法化、旋转和精修，再按真实总代价排序。
+  const topK = Math.max(1, Math.min(restarts, Math.floor(num(A.topK != null ? A.topK : PL.topK, 3))));
+  const polishedCandidates = restartCandidates.slice().sort((a, b) => (a.score - b.score) || (a.restart - b.restart)).slice(0, topK).map(polishCandidate);
+  polishedCandidates.sort((a, b) => (a.finalEval.cost - b.finalEval.cost) || (a.restart - b.restart));
+  const candidateIndex = A.candidateIndex == null ? 0 : Math.floor(num(A.candidateIndex, -1));
+  if (candidateIndex < 0 || candidateIndex >= polishedCandidates.length) {
+    return fail('INVALID_CANDIDATE_INDEX', 'candidateIndex 必须在 0..' + (polishedCandidates.length - 1) + ' 之间（按总代价升序）', await snapshot(), {
+      candidates: polishedCandidates.map((c, i) => ({ index: i, restart: c.restart, cost: round(c.finalEval.cost, 4) })),
+    });
+  }
+  const selectedCandidate = polishedCandidates[candidateIndex];
+  best = selectedCandidate;
+  const chosen = selectedCandidate.chosen;
+  const finalEval = selectedCandidate.finalEval;
+  const legalized = selectedCandidate.legalized;
+  const rotatedCount = selectedCandidate.rotatedCount;
+  const connectorRotatedCount = selectedCandidate.connectorRotatedCount;
+  const banksAligned = selectedCandidate.banksAligned;
+  const rotatedIcs = selectedCandidate.rotatedIcs;
+  const candidates = polishedCandidates.map((c, i) => ({
+    index: i, restart: c.restart, cost: round(c.finalEval.cost, 4),
+    hpwl: round(c.finalEval.hp), crossings: c.finalEval.cr,
+    congestionMax: c.finalEval.congestion.max, congestionMean: c.finalEval.congestion.mean,
+    preRefinementCongestionMax: c.preRefinementEval.congestion.max,
+    preRefinementCongestionMean: c.preRefinementEval.congestion.mean,
+    overlapPairs: c.finalEval.ov.pairs, outOfBounds: c.finalEval.ov.oob,
+    keepoutViolations: c.finalEval.keepoutViolations, zoneViolations: c.finalEval.zoneViolations, edgeViolations: c.finalEval.edgeViolations,
+    rotatedICs: c.rotatedIcs.length,
+    preRefinementCost: round(c.preRefinementEval.cost, 4),
+    refinement: c.refinement,
+  }));
+  if (legalized.relocated > 0) W.push('去重叠合法化：把 ' + legalized.relocated + ' 个夹在固定障碍之间的器件挪到了最近空位');
+  if (legalized.ov.pairs > 0) W.push('去重叠合法化后仍有 ' + legalized.ov.pairs + ' 对重叠（' + legalized.iterations + ' 次推开）');
+
   const movedList = chosen.map((m) => {
     const c = m.c;
     const nx = round(m.ax), ny = round(m.ay);
@@ -1183,7 +1537,16 @@ try {
       if (groupId) { try { await eda.pcb_Document.rollbackCommandGroup(groupId); W.push('修改失败，已回滚命令组'); } catch (e2) { W.push('rollbackCommandGroup: ' + msgOf(e2)); } }
       return fail(codeOf(e), '移动器件失败：' + msgOf(e), await snapshot(), { appliedBeforeFailure: applied });
     }
-    if (A.save !== false) { try { saved = await eda.pcb_Document.save(); } catch (e) { W.push('保存 PCB 失败：' + msgOf(e)); } }
+    if (A.save !== false) {
+      try { saved = await eda.pcb_Document.save(); } catch (e) { W.push('保存 PCB 失败：' + msgOf(e)); }
+      if (saved !== true) {
+        W.push('器件修改已应用但保存未确认；请先检查画布，勿盲目重放布局');
+        return fail('SAVE_FAILED', '布局已写画布但 pcb_Document.save 未明确成功；持久化 UNMEASURED', await snapshot(), {
+          applied, saved, partialWrite: applied > 0,
+          persistence: { requested: true, status: 'UNMEASURED', saved },
+        });
+      }
+    }
   } else if (dryRun) {
     W.push('dryRun=true：只计算结果，没有移动器件');
   } else {
@@ -1205,12 +1568,33 @@ try {
   } : null;
   if (beforeRats && afterRats && afterRats.length > beforeRats.length + 0.01) W.push('布局后实际飞线总长反而增加：' + beforeRats.length + ' → ' + afterRats.length + 'mil；HPWL 下降不代表实际飞线一定变短，请复核。');
 
+  const persistence = {
+    requested: !dryRun && A.save !== false,
+    status: dryRun ? 'DRY_RUN' : (A.save === false ? 'NOT_REQUESTED' : (saved === true ? 'SAVED' : 'UNMEASURED')),
+    saved,
+  };
+
   return ok(await snapshot(), {
     pcb: { board: board.name, uuid: pcbUuid },
     boardBox: { minX: round(boardBox.minX), minY: round(boardBox.minY), maxX: round(boardBox.maxX), maxY: round(boardBox.maxY) },
     hpwl: { before: round(baseline), after: round(finalEval.hp), unit: 'mil(加权 X+Y 跨度)' },
     crossings: { before: baselineCrossings, after: finalEval.cr },
     overlap: { pairs: finalEval.ov.pairs, area: round(finalEval.ov.area), outOfBounds: finalEval.ov.oob },
+    congestion: finalEval.congestion,
+    optimization: {
+      cost: round(finalEval.cost, 4), preRefinementCost: round(selectedCandidate.preRefinementEval.cost, 4),
+      crossingPenaltyMil: crossingPenalty,
+      decouplingDistanceMil: round(finalEval.decouplingDistanceMil),
+      crystalDistanceMil: round(finalEval.crystalDistanceMil),
+      stickyDistanceMil: round(finalEval.stickyDistanceMil),
+      hardViolations: finalEval.hardViolations,
+      keepoutViolations: finalEval.keepoutViolations,
+      zoneViolations: finalEval.zoneViolations,
+      edgeViolations: finalEval.edgeViolations,
+      refinement: selectedCandidate.refinement,
+    },
+    candidates, candidateIndex, selectedCandidateRestart: selectedCandidate.restart,
+    persistence,
     legalize: { beforePairs: legalized.beforePairs, pushIterations: legalized.iterations, relocated: legalized.relocated, afterPairs: legalized.ov.pairs },
     spaceUtilization,
     banksAligned,
@@ -1223,6 +1607,7 @@ try {
     zones: zoneDefs.length ? { configured: zoneDefs.length, assigned: zoneDefs.reduce((s, z) => s + z.members.length, 0), list: zoneDefs.map((z) => ({ id: z.id, edge: z.edge, bounds: { minX: z.minX, minY: z.minY, maxX: z.maxX, maxY: z.maxY }, members: z.members })) } : null,
     bindings: { decoupling: stickyCount, crystal: crystalAttached, crystalLoadCap: loadCapAttached, esd: esdAttached, regulatorCluster: regulatorAttached, passivePair: passivePairAttached },
     rotated: rotatedCount,
+    rotatedIcs,
     connectorRotated: connectorRotatedCount,
     moved: changed.length, applied, dryRun, saved, restart: best.restart,
     ratlines,

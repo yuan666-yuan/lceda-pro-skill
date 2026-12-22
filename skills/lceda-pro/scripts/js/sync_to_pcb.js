@@ -38,6 +38,112 @@ async function openAndActivate(uuid, label) {
   return tab;
 }
 
+function footprintName(value) {
+  if (!value) return null;
+  if (typeof value === 'string') return value;
+  return value.name || value.uuid || null;
+}
+async function readDiffSnapshot(label) {
+  const out = { components: null, nets: null, footprintStatus: 'UNMEASURED' };
+  try {
+    const comps = (await eda.pcb_PrimitiveComponent.getAll()) || [];
+    out.components = comps.map((c) => {
+      let footprint = null;
+      let footprintReadable = false;
+      try {
+        if (typeof c.getState_Footprint === 'function') {
+          footprint = footprintName(c.getState_Footprint());
+          footprintReadable = true;
+        }
+      } catch (e) { /* 单个器件封装读不到时保留 UNMEASURED */ }
+      return {
+        id: (() => { try { return c.getState_PrimitiveId(); } catch (e) { return null; } })(),
+        designator: (() => { try { return c.getState_Designator() || null; } catch (e) { return null; } })(),
+        footprint,
+        footprintReadable,
+        x: (() => { try { return Number(c.getState_X()); } catch (e) { return null; } })(),
+        y: (() => { try { return Number(c.getState_Y()); } catch (e) { return null; } })(),
+      };
+    });
+    out.footprintStatus = out.components.every((c) => c.footprintReadable) ? 'MEASURED' : 'UNMEASURED';
+  } catch (e) { W.push(label + '回读 PCB 器件失败：' + msgOf(e)); }
+  try {
+    const readNets = eda.pcb_Net && (eda.pcb_Net.getAllNetsName || eda.pcb_Net.getAllNetName);
+    if (typeof readNets !== 'function') throw new Error('pcb_Net.getAllNetsName/getAllNetName 不可用');
+    const names = await readNets.call(eda.pcb_Net);
+    if (!Array.isArray(names)) throw new Error('返回值不是数组');
+    out.nets = names.filter(Boolean);
+  } catch (e) { W.push(label + '回读 PCB 网络失败：' + msgOf(e)); }
+  return out;
+}
+function positionKey(c) {
+  return Number.isFinite(c.x) && Number.isFinite(c.y) ? c.x.toFixed(3) + ',' + c.y.toFixed(3) : null;
+}
+function buildDiff(before, after) {
+  // 新增字段仅作同步后诊断；importChanges/force/save 成败及返回错误码不由此处改写。
+  const componentsMeasured = !!(before.components && after.components);
+  const netsMeasured = !!(before.nets && after.nets);
+  const byDes = (cs) => {
+    const groups = new Map();
+    for (const c of cs || []) if (c.designator) groups.set(c.designator, (groups.get(c.designator) || []).concat([c]));
+    return groups;
+  };
+  const beforeByDes = byDes(before.components), afterByDes = byDes(after.components);
+  const componentSnapshotStatus = componentsMeasured ? 'PARTIAL_OBSERVATION' : 'UNMEASURED';
+  const unkeyedOrDuplicate = componentsMeasured && ((before.components || []).some((c) => !c.designator) || (after.components || []).some((c) => !c.designator)
+    || Array.from(beforeByDes.values()).some((g) => g.length > 1) || Array.from(afterByDes.values()).some((g) => g.length > 1));
+  // 重复位号或有缺位号的器件会破坏集合差；保留原始计数，增删/改名结果必须 UNMEASURED。
+  const setsMeasured = componentsMeasured && !unkeyedOrDuplicate;
+  const added = setsMeasured ? Array.from(afterByDes.keys()).filter((d) => !beforeByDes.has(d)).sort() : null;
+  const removed = setsMeasured ? Array.from(beforeByDes.keys()).filter((d) => !afterByDes.has(d)).sort() : null;
+  const renamedSuspects = [];
+  if (setsMeasured) {
+    const usedAdded = new Set();
+    for (const oldDes of removed) {
+      const old = beforeByDes.get(oldDes)[0];
+      const pos = positionKey(old);
+      if (!old.footprint || !pos) continue;
+      const hit = added.find((newDes) => {
+        if (usedAdded.has(newDes)) return false;
+        const cur = afterByDes.get(newDes)[0];
+        return cur.footprint === old.footprint && positionKey(cur) === pos;
+      });
+      if (hit) {
+        usedAdded.add(hit);
+        renamedSuspects.push({ from: oldDes, to: hit, footprint: old.footprint, x: old.x, y: old.y, heuristic: 'same-footprint-and-position' });
+      }
+    }
+  }
+  // 空表无法区分“确实无网络”与“未返回数据”；非空数组只证实 mock 差集，实机语义仍须实测。
+  const netsComparable = netsMeasured && before.nets.length > 0 && after.nets.length > 0;
+  const beforeNet = new Set(before.nets || []), afterNet = new Set(after.nets || []);
+  const footprintMeasured = componentsMeasured && before.footprintStatus === 'MEASURED' && after.footprintStatus === 'MEASURED';
+  const unmeasuredReasons = [];
+  if (!componentsMeasured) unmeasuredReasons.push('componentSnapshotUnavailable');
+  else if (unkeyedOrDuplicate) unmeasuredReasons.push('designatorMissingOrDuplicate');
+  if (!netsComparable) unmeasuredReasons.push(netsMeasured ? 'netSnapshotEmpty' : 'netSnapshotUnavailable');
+  if (!footprintMeasured) unmeasuredReasons.push('footprintStatusNotMeasured');
+  unmeasuredReasons.push('apiReadbackShapesLiveUnmeasured');
+  return {
+    status: 'UNMEASURED', // 需要真实前后回读证据才可升级；当前 API 形状/prop 语义尚未实机证实。
+    unmeasuredReasons,
+    netDiffStatus: netsComparable ? 'MOCK_COMPARABLE_LIVE_UNMEASURED' : 'UNMEASURED',
+    componentDiffStatus: componentSnapshotStatus,
+    addedComponents: setsMeasured ? added : null,
+    removedComponents: setsMeasured ? removed : null,
+    renamedSuspects: setsMeasured ? renamedSuspects : null,
+    addedNets: netsComparable ? Array.from(afterNet).filter((n) => !beforeNet.has(n)).sort() : null,
+    removedNets: netsComparable ? Array.from(beforeNet).filter((n) => !afterNet.has(n)).sort() : null,
+    componentsWithoutFootprint: footprintMeasured
+      ? after.components.filter((c) => !c.footprint).map((c) => ({ designator: c.designator, primitiveId: c.id }))
+      : null,
+    componentsWithoutFootprintStatus: footprintMeasured ? 'MEASURED' : 'UNMEASURED',
+    renamedHeuristic: 'same-footprint-and-position（仅疑似改名，需人工确认）',
+    before: { componentCount: before.components ? before.components.length : null, netCount: before.nets ? before.nets.length : null },
+    after: { componentCount: after.components ? after.components.length : null, netCount: after.nets ? after.nets.length : null },
+  };
+}
+
 async function waitProject(timeoutMs) {
   const end = Date.now() + timeoutMs;
   while (Date.now() < end) {
@@ -72,6 +178,7 @@ try {
 
   const tabId = await openAndActivate(pcbUuid, 'PCB');
   const force = A.force !== false;
+  const beforeDiff = A.verify !== false ? await readDiffSnapshot('同步前') : null;
 
   let imported = false;
   try {
@@ -92,13 +199,13 @@ try {
   let components = null;
   let designators = null;
   let nets = null;
+  let diff = null;
   if (A.verify !== false) {
-    try {
-      const comps = await eda.pcb_PrimitiveComponent.getAll();
-      components = Array.isArray(comps) ? comps.length : null;
-      designators = (comps || []).slice(0, 100).map((c) => { try { return c.getState_Designator(); } catch (e) { return null; } }).filter(Boolean);
-    } catch (e) { W.push('回读 PCB 器件失败：' + msgOf(e)); }
-    try { nets = await eda.pcb_Net.getAllNetsName(); } catch (e) { W.push('回读 PCB 网络失败：' + msgOf(e)); }
+    const afterDiff = await readDiffSnapshot('同步后');
+    components = afterDiff.components ? afterDiff.components.length : null;
+    designators = afterDiff.components ? afterDiff.components.slice(0, 100).map((c) => c.designator).filter(Boolean) : null;
+    nets = afterDiff.nets;
+    diff = buildDiff(beforeDiff, afterDiff);
   }
 
   return ok(await snapshot(), {
@@ -111,6 +218,7 @@ try {
     designators,
     netCount: Array.isArray(nets) ? nets.length : null,
     nets: Array.isArray(nets) ? nets.slice(0, 100) : null,
+    diff,
     openedTab: tabId,
   }, '原理图变更已导入 PCB' + (components != null ? '（PCB 器件数：' + components + '）' : ''));
 } catch (e) {

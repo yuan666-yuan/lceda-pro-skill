@@ -214,9 +214,39 @@ function buildSdram4Layer() {
 }
 
 
+// 6) v5.7 协商瓶颈板：v5.6 首轮 rip-up 只能布通 2/3；history 重试后 3/3。
+function buildNegotiationBottleneck() {
+  const nets = [
+    { net: 'BOT0', from: { x: 30, y: 460, layer: 1 }, to: { x: 970, y: 160, layer: 1 }, widthMil: 6 },
+    { net: 'BOT1', from: { x: 30, y: 430, layer: 1 }, to: { x: 970, y: 150, layer: 1 }, widthMil: 6 },
+    { net: 'BOT2', from: { x: 30, y: 220, layer: 1 }, to: { x: 970, y: 150, layer: 1 }, widthMil: 6 },
+  ];
+  return board('negotiation-bottleneck', '协商瓶颈板',
+    '3 条同向汇聚信号在单层狭窄通道争抢；比较 negotiation 开/关布通率与总代价',
+    { boardBox: { minX: 0, minY: 0, maxX: 1000, maxY: 600 }, pads: [], lines: [], vias: [], keepouts: [], padExits: [] },
+    nets, { layers: [1], gridMil: 10, maxExpansions: 100000, ripUpRounds: 6 });
+}
+
+// 7) v5.7 QFP 单排周边脚：正交逃逸锚点互斥、不交叉，并进入候选路径。
+function buildQfpEscape() {
+  const W = 1200, H = 800, pads = [], nets = [], padExits = [];
+  for (let i = 0; i < 6; i++) {
+    const net = 'QFP_SIG' + i, y = 200 + i * 60;
+    nets.push({ net, widthMil: 6 });
+    pads.push(pad('UQ1', i + 1, net, 250, y, 24, 10, 1, [1]));
+    pads.push(pad('JQ1', i + 1, net, 1000, y, 30, 30, 1, [1]));
+    padExits.push({ designator: 'UQ1', padNumber: String(i + 1), net, layer: 1, axis: 'H', exitX: 270, exitY: y, minStubMil: 20, escapeGroup: 'UQ1.right', escapeIndex: i, escapeDirection: 'straight' });
+  }
+  return board('qfp-escape', 'QFP 成组逃逸板',
+    '6 根 QFP 右侧单排密脚，20mil 正交直出锚点接普通信号网',
+    { boardBox: { minX: 0, minY: 0, maxX: W, maxY: H }, pads, lines: [], vias: [], keepouts: [], padExits },
+    nets, {});
+}
+
 function buildBoards() {
   return [buildSimpleSignal(), buildDenseMcu(), buildKeepoutAntenna(), buildCongestedTwoLayer(), buildSdram4Layer()];
 }
+function buildV57Boards() { return buildBoards().concat([buildNegotiationBottleneck(), buildQfpEscape()]); }
 
 // ---------------------------------------------------------------------------
 // 独立校验器（不调用 solver 内部函数）
@@ -398,24 +428,34 @@ function computeSdramMetrics(result, bd) {
   };
 }
 
-function measureBoard(bd) {
+function measureBoard(bd, optionOverrides) {
+  const input = optionOverrides
+    ? Object.assign({}, bd.input, { options: Object.assign({}, bd.input.options || {}, optionOverrides) })
+    : bd.input;
   const t0 = performance.now();
-  const r = solve(bd.input);
+  const r = solve(input);
   const ms = performance.now() - t0;
   const routes = r.routes || [];
   let bends = 0;
   for (const rt of routes) bends += Math.max(0, rt.points.length - 2);
   const lengthMil = (r.solved || []).reduce((s, x) => s + (x.lengthMil || 0), 0);
+  const cost = (r.failed || []).length * 1e9 + lengthMil + (r.vias || []).length * 180 + bends * 25;
   return {
     id: bd.id, name: bd.name,
-    solved: (r.solved || []).length, total: bd.input.nets.length,
+    solved: (r.solved || []).length, total: input.nets.length,
     vias: (r.vias || []).length,
     lengthMil: Math.round(lengthMil * 100) / 100,
-    bends,
+    bends, totalCost: Math.round(cost * 100) / 100,
     elapsedMs: Math.round(ms * 10) / 10,
-    checks: validateResult(r, bd.input),
+    checks: validateResult(r, input),
     failed: (r.failed || []).length,
     manualRequired: (r.manualRequired || []).length,
+    negotiation: r.stats && r.stats.negotiation ? {
+      rounds: r.stats.negotiation.rounds, historyCells: r.stats.negotiation.historyCells, maxHistory: r.stats.negotiation.maxHistory,
+      accepted: r.stats.negotiation.accepted, rolledBack: r.stats.negotiation.rolledBack,
+    } : null,
+    suggestedReturnVias: (r.suggestedReturnVias || []).length,
+    returnViaMissing: (r.returnViaMissing || []).length,
     sdram: computeSdramMetrics(r, bd),
     _result: r,
   };
@@ -423,7 +463,7 @@ function measureBoard(bd) {
 
 function runSuite(opts) {
   const repeat = (opts && opts.repeat) || 1;
-  const boards = buildBoards();
+  const boards = opts && opts.v57 ? buildV57Boards() : buildBoards();
   const out = [];
   for (const bd of boards) {
     let best = null;
@@ -459,10 +499,11 @@ function printTable(rows) {
 }
 
 function parseArgs(argv) {
-  const a = { repeat: 1, json: false, solver: null, gate: false };
+  const a = { repeat: 1, json: false, solver: null, gate: false, v57: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--json') a.json = true;
     else if (argv[i] === '--gate') a.gate = true;
+    else if (argv[i] === '--v57') a.v57 = true;
     else if (argv[i] === '--repeat') a.repeat = Math.max(1, Number(argv[++i]) || 1);
     else if (argv[i] === '--solver') a.solver = argv[++i] || null;
   }
@@ -476,7 +517,7 @@ if (require.main === module) {
     solve = require(sp).solve;
     classifyNet = require(sp).classifyNet || classifyNet;
   }
-  const rows = runSuite({ repeat: args.repeat });
+  const rows = runSuite({ repeat: args.repeat, v57: args.v57 });
   if (args.json) console.log(JSON.stringify(rows, null, 2));
   else printTable(rows);
   // v5.3 回归门槛：结构违规与 pad/via clearance 违规必须全为 0；--gate 另要求全板 100% 布通
@@ -489,4 +530,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { buildBoards, validateResult, measureBoard, runSuite, printTable, buildSimpleSignal, buildDenseMcu, buildKeepoutAntenna, buildCongestedTwoLayer, buildSdram4Layer, computeSdramMetrics };
+module.exports = { buildBoards, buildV57Boards, buildNegotiationBottleneck, buildQfpEscape, validateResult, measureBoard, runSuite, printTable, buildSimpleSignal, buildDenseMcu, buildKeepoutAntenna, buildCongestedTwoLayer, buildSdram4Layer, computeSdramMetrics };

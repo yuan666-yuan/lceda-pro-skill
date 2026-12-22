@@ -23,6 +23,7 @@
 //   "spec": { ... } 或 "specFile": "C:/path/spec.json",
 //   "board": "可选的 Board 名", "page": "可选的图页名",
 //   "layout": "auto" | "explicit",          // 省略：全部有 x/y 则 explicit，否则 auto
+//   "collisionGate": "error" | "warn" | "off", // 默认 error；explicit 未显式指定时默认 warn
 //   "wireMode": "hybrid" | "wires" | "labels",
 //   "powerFlags": true,                     // 默认 true：GND/VCC 等用网络符号；false：用网络标签
 //   "labelThreshold": 4,                    // hybrid 下引脚数 >= 该值的网络用标签
@@ -32,6 +33,9 @@
 //     "pageBounds": {"minX":40,"minY":40,"maxX":1130,"maxY":785}, // 省略时按图页实际尺寸（A4 常见为 1170×825）留 40 单位边距
 //     "snap": true, "grid": 10,
 //     "margin": 40, "gapX": 80, "gapY": 100, "clusterGapX": 160, "clusterGapY": 160,
+//     "autoRetryGapScale": 1.5,               // auto 首轮碰撞后仅放大间距重试一轮
+//     "blocks": true, "blockWidth": 520, "blockPadding": 20, "blockTitleHeight": 30,
+//     "blockCategories": {"POWER":[...],"CONTROL":[...],"INTERFACE":[...],"ANALOG":[...],"DRIVER":[...]},
 //     "stubLengths": [20,40,60],
 //     "verifyNetlist": true, "verifyTimeoutMs": 30000
 //   },
@@ -105,6 +109,17 @@ const DEFAULTS = {
   icPatterns: ['^U\\d', '^IC\\d', '^Q\\d'],
   decouplingPatterns: ['^C\\d'],
   labelNetClasses: ['ground', 'power', 'highCurrent'],
+  blockCategories: {
+    POWER: ['LDO', 'DC.?DC', 'BUCK', 'BOOST', 'REGULATOR', 'VREG', '^PWR'],
+    CONTROL: ['^U\\d', '^IC\\d', 'MCU', 'CPU', 'PROCESSOR'],
+    INTERFACE: ['^J\\d', '^P\\d', '^CN\\d', 'USB', 'UART', 'RS.?485', 'ETHERNET'],
+    ANALOG: ['^A\\d', 'ADC', 'DAC', 'OPA', 'SENSOR', 'ANALOG'],
+    DRIVER: ['^Q\\d', '^M\\d', 'MOS', 'DRIVER', 'DRV'],
+  },
+  blockPadding: 20,
+  blockTitleHeight: 30,
+  blockWidth: 520,
+  autoRetryGapScale: 1.5,
 };
 
 function deepMerge(base, over) {
@@ -147,6 +162,13 @@ const LABEL_THRESHOLD = Math.max(2, Math.floor(num(O.labelThreshold, 4)));
 const ROLLBACK_ON_FAILURE = O.rollbackOnFailure !== false;
 const VERIFY_NETLIST = O.verifyNetlist !== false;
 const VERIFY_TIMEOUT_MS = Math.max(3000, num(O.verifyTimeoutMs, 30000));
+const COLLISION_GATE = String(O.collisionGate || 'error').toLowerCase();
+const AUTO_RETRY_GAP_SCALE = Math.max(1, num(O.autoRetryGapScale, num(P.autoRetryGapScale, 1.5)));
+const BENTO_BLOCKS = O.blocks !== false && O.bentoBlocks !== false;
+const BLOCK_PADDING = Math.max(0, num(O.blockPadding, num(P.blockPadding, 20)));
+const BLOCK_TITLE_HEIGHT = Math.max(0, num(O.blockTitleHeight, num(P.blockTitleHeight, 30)));
+const BLOCK_WIDTH = Math.max(GRID * 4, num(O.blockWidth, num(P.blockWidth, 520)));
+const BLOCK_CATEGORIES = isObj(O.blockCategories) ? O.blockCategories : (isObj(P.blockCategories) ? P.blockCategories : DEFAULTS.blockCategories);
 const XFORM0 = { rotSign: 1, mirrorAxis: 'x', mirrorOrder: 'before' };
 
 const toRegex = (p) => {
@@ -376,7 +398,9 @@ function normComponents(raw) {
       index: i, designator, library, libraryUuid: c.libraryUuid || undefined,
       value: c.value != null ? String(c.value) : null,
       params, rotation, mirror, explicitX: x, explicitY: y,
-      subPartName: c.subPartName || undefined, dev: null, geom: null, lbox: null, actual: null,
+      subPartName: c.subPartName || undefined,
+      block: typeof c.block === 'string' ? c.block.trim() : (isObj(c.block) ? String(c.block.name || c.block.title || '').trim() : ''),
+      dev: null, geom: null, lbox: null, actual: null,
     });
   });
   return out;
@@ -551,7 +575,30 @@ function makeLbox(comp) {
   return { minX: -80, minY: -60, maxX: 80, maxY: 60, width: 160, height: 120, cx: 0, cy: 0 };
 }
 function snapVal(v) { return SNAP ? Math.round(v / GRID) * GRID : v; }
-function autoLayout(comps, nets) {
+function blockCategoryOf(comp) {
+  if (comp.block) return comp.block;
+  const text = [comp.designator, comp.value, comp.library].filter(Boolean).join(' ');
+  // 顺序有意从专用功能到通用 U/IC，避免稳压器全部被 CONTROL 吞掉。
+  for (const name of ['INTERFACE', 'POWER', 'ANALOG', 'DRIVER', 'CONTROL']) {
+    const rule = BLOCK_CATEGORIES[name];
+    const patterns = Array.isArray(rule) ? rule : (isObj(rule) ? (rule.patterns || rule.match || []) : []);
+    if (matchAny(patterns, text)) return name;
+  }
+  for (const name of Object.keys(BLOCK_CATEGORIES)) {
+    if (['INTERFACE', 'POWER', 'ANALOG', 'DRIVER', 'CONTROL'].indexOf(name) >= 0) continue;
+    const rule = BLOCK_CATEGORIES[name];
+    const patterns = Array.isArray(rule) ? rule : (isObj(rule) ? (rule.patterns || rule.match || []) : []);
+    if (matchAny(patterns, text)) return name;
+  }
+  return 'OTHER';
+}
+function autoLayout(comps, nets, layoutOpts) {
+  const opts = layoutOpts || {};
+  const gapScale = Math.max(1, num(opts.gapScale, 1));
+  const gapX = GAP_X * gapScale;
+  const gapY = GAP_Y * gapScale;
+  const clusterGapX = CLUSTER_GAP_X * gapScale;
+  const clusterGapY = CLUSTER_GAP_Y * gapScale;
   const left = PB.minX + MARGIN;
   const right = PB.maxX - MARGIN;
   const usableW = right - left;
@@ -601,14 +648,26 @@ function autoLayout(comps, nets) {
   const score = (i) => pinCount(i) + sigRefCount[i] * 3 + (isIC(i) ? 30 : 0);
   const groups = new Map();
   for (let i = 0; i < n; i += 1) {
-    const r = find(i);
-    if (!groups.has(r)) groups.set(r, []);
-    groups.get(r).push(i);
+    // components[].block 是显式功能框归属，优先级高于类别规则和信号聚簇。
+    const name = blockCategoryOf(comps[i]);
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(i);
   }
-  const clusters = Array.from(groups.values()).map((members) => {
-    const ordered = members.slice().sort((a, b) => (score(b) - score(a)) || comps[a].designator.localeCompare(comps[b].designator));
-    let x = 0;
-    let rowTop = 0;
+  const clusterSizes = new Map();
+  for (let i = 0; i < n; i += 1) {
+    const r = find(i);
+    clusterSizes.set(r, (clusterSizes.get(r) || 0) + 1);
+  }
+  const blocks = [];
+  for (const [name, members] of groups) {
+    const ordered = members.slice().sort((a, b) => ((clusterSizes.get(find(b)) || 0) - (clusterSizes.get(find(a)) || 0))
+      || (score(b) - score(a)) || comps[a].designator.localeCompare(comps[b].designator));
+    const padding = BENTO_BLOCKS ? BLOCK_PADDING : 0;
+    const titleH = BENTO_BLOCKS ? BLOCK_TITLE_HEIGHT : 0;
+    const innerLimit = Math.max(GRID, usableW - padding * 2);
+    const preferredW = Math.min(innerLimit, Math.max(GRID, BLOCK_WIDTH - padding * 2));
+    let x = padding;
+    let rowTop = -padding - titleH;
     let rowH = 0;
     let maxW = 0;
     const local = [];
@@ -616,34 +675,58 @@ function autoLayout(comps, nets) {
       const b = comps[i].lbox;
       const w = Math.max(GRID, b.width);
       const h = Math.max(GRID, b.height);
-      if (x > 0 && x + w > usableW) { rowTop -= rowH + GAP_Y; x = 0; rowH = 0; }
+      if (x > padding && x + w > preferredW) { rowTop -= rowH + gapY; x = padding; rowH = 0; }
       local.push({ i, ax: x + w / 2 - b.cx, ay: rowTop - h / 2 - b.cy });
-      x += w + GAP_X;
+      x += w + gapX;
       rowH = Math.max(rowH, h);
-      maxW = Math.max(maxW, x - GAP_X);
+      maxW = Math.max(maxW, x - gapX);
     }
-    return { local, width: maxW, height: rowH - rowTop };
-  });
-  clusters.sort((a, b) => (b.local.length - a.local.length) || (b.width - a.width));
+    blocks.push({
+      name, members: members.map((i) => comps[i].designator), local,
+      width: maxW + padding, height: rowH - rowTop + padding,
+      overflow: maxW > innerLimit + 1e-6,
+    });
+  }
+  blocks.sort((a, b) => (b.members.length - a.members.length) || (b.width - a.width) || a.name.localeCompare(b.name));
   let cursorX = left;
   let cursorY = PB.maxY - MARGIN;
   let rowH = 0;
-  for (const cl of clusters) {
+  const outBlocks = [];
+  for (const cl of blocks) {
     if (cursorX > left && cursorX + cl.width > right) {
       cursorX = left;
-      cursorY -= rowH + CLUSTER_GAP_Y;
+      cursorY -= rowH + clusterGapY;
       rowH = 0;
     }
+    const box = {
+      minX: cursorX, minY: cursorY - cl.height,
+      maxX: cursorX + cl.width, maxY: cursorY,
+      width: cl.width, height: cl.height,
+    };
     for (const it of cl.local) {
       comps[it.i].x = cursorX + it.ax;
       comps[it.i].y = cursorY + it.ay;
     }
-    cursorX += cl.width + CLUSTER_GAP_X;
+    outBlocks.push({
+      name: cl.name, members: cl.members, bbox: box,
+      title: { text: cl.name, x: box.minX + BLOCK_PADDING, y: box.maxY - BLOCK_PADDING },
+      explicitMembers: cl.members.filter((des) => comps.find((c) => c.designator === des && c.block)),
+      overflow: !!cl.overflow,
+    });
+    cursorX += cl.width + clusterGapX;
     rowH = Math.max(rowH, cl.height);
     if (cl.width > usableW) W.push('一个聚类宽 ' + round(cl.width, 1) + '，超过页面可用宽度 ' + round(usableW, 1) + '（器件过大或页面太小，建议换页或改用 explicit 坐标）');
   }
   const bottom = cursorY - rowH;
-  return { used: { left, top: PB.maxY - MARGIN, right, bottom }, overflow: bottom < PB.minY + MARGIN, clusters: clusters.length };
+  const overflow = bottom < PB.minY + MARGIN || outBlocks.some((b) => b.overflow);
+  return {
+    used: { left, top: PB.maxY - MARGIN, right, bottom },
+    overflow,
+    overflowSuggestion: overflow ? '保持当前网格/间距，不静默挤压；请扩大 pageBounds、增大 grid 或拆页（本工具不自动改 A3/多页）' : null,
+    clusters: clusterSizes.size,
+    blocks: BENTO_BLOCKS ? outBlocks : [],
+    gapScale,
+  };
 }
 
 // ---------- 器件放置与源数据回读校准 ----------
@@ -670,6 +753,44 @@ async function placeComponents(ctx, comps, sink) {
     sink.push(entry);
   }
   return sink;
+}
+async function writeBlockDecorations(ctx, blocks) {
+  const rectApi = eda.sch_SourcePrimitiveRectangle || eda.SCH_SourcePrimitiveRectangle;
+  const textApi = eda.sch_SourcePrimitiveText || eda.SCH_SourcePrimitiveText;
+  const canRect = !!(rectApi && typeof rectApi.add === 'function');
+  const canText = !!(textApi && typeof textApi.add === 'function');
+  if (blocks.length && !canRect) W.push('Bento-lite：当前客户端无 sch_SourcePrimitiveRectangle.add；仅返回 blocks 框坐标，未声称已画框');
+  if (blocks.length && !canText) W.push('Bento-lite：当前客户端无 sch_SourcePrimitiveText.add；仅返回 blocks 标题坐标，未声称已写标题');
+  for (const b of blocks) {
+    b.rectanglePersisted = false;
+    b.titlePersisted = false;
+    if (canRect) {
+      try {
+        const r = U(await rectApi.add({
+          projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
+          x: b.bbox.minX, y: b.bbox.minY, width: b.bbox.width, height: b.bbox.height,
+        }));
+        if (r && r.primitiveId) {
+          createdRects.push({ primitiveId: r.primitiveId, block: b.name });
+          b.rectanglePersisted = true;
+        } else W.push('Bento-lite：框 ' + b.name + ' 的 Source Rectangle.add 未返回 primitiveId，按未画框报告');
+      } catch (e) { W.push('Bento-lite：框 ' + b.name + ' Source 写入失败，按未画框报告：' + msgOf(e)); }
+    }
+    if (canText) {
+      try {
+        const r = U(await textApi.add({
+          projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
+          text: b.title.text, x: b.title.x, y: b.title.y,
+        }));
+        if (r && r.primitiveId) {
+          createdTexts.push({ primitiveId: r.primitiveId, block: b.name });
+          b.titlePersisted = true;
+        } else W.push('Bento-lite：标题 ' + b.name + ' 的 Source Text.add 未返回 primitiveId，按未写标题报告');
+      } catch (e) { W.push('Bento-lite：标题 ' + b.name + ' Source 写入失败，按未写标题报告：' + msgOf(e)); }
+    }
+    b.rectangleStatus = b.rectanglePersisted ? 'PASS' : 'UNMEASURED';
+    b.titleStatus = b.titlePersisted ? 'PASS' : 'UNMEASURED';
+  }
 }
 async function waitPersist(ctx, label) {
   try {
@@ -1128,6 +1249,309 @@ function checkPolyAxis(pts) {
   return true;
 }
 
+// 在任何 Source 写入前，用库符号几何预测放置后的引脚和本体，完成布局/连线碰撞门禁。
+// 放置后仍按原流程 component.get 回读；预测与实测不一致时会用实际引脚重新规划并复核。
+function predictComponentGeometry(comps) {
+  for (const c of comps) {
+    const pins = c.geom && Array.isArray(c.geom.pins) ? c.geom.pins.map((p) => {
+      const q = xfApply({ x: p.x, y: p.y }, c.rotation, c.mirror, XFORM0);
+      return Object.assign({}, p, { x: c.x + q.x, y: c.y + q.y });
+    }) : [];
+    c.actual = {
+      primitiveId: null, designator: c.designator, x: c.x, y: c.y,
+      rotation: c.rotation, mirror: c.mirror, pins,
+    };
+    c.bodyBox = actualBodyBox(c, c.actual, { ok: true, variant: XFORM0 });
+    c.pinBox = boxOfPins(pins);
+  }
+}
+
+function segmentIntersectsBox(a, b, box, eps) {
+  const e = num(eps, 0);
+  const minX = box.minX - e, maxX = box.maxX + e, minY = box.minY - e, maxY = box.maxY + e;
+  let t0 = 0, t1 = 1;
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const checks = [[-dx, a.x - minX], [dx, maxX - a.x], [-dy, a.y - minY], [dy, maxY - a.y]];
+  for (const pair of checks) {
+    const p = pair[0], q = pair[1];
+    if (Math.abs(p) < 1e-12) { if (q < 0) return false; continue; }
+    const r = q / p;
+    if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+    else { if (r < t0) return false; if (r < t1) t1 = r; }
+  }
+  return true;
+}
+function pointSegmentDistance(p, a, b) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const l2 = dx * dx + dy * dy;
+  if (l2 < 1e-12) return Math.hypot(p.x - a.x, p.y - a.y);
+  const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.y - a.y) * dy) / l2));
+  return Math.hypot(p.x - (a.x + t * dx), p.y - (a.y + t * dy));
+}
+function pointBoxOf(p) { return { x: p.x, y: p.y }; }
+function boxData(b) {
+  return b ? { minX: round(b.minX), minY: round(b.minY), maxX: round(b.maxX), maxY: round(b.maxY) } : null;
+}
+function collisionItem(type, message, objects, coordinates) {
+  return { type, message, objects, coordinates: coordinates || null };
+}
+function componentFullBox(c) {
+  return {
+    minX: c.x + c.lbox.minX, minY: c.y + c.lbox.minY,
+    maxX: c.x + c.lbox.maxX, maxY: c.y + c.lbox.maxY,
+  };
+}
+// 位号/值没有可靠的 Source 文字实测 bbox：这里按 10 单位字高、平均每字符 7 单位宽，
+// 位号放在 fullBBox 上方 4 单位、值放在下方 18 单位做保守估算。估算只产生 warning，绝不冒充实测。
+function estimatedAttributeBoxes(c) {
+  const b = componentFullBox(c);
+  const out = [];
+  const make = (kind, text, y, below) => {
+    const width = Math.max(14, String(text).length * 7 + 4);
+    const height = 14;
+    const cx = (b.minX + b.maxX) / 2;
+    const maxY = below ? y + height : y + height;
+    out.push({ kind, text: String(text), owner: c.designator, estimated: true, box: { minX: cx - width / 2, maxX: cx + width / 2, minY: y, maxY } });
+  };
+  make('designator', c.designator, b.maxY + 4, false);
+  if (c.value) make('value', c.value, b.minY - 18, true);
+  return out;
+}
+function annotationBox(net, stub, isFlag) {
+  const x = stub.to.x, y = stub.to.y;
+  if (isFlag) {
+    const sx = stub.dir === 'left' || stub.dir === 'right' ? 24 : 20;
+    const sy = stub.dir === 'top' || stub.dir === 'bottom' ? 24 : 20;
+    return { minX: x - (stub.dir === 'left' ? sx : 0), maxX: x + (stub.dir === 'right' ? sx : 0), minY: y - (stub.dir === 'bottom' ? sy : 0), maxY: y + (stub.dir === 'top' ? sy : 0) };
+  }
+  const width = Math.max(24, net.name.length * 7 + 6), height = 16;
+  if (stub.dir === 'left') return { minX: x - width, maxX: x, minY: y - height / 2, maxY: y + height / 2 };
+  if (stub.dir === 'right') return { minX: x, maxX: x + width, minY: y - height / 2, maxY: y + height / 2 };
+  if (stub.dir === 'bottom') return { minX: x - width / 2, maxX: x + width / 2, minY: y - height, maxY: y };
+  return { minX: x - width / 2, maxX: x + width / 2, minY: y, maxY: y + height };
+}
+function buildCollisionReport(comps, resolvedNets, plan, layoutInfo) {
+  const errors = [], warnings = [], unmeasured = [];
+  const report = {
+    gate: COLLISION_GATE,
+    errors, warnings, unmeasured,
+    estimation: '器件/导线使用符号几何；位号、值、标签和电源符号 bbox 为规则估算，估算≠Source 实测，估算项仅 warning',
+    counts: {},
+  };
+  if (COLLISION_GATE === 'off') {
+    report.skipped = true;
+    report.counts = { errors: 0, warnings: 0, detectedErrors: 0 };
+    return report;
+  }
+  const fullBoxes = comps.map((c) => ({ comp: c, box: componentFullBox(c) }));
+  for (let i = 0; i < fullBoxes.length; i += 1) for (let j = i + 1; j < fullBoxes.length; j += 1) {
+    const a = fullBoxes[i], b = fullBoxes[j];
+    if (boxesOverlap(a.box, b.box, 0)) errors.push(collisionItem('component-overlap',
+      '器件 bbox 重叠：' + a.comp.designator + ' × ' + b.comp.designator,
+      [a.comp.designator, b.comp.designator], { a: boxData(a.box), b: boxData(b.box) }));
+  }
+  const pinOwners = new Map();
+  for (const c of comps) for (const p of (c.actual && c.actual.pins) || []) {
+    pinOwners.set(c.designator + '|' + (p.pinId || (p.pinNumber + '|' + p.pinName)), { comp: c, pin: p, net: null });
+  }
+  for (const net of resolvedNets) for (const p of net.pins) {
+    for (const rec of pinOwners.values()) {
+      if (rec.comp === p.comp && String(rec.pin.pinNumber) === String(p.pin.pinNumber)
+        && String(rec.pin.pinName || '') === String(p.pin.pinName || '')) rec.net = net.name;
+    }
+  }
+  const wires = [];
+  const annotations = [];
+  for (const entry of plan) {
+    entry.legs.forEach((leg, li) => {
+      for (let i = 1; i < leg.poly.length; i += 1) wires.push({ id: entry.net.name + ':leg' + li + ':' + i, net: entry.net.name, a: leg.poly[i - 1], b: leg.poly[i] });
+    });
+    entry.stubs.forEach((stub, si) => {
+      const wire = { id: entry.net.name + ':stub' + si, net: entry.net.name, a: stub.from, b: stub.to };
+      wires.push(wire);
+      annotations.push({ net: entry.net.name, kind: entry.mode === 'flags' ? 'power-flag' : 'net-label', stub, wireId: wire.id, box: annotationBox(entry.net, stub, entry.mode === 'flags') });
+    });
+  }
+  const seenWireBody = new Set(), seenWirePin = new Set();
+  for (const w of wires) {
+    for (const c of comps) {
+      if (!c.bodyBox || !segmentIntersectsBox(w.a, w.b, c.bodyBox, 0)) continue;
+      const key = w.id + '|' + c.designator;
+      if (seenWireBody.has(key)) continue;
+      seenWireBody.add(key);
+      warnings.push(collisionItem('wire-component', '导线穿过器件：' + w.net + ' × ' + c.designator,
+        [w.id, c.designator], { wire: { a: pointBoxOf(w.a), b: pointBoxOf(w.b) }, component: boxData(c.bodyBox) }));
+    }
+    for (const rec of pinOwners.values()) {
+      if (rec.net === w.net || pointSegmentDistance(rec.pin, w.a, w.b) > 0.75) continue;
+      const key = w.id + '|' + rec.comp.designator + '.' + rec.pin.pinNumber;
+      if (seenWirePin.has(key)) continue;
+      seenWirePin.add(key);
+      errors.push(collisionItem('wire-foreign-pin', '导线穿异网/未连接引脚：' + w.net + ' × ' + rec.comp.designator + '.' + rec.pin.pinNumber + (rec.net ? '(' + rec.net + ')' : '(未连接)'),
+        [w.id, rec.comp.designator + '.' + rec.pin.pinNumber], { wire: { a: pointBoxOf(w.a), b: pointBoxOf(w.b) }, pin: { x: rec.pin.x, y: rec.pin.y, net: rec.net } }));
+    }
+  }
+  for (const a of annotations) {
+    for (const c of comps) {
+      if (c.bodyBox && boxesOverlap(a.box, c.bodyBox, 0)) warnings.push(collisionItem(a.kind + '-component',
+        (a.kind === 'power-flag' ? '电源符号' : '网络标签') + '与器件重叠：' + a.net + ' × ' + c.designator,
+        [a.net, c.designator], { annotation: boxData(a.box), component: boxData(c.bodyBox), estimated: true }));
+    }
+    for (const w of wires) {
+      if (w.id === a.wireId || !segmentIntersectsBox(w.a, w.b, a.box, 0)) continue;
+      warnings.push(collisionItem(a.kind + '-wire',
+        (a.kind === 'power-flag' ? '电源符号' : '网络标签') + '与导线重叠：' + a.net + ' × ' + w.id,
+        [a.net, w.id], { annotation: boxData(a.box), wire: { a: pointBoxOf(w.a), b: pointBoxOf(w.b) }, estimated: true }));
+    }
+  }
+  const attrs = comps.flatMap(estimatedAttributeBoxes);
+  for (const a of attrs) {
+    for (const c of comps) {
+      if (c.designator !== a.owner && boxesOverlap(a.box, componentFullBox(c), 0)) warnings.push(collisionItem('attribute-component-estimated',
+        '位号/值估算 bbox 与器件重叠：' + a.owner + '.' + a.kind + ' × ' + c.designator,
+        [a.owner + '.' + a.kind, c.designator], { attribute: boxData(a.box), component: boxData(componentFullBox(c)), estimated: true }));
+    }
+    for (const w of wires) {
+      if (segmentIntersectsBox(w.a, w.b, a.box, 0)) warnings.push(collisionItem('attribute-wire-estimated',
+        '位号/值估算 bbox 与导线重叠：' + a.owner + '.' + a.kind + ' × ' + w.id,
+        [a.owner + '.' + a.kind, w.id], { attribute: boxData(a.box), wire: { a: pointBoxOf(w.a), b: pointBoxOf(w.b) }, estimated: true }));
+    }
+  }
+  for (let i = 0; i < attrs.length; i += 1) for (let j = i + 1; j < attrs.length; j += 1) {
+    if (attrs[i].owner !== attrs[j].owner && boxesOverlap(attrs[i].box, attrs[j].box, 0)) warnings.push(collisionItem('attribute-attribute-estimated',
+      '位号/值估算 bbox 相互重叠：' + attrs[i].owner + '.' + attrs[i].kind + ' × ' + attrs[j].owner + '.' + attrs[j].kind,
+      [attrs[i].owner + '.' + attrs[i].kind, attrs[j].owner + '.' + attrs[j].kind], { a: boxData(attrs[i].box), b: boxData(attrs[j].box), estimated: true }));
+  }
+  const blocks = (layoutInfo && layoutInfo.blocks) || [];
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i].bbox;
+    if (b.minX < PB.minX || b.maxX > PB.maxX || b.minY < PB.minY || b.maxY > PB.maxY) errors.push(collisionItem('block-out-of-page',
+      '功能框超出 pageBounds：' + blocks[i].name, [blocks[i].name], { block: boxData(b), pageBounds: boxData(PB) }));
+    for (let j = i + 1; j < blocks.length; j += 1) {
+      if (boxesOverlap(b, blocks[j].bbox, 0)) errors.push(collisionItem('block-overlap',
+        '功能框重叠：' + blocks[i].name + ' × ' + blocks[j].name, [blocks[i].name, blocks[j].name], { a: boxData(b), b: boxData(blocks[j].bbox) }));
+    }
+  }
+  for (const c of comps) {
+    if (!c.geom || !Array.isArray(c.geom.pins)) unmeasured.push(c.designator + '：缺库符号几何，预测碰撞覆盖不完整，需 Source 回读后复核');
+  }
+  report.counts = {
+    detectedErrors: errors.length,
+    componentOverlaps: errors.filter((e) => e.type === 'component-overlap').length,
+    wireForeignPins: errors.filter((e) => e.type === 'wire-foreign-pin').length,
+    wireComponents: warnings.filter((e) => e.type === 'wire-component').length,
+    annotationCollisions: warnings.filter((e) => /^(net-label|power-flag)-/.test(e.type)).length,
+    estimatedAttributeCollisions: warnings.filter((e) => /^attribute-/.test(e.type)).length,
+    blockErrors: errors.filter((e) => /^block-/.test(e.type)).length,
+  };
+  return report;
+}
+function applyCollisionPolicy(report, layoutMode) {
+  // explicit 未显式要求 error 时永不打回用户坐标；collisionGate:'error' 可用于主动严格验收。
+  const demote = COLLISION_GATE === 'warn' || (layoutMode === 'explicit' && O.collisionGate == null);
+  if (demote && report.errors.length) {
+    for (const e of report.errors) report.warnings.push(Object.assign({}, e, { demotedFromError: true, severity: 'warning' }));
+    report.errors = [];
+  }
+  report.effectiveGate = report.errors.length ? 'error' : (demote ? 'warn' : COLLISION_GATE);
+  report.counts.errors = report.errors.length;
+  report.counts.warnings = report.warnings.length;
+  return report;
+}
+
+function buildWiringPlan(comps, nets) {
+  const pinOwner = new Map();
+  const resolvedNets = [];
+  for (const net of nets) {
+    const pins = [];
+    const seen = new Set();
+    for (const ref of net.pins) {
+      const c = comps[ref.compIdx];
+      const pin = findPinByRef(c.actual.pins, ref.pinRef);
+      if (!pin) {
+        if (!c.actual.pins.length && c.geom == null) continue;
+        throw Object.assign(new Error('器件 ' + c.designator + ' 上找不到引脚 "' + ref.pinRef + '"；' + formatPinSuggestions(c.actual.pins, ref.pinRef)), { code: 'PIN_NOT_FOUND' });
+      }
+      const pk = (c.actual.primitiveId || c.designator) + '|' + (pin.pinId != null ? pin.pinId : (pin.pinNumber + '|' + pin.pinName));
+      const prev = pinOwner.get(pk);
+      if (prev && prev !== net.name) throw Object.assign(new Error('引脚 ' + c.designator + '.' + ref.pinRef + ' 被多个网络引用: ' + prev + ' / ' + net.name), { code: 'PIN_CONFLICT' });
+      pinOwner.set(pk, net.name);
+      if (seen.has(pk)) continue;
+      seen.add(pk);
+      pins.push({ comp: c, pin, x: pin.x, y: pin.y, ref: pin.pinNumber + (pin.pinName ? '/' + pin.pinName : '') });
+    }
+    if (pins.length < 2) {
+      if (pins.length === 1) W.push('网络 ' + net.name + ' 只有一个引脚，已跳过（未连接）');
+      continue;
+    }
+    resolvedNets.push({ name: net.name, cls: classifyNet(net.name), pins });
+  }
+  const labelSet = new Set((Array.isArray(O.labelNets) ? O.labelNets : []).map((s) => String(s).toUpperCase()));
+  const wireSet = new Set((Array.isArray(O.wireNets) ? O.wireNets : []).map((s) => String(s).toUpperCase()));
+  for (const s of labelSet) if (wireSet.has(s)) throw Object.assign(new Error('网络 ' + s + ' 同时在 labelNets 和 wireNets 中'), { code: 'INVALID_ARGS' });
+  const fallbackModeFor = (net) => (netFlagTypeOf(net) && !labelSet.has(net.name) ? 'flags' : 'labels');
+  const wantMode = (net) => {
+    const name = net.name;
+    if (wireSet.has(name)) return 'wires';
+    if (labelSet.has(name)) return 'labels';
+    if (netFlagTypeOf(net)) return 'flags';
+    if (WIRE_MODE === 'labels') return 'labels';
+    if (WIRE_MODE === 'wires') return 'wires';
+    if (LABEL_NET_CLASSES.indexOf(net.cls) >= 0) return 'labels';
+    return net.pins.length >= LABEL_THRESHOLD ? 'labels' : 'wires';
+  };
+  const bodyBoxes = comps.map((c) => c.bodyBox).filter(Boolean);
+  const pinPts = pinPointsOf(comps);
+  const wireUse = new Map();
+  const router = buildRouter({ PB, GRID }, comps, wireUse);
+  const plan = [];
+  for (const net of resolvedNets) {
+    const requested = wantMode(net);
+    const entry = { net, requested, mode: requested, stubs: [], legs: [], fallbackReason: null };
+    if (requested === 'labels' || requested === 'flags') {
+      for (const p of net.pins) {
+        const stub = chooseStub(p.pin, p.comp, bodyBoxes, pinPts, STUB_LENGTHS);
+        if (stub.forced) W.push('网络 ' + net.name + ' 引脚 ' + p.comp.designator + '.' + p.ref + ' 的引出线找不到无碰撞方向，已强制用 ' + stub.dir + ' ' + stub.len);
+        entry.stubs.push({ from: { x: p.x, y: p.y }, to: { x: stub.x, y: stub.y }, rotation: (stub.dir === 'top' || stub.dir === 'bottom') ? 90 : 0, dir: stub.dir });
+      }
+    } else {
+      const hub = net.pins[0];
+      const hubLead = chooseLead(hub.pin, hub.comp, bodyBoxes, pinPts, { grid: GRID, minX: PB.minX, minY: PB.minY, maxX: PB.maxX, maxY: PB.maxY });
+      let failReason = null;
+      if (!hubLead) failReason = 'hub-lead-blocked';
+      const legs = [];
+      if (!failReason) {
+        for (let i = 1; i < net.pins.length; i += 1) {
+          const p = net.pins[i];
+          const lead = chooseLead(p.pin, p.comp, bodyBoxes, pinPts, { grid: GRID, minX: PB.minX, minY: PB.minY, maxX: PB.maxX, maxY: PB.maxY });
+          if (!lead) { failReason = 'pin-lead-blocked:' + p.comp.designator + '.' + p.ref; break; }
+          const path = router.astar(hubLead.point, lead.point);
+          if (!path) { failReason = 'no-path:' + hub.comp.designator + '.' + hub.ref + '→' + p.comp.designator + '.' + p.ref; break; }
+          const poly = cleanPoly([].concat(hubLead.points, path.slice(1), lead.points.slice().reverse().slice(1)));
+          if (poly.length < 2 || !checkPolyAxis(poly)) { failReason = 'non-orthogonal-path'; break; }
+          legs.push({ poly, from: hub, to: p });
+        }
+      }
+      if (failReason) {
+        const fb = fallbackModeFor(net);
+        entry.mode = fb;
+        entry.fallbackReason = failReason;
+        W.push('网络 ' + net.name + ' 无法用导线完成（' + failReason + '），已退回「短引线 + ' + (fb === 'flags' ? '网络符号' : '网络标签') + '」');
+        for (const p of net.pins) {
+          const stub = chooseStub(p.pin, p.comp, bodyBoxes, pinPts, STUB_LENGTHS);
+          if (stub.forced) W.push('网络 ' + net.name + ' 引脚 ' + p.comp.designator + '.' + p.ref + ' 的引出线找不到无碰撞方向，已强制用 ' + stub.dir + ' ' + stub.len);
+          entry.stubs.push({ from: { x: p.x, y: p.y }, to: { x: stub.x, y: stub.y }, rotation: (stub.dir === 'top' || stub.dir === 'bottom') ? 90 : 0, dir: stub.dir });
+        }
+      } else {
+        entry.legs = legs;
+        for (const leg of legs) router.markPolyUse(leg.poly);
+      }
+    }
+    plan.push(entry);
+  }
+  return { resolvedNets, plan };
+}
+
 // ---------- 主流程 ----------
 let ctx = null;
 let comps = [];
@@ -1136,8 +1560,11 @@ let added = [];
 let createdWires = [];
 let createdLabels = [];
 let createdFlags = [];
+let createdRects = [];
+let createdTexts = [];
 let persist = {};
 try {
+  if (['error', 'warn', 'off'].indexOf(COLLISION_GATE) < 0) return fail('INVALID_ARGS', 'collisionGate 只能是 error / warn / off', await snapshot());
   if (['hybrid', 'wires', 'labels'].indexOf(WIRE_MODE) < 0) return fail('INVALID_ARGS', 'wireMode 只能是 hybrid / wires / labels', await snapshot());
   const spec = await readSpec();
   const rawComponents = Array.isArray(spec) ? spec : (isObj(spec) ? spec.components : null);
@@ -1178,48 +1605,63 @@ try {
     return fail('MISSING_POSITION', 'layout=explicit 但以下器件缺少 x/y: ' + missing.join(', '), await snapshot(), { missing });
   }
   let layoutInfo;
-  if (layoutMode === 'auto') {
-    if (comps.some((c) => c.explicitX != null || c.explicitY != null)) W.push('layout=auto：已给出的 x/y 被忽略（要保留坐标请用 layout=explicit）');
-    layoutInfo = autoLayout(comps, nets);
-  } else {
-    for (const c of comps) { c.x = c.explicitX; c.y = c.explicitY; }
-    layoutInfo = { overflow: false };
+  let overlaps = [];
+  let outOfPage = [];
+  let collisionReport = null;
+  const layoutAttempts = [];
+  if (layoutMode === 'auto' && comps.some((c) => c.explicitX != null || c.explicitY != null)) W.push('layout=auto：已给出的 x/y 被忽略（要保留坐标请用 layout=explicit）');
+  // auto 默认 error；首轮失败仅放大间距重试一次，全程尚未调用任何 Source 写 API。
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const warningMark = W.length;
+    if (layoutMode === 'auto') layoutInfo = autoLayout(comps, nets, { gapScale: attempt === 0 ? 1 : AUTO_RETRY_GAP_SCALE });
+    else {
+      for (const c of comps) { c.x = c.explicitX; c.y = c.explicitY; }
+      layoutInfo = { overflow: false, blocks: [], gapScale: 1 };
+    }
+    let snapped = 0;
+    for (const c of comps) {
+      const ox = c.x, oy = c.y;
+      c.x = snapVal(c.x); c.y = snapVal(c.y);
+      if (Math.abs(c.x - ox) > 1e-6 || Math.abs(c.y - oy) > 1e-6) snapped += 1;
+    }
+    if (snapped && attempt === 0) W.push('有 ' + snapped + ' 个器件的坐标被吸附到 ' + GRID + ' 网格（可用 options.snap=false 关闭）');
+    predictComponentGeometry(comps);
+    overlaps = [];
+    for (let i = 0; i < comps.length; i += 1) for (let j = i + 1; j < comps.length; j += 1) {
+      if (boxesOverlap(componentFullBox(comps[i]), componentFullBox(comps[j]), 0)) overlaps.push(comps[i].designator + ' × ' + comps[j].designator);
+    }
+    outOfPage = comps.filter((c) => {
+      const b = componentFullBox(c);
+      return b.minX < PB.minX || b.maxX > PB.maxX || b.minY < PB.minY || b.maxY > PB.maxY;
+    }).map((c) => c.designator);
+    const preflight = buildWiringPlan(comps, nets);
+    collisionReport = applyCollisionPolicy(buildCollisionReport(comps, preflight.resolvedNets, preflight.plan, layoutInfo), layoutMode);
+    layoutAttempts.push({ attempt: attempt + 1, gapScale: layoutInfo.gapScale || 1, errors: collisionReport.counts.errors, warnings: collisionReport.counts.warnings, overflow: !!layoutInfo.overflow });
+    if (!collisionReport.errors.length) break;
+    if (layoutMode === 'auto' && COLLISION_GATE === 'error' && attempt === 0) {
+      W.length = warningMark;
+      W.push('auto 碰撞门禁首轮发现 ' + collisionReport.counts.errors + ' 个 error，按 ' + AUTO_RETRY_GAP_SCALE + '× 间距重试一轮');
+      continue;
+    }
+    return fail('COLLISION_GATE', '布局/连线碰撞门禁未通过：' + collisionReport.errors.length + ' 个 error；尚未放置器件或写入导线', await snapshot(), {
+      collisionReport,
+      layout: { mode: layoutMode, attempts: layoutAttempts, overlaps, outOfPage, overflow: !!layoutInfo.overflow, overflowSuggestion: layoutInfo.overflowSuggestion || null, blocks: layoutInfo.blocks || [] },
+    });
   }
-  let snapped = 0;
-  for (const c of comps) {
-    const ox = c.x;
-    const oy = c.y;
-    c.x = snapVal(c.x);
-    c.y = snapVal(c.y);
-    if (Math.abs(c.x - ox) > 1e-6 || Math.abs(c.y - oy) > 1e-6) snapped += 1;
-  }
-  if (snapped) W.push('有 ' + snapped + ' 个器件的坐标被吸附到 ' + GRID + ' 网格（可用 options.snap=false 关闭）');
-
-  // 位置检查（按声明方向估算的包围盒）
-  const planned = comps.map((c) => {
-    const b = c.lbox;
-    return { comp: c, box: { minX: c.x + b.minX, minY: c.y + b.minY, maxX: c.x + b.maxX, maxY: c.y + b.maxY } };
-  });
-  const overlaps = [];
-  for (let i = 0; i < planned.length; i += 1) for (let j = i + 1; j < planned.length; j += 1) {
-    if (boxesOverlap(planned[i].box, planned[j].box, 0)) overlaps.push(planned[i].comp.designator + ' × ' + planned[j].comp.designator);
-  }
-  const outOfPage = comps.filter((c) => {
-    const b = c.lbox;
-    return c.x + b.minX < PB.minX || c.x + b.maxX > PB.maxX || c.y + b.minY < PB.minY || c.y + b.maxY > PB.maxY;
-  }).map((c) => c.designator);
+  layoutInfo.attempts = layoutAttempts;
+  collisionReport.attempts = layoutAttempts;
   if (overlaps.length) W.push('有 ' + overlaps.length + ' 对器件包围盒重叠: ' + overlaps.slice(0, 20).join(', '));
   if (outOfPage.length) W.push('有 ' + outOfPage.length + ' 个器件超出 pageBounds: ' + outOfPage.slice(0, 20).join(', '));
-  if (layoutInfo.overflow) W.push('自动布局超出页面底部：请增大 pageBounds 或改用 explicit 坐标');
+  if (layoutInfo.overflow) W.push('自动布局溢出：' + (layoutInfo.overflowSuggestion || '请增大 pageBounds 或改用 explicit 坐标'));
+  for (const item of collisionReport.warnings) W.push(item.message + (item.estimated || (item.coordinates && item.coordinates.estimated) ? '（bbox 估算，非实测）' : ''));
+  for (const item of collisionReport.unmeasured || []) W.push('UNMEASURED：' + item);
 
-  // 添加器件
+  // 预写门禁通过后才放器件；随后用 Source 实际引脚重新规划并复核。
   for (const c of comps) c.ctx = ctx;
   await placeComponents(ctx, comps, added);
   for (const a of added) a.ctx = ctx;
   persist.components = await waitPersist(ctx, 'components');
   const actuals = await readBack(added, comps);
-
-  // 把回读结果挂回 comps，并校准旋转/镜像变换，用于避障。
   for (const act of actuals) {
     const c = act.comp;
     c.actual = act;
@@ -1228,14 +1670,13 @@ try {
     c.bodyBox = actualBodyBox(c, act, calc);
     if (!calc.ok && calc.pairs > 0) W.push('器件 ' + c.designator + ' 的旋转/镜像无法用引脚校准（rms=' + round(calc.rms, 2) + '）：本体避障改用引脚包围盒');
     c.pinBox = boxOfPins(act.pins);
-    // Source 放置正常情况下不会挪位置；若挪了，按实际坐标继续（结果里也报告实际值）。
     c.x = act.x;
     c.y = act.y;
   }
 
   // 解析网络到实际引脚
   const pinOwner = new Map();
-  const resolvedNets = [];
+  let resolvedNets = [];
   for (const net of nets) {
     const pins = [];
     const seen = new Set();
@@ -1245,7 +1686,7 @@ try {
       if (!pin) {
         throw Object.assign(new Error('器件 ' + c.designator + ' 上找不到引脚 "' + ref.pinRef + '"；' + formatPinSuggestions(c.actual.pins, ref.pinRef)), { code: 'PIN_NOT_FOUND' });
       }
-      const pk = c.actual.primitiveId + '|' + (pin.pinId != null ? pin.pinId : (pin.pinNumber + '|' + pin.pinName));
+      const pk = (c.actual.primitiveId || c.designator) + '|' + (pin.pinId != null ? pin.pinId : (pin.pinNumber + '|' + pin.pinName));
       const prev = pinOwner.get(pk);
       if (prev && prev !== net.name) throw Object.assign(new Error('引脚 ' + c.designator + '.' + ref.pinRef + ' 被多个网络引用: ' + prev + ' / ' + net.name), { code: 'PIN_CONFLICT' });
       pinOwner.set(pk, net.name);
@@ -1280,7 +1721,7 @@ try {
   const pinPts = pinPointsOf(comps);
   const wireUse = new Map();
   const router = buildRouter({ PB, GRID }, comps, wireUse);
-  const plan = [];
+  let plan = [];
   for (const net of resolvedNets) {
     const requested = wantMode(net);
     const entry = { net, requested, mode: requested, stubs: [], legs: [], fallbackReason: null };
@@ -1303,7 +1744,7 @@ try {
           const lead = chooseLead(p.pin, p.comp, bodyBoxes, pinPts, { grid: GRID, minX: PB.minX, minY: PB.minY, maxX: PB.maxX, maxY: PB.maxY });
           if (!lead) { failReason = 'pin-lead-blocked:' + p.comp.designator + '.' + p.ref; break; }
           const path = router.astar(hubLead.point, lead.point);
-          if (!path) { failReason = 'no-path:' + hub.designator + '.' + hub.ref + '→' + p.comp.designator + '.' + p.ref; break; }
+          if (!path) { failReason = 'no-path:' + hub.comp.designator + '.' + hub.ref + '→' + p.comp.designator + '.' + p.ref; break; }
           const poly = cleanPoly([].concat(hubLead.points, path.slice(1), lead.points.slice().reverse().slice(1)));
           if (poly.length < 2 || !checkPolyAxis(poly)) { failReason = 'non-orthogonal-path'; break; }
           legs.push({ poly, from: hub, to: p });
@@ -1326,6 +1767,18 @@ try {
     }
     plan.push(entry);
   }
+
+  collisionReport = applyCollisionPolicy(buildCollisionReport(comps, resolvedNets, plan, layoutInfo), layoutMode);
+  collisionReport.attempts = layoutAttempts;
+  collisionReport.sourceReadback = true;
+  if (collisionReport.errors.length) {
+    const e = new Error('Source 回读后的碰撞门禁未通过：' + collisionReport.errors.length + ' 个 error');
+    e.code = 'COLLISION_GATE';
+    e.collisionReport = collisionReport;
+    throw e;
+  }
+
+  await writeBlockDecorations(ctx, layoutInfo.blocks || []);
 
   // 落盘：导线组 + 网络标签
   for (const entry of plan) {
@@ -1389,8 +1842,14 @@ try {
       overlaps: overlaps.slice(0, 30),
       outOfPage: outOfPage.slice(0, 30),
       overflow: !!layoutInfo.overflow,
+      overflowSuggestion: layoutInfo.overflowSuggestion || null,
       clusters: layoutInfo.clusters || null,
+      attempts: layoutAttempts,
+      blocks: layoutInfo.blocks || [],
+      gapScale: layoutInfo.gapScale || 1,
     },
+    blocks: layoutInfo.blocks || [],
+    collisionReport,
     components: comps.map((c) => ({
       designator: c.designator, library: c.library, deviceName: c.dev && c.dev.name,
       value: c.value, x: c.x, y: c.y, rotation: c.rotation, mirror: c.mirror,
@@ -1423,9 +1882,10 @@ try {
   const msg = baseMsg + (netlistCheck && netlistCheck.attempted ? (netlistCheck.ok ? '；网表核对通过' : '；网表核对未通过') : '');
   return ok(await snapshot(), data, msg);
 } catch (e) {
-  const err = { code: codeOf(e), message: msgOf(e), added: added.length, wires: createdWires.length, labels: createdLabels.length, flags: createdFlags.length };
-  if (ROLLBACK_ON_FAILURE && createdWires.length + createdLabels.length + createdFlags.length + added.length > 0) {
-    try { err.rollback = await rollback(ctx, createdLabels, createdWires, createdFlags, added); }
+  const err = { code: codeOf(e), message: msgOf(e), added: added.length, wires: createdWires.length, labels: createdLabels.length, flags: createdFlags.length, blockRects: createdRects.length, blockTitles: createdTexts.length };
+  if (e.collisionReport) err.collisionReport = e.collisionReport;
+  if (ROLLBACK_ON_FAILURE && createdWires.length + createdLabels.length + createdFlags.length + createdRects.length + createdTexts.length + added.length > 0) {
+    try { err.rollback = await rollback(ctx, createdLabels, createdWires, createdFlags, added, createdRects, createdTexts); }
     catch (re) { err.rollback = { ok: false, errors: [msgOf(re)] }; W.push('回滚自身失败: ' + msgOf(re)); }
   } else if (added.length) {
     err.kept = { components: added.map((a) => a.designator), wires: createdWires.length, labels: createdLabels.length, flags: createdFlags.length };
@@ -1439,10 +1899,26 @@ function flattenPoly(poly) {
   for (const p of poly) { out.push(round(p.x), round(p.y)); }
   return out;
 }
-async function rollback(c, labels, wires, flags, compsAdded) {
-  const r = { ok: true, labelsRemoved: 0, flagsRemoved: 0, wiresRemoved: 0, componentsRemoved: 0, errors: [] };
+async function rollback(c, labels, wires, flags, compsAdded, rects, texts) {
+  const r = { ok: true, labelsRemoved: 0, flagsRemoved: 0, wiresRemoved: 0, componentsRemoved: 0, blockRectsRemoved: 0, blockTitlesRemoved: 0, errors: [] };
   if (!c) return r;
   const base = { projectId: c.projectId, schematicName: c.schematicName, pageName: c.pageName };
+  const textApi = eda.sch_SourcePrimitiveText || eda.SCH_SourcePrimitiveText;
+  const rectApi = eda.sch_SourcePrimitiveRectangle || eda.SCH_SourcePrimitiveRectangle;
+  for (const t of (texts || []).slice().reverse()) {
+    try {
+      if (!textApi || typeof textApi.remove !== 'function') throw new Error('无 sch_SourcePrimitiveText.remove');
+      U(await textApi.remove(Object.assign({}, base, { primitiveId: t.primitiveId })));
+      r.blockTitlesRemoved += 1;
+    } catch (e) { r.ok = false; r.errors.push('删除功能框标题 ' + t.primitiveId + ': ' + msgOf(e)); }
+  }
+  for (const b of (rects || []).slice().reverse()) {
+    try {
+      if (!rectApi || typeof rectApi.remove !== 'function') throw new Error('无 sch_SourcePrimitiveRectangle.remove');
+      U(await rectApi.remove(Object.assign({}, base, { primitiveId: b.primitiveId })));
+      r.blockRectsRemoved += 1;
+    } catch (e) { r.ok = false; r.errors.push('删除功能框 ' + b.primitiveId + ': ' + msgOf(e)); }
+  }
   for (const f of flags.slice().reverse()) {
     try { U(await eda.sch_SourcePrimitiveComponent.removeNetFlag(Object.assign({}, base, { primitiveId: f.primitiveId }))); r.flagsRemoved += 1; }
     catch (e) { r.ok = false; r.errors.push('删除网络符号 ' + f.primitiveId + ': ' + msgOf(e)); }

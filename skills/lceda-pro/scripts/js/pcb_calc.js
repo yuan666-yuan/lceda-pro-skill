@@ -11,6 +11,9 @@
 //   node scripts/js/pcb_calc.js via --current 2 --drill 0.3 --plating 25 --rise 10
 //   node scripts/js/pcb_calc.js z0 --type microstrip --w 0.2 --h 0.2 --t 0.035 --er 4.4
 //   node scripts/js/pcb_calc.js zdiff --w 0.15 --s 0.15 --h 0.2 --t 0.035 --er 4.4
+//   node scripts/js/pcb_calc.js stackups --layers 4
+//   node scripts/js/pcb_calc.js z0 --stackup JLC04161H-7628 --w 0.33
+//   node scripts/js/pcb_calc.js zdiff --stackup JLC06161H-3313 --w 0.20 --s 0.15
 //   node scripts/js/pcb_calc.js spacing --voltage 48 --where outer_bare
 //   node scripts/js/pcb_calc.js delay --er 4.4 --microstrip --w 0.2 --h 0.2
 //   node scripts/js/pcb_calc.js thermal --count 9 --drill 0.3 --plating 25 --thickness 1.6
@@ -23,6 +26,9 @@
 //
 // 模块导出：所有计算函数 + runCalc(argv)，可被测试/其它脚本直接 require。
 'use strict';
+
+const fs = require('fs');
+const path = require('path');
 
 const MIL_PER_MM = 39.3700787;
 const MM_PER_MIL = 0.0254;
@@ -55,7 +61,7 @@ function striplineZ0(w, b, t, er) {
 }
 
 // ---- 参数解析 ----
-const NUMERIC = new Set(['current', 'rise', 'oz', 'margin', 'width', 'drill', 'plating', 'w', 'h', 'b', 't', 'er', 's',
+const NUMERIC = new Set(['current', 'rise', 'oz', 'margin', 'width', 'drill', 'plating', 'w', 'h', 'b', 't', 'er', 's', 'layers',
   'voltage', 'altitude', 'count', 'thickness', 'spreading', 'freq', 'div', 'ratio', 'length', 'tol', 'dv', 'di',
   'vias', 'viaDrill', 'connector', 'fuse', 'resistor', 'other', 'derate', 'deratePart']);
 
@@ -98,6 +104,48 @@ function layerOf(o) { const l = o.layer === undefined ? 'outer' : o.layer; need(
 function ozOf(o, layer) { return o.oz === undefined ? DEFAULTS_OZ[layer] : o.oz; }
 
 const SOURCE_NOTE = '离线公式估算，不是实测/投板签核；正式投板以板厂叠层/阻抗报告、器件手册与实测为准。';
+
+// v5.6：嘉立创叠层预设（从 agent-eda-flow 的 22 套 JLCPCB_STACKUPS 蒸馏，数值见 rules/jlc-stackups.json）。
+// 只作为微带初筛的 h/t/er 起算值，不替代板厂回执；解析式本身误差约 ±10%。
+const STACKUP_FILE = path.join(__dirname, '..', '..', 'rules', 'jlc-stackups.json');
+let _stackupCache = null;
+function loadStackupData() {
+  if (_stackupCache) return _stackupCache;
+  const raw = JSON.parse(fs.readFileSync(STACKUP_FILE, 'utf8'));
+  need(Array.isArray(raw.stackups) && raw.stackups.length > 0, 'rules/jlc-stackups.json 缺少 stackups');
+  _stackupCache = raw;
+  return _stackupCache;
+}
+function listStackups(layers) {
+  const all = loadStackupData().stackups;
+  return layers === undefined || layers === null ? all : all.filter((s) => s.layers === layers);
+}
+function getStackup(code) {
+  const key = String(code || '').trim().toUpperCase();
+  need(key.length > 0, '--stackup 不能为空（可用 node scripts/js/pcb_calc.js stackups 查看 22 套预设）');
+  const all = loadStackupData().stackups;
+  const exact = all.find((s) => s.code.toUpperCase() === key);
+  if (exact) return exact;
+  const matches = all.filter((s) => s.code.toUpperCase().includes(key));
+  need(matches.length === 1, matches.length === 0
+    ? '未知叠层: ' + code + '（可用 node scripts/js/pcb_calc.js stackups 查看）'
+    : '叠层名不唯一: ' + code + ' → ' + matches.map((s) => s.code).join(', '));
+  return matches[0];
+}
+function cmdStackups(o) {
+  const layers = o.layers === undefined ? undefined : pickNum(o, 'layers', undefined);
+  if (layers !== undefined) need(Number.isInteger(layers) && layers > 0, '--layers 必须是正整数');
+  const rows = listStackups(layers).map((s) => ({
+    code: s.code, layers: s.layers, thicknessMm: s.thicknessMm,
+    prepregHmil: s.prepregHmil, prepregHmm: round(s.prepregHmil * MM_PER_MIL, 4),
+    er: s.er, outerCuOz: s.outerCuOz, innerCuOz: s.innerCuOz, label: s.label,
+  }));
+  return {
+    command: 'stackups', count: rows.length, stackups: rows,
+    source: loadStackupData().source,
+    note: loadStackupData().note,
+  };
+}
 
 function cmdWidth(o) {
   const layer = layerOf(o);
@@ -162,10 +210,18 @@ function cmdVia(o) {
 function cmdZ0(o) {
   const type = o.type === undefined ? 'microstrip' : o.type;
   need(type === 'microstrip' || type === 'stripline', '--type 只能是 microstrip|stripline');
+  let su = null;
+  if (o.stackup !== undefined && o.stackup !== true) {
+    su = getStackup(o.stackup);
+    need(type === 'microstrip', '--stackup 预设只用于外层 microstrip；stripline 请显式传 --h/--b');
+  }
   const w = lengthArg(o, 'w', undefined); need(w > 0, '--w 必须 > 0');
-  const h = lengthArg(o, 'h', undefined); need(h > 0, '--h 必须 > 0');
-  const t = lengthArg(o, 't', type === 'stripline' ? 0.0175 : 0.035); need(t > 0, '--t 必须 > 0');
-  const er = pickNum(o, 'er', 4.4); need(er > 0, '--er 必须 > 0');
+  const h = o.h !== undefined ? lengthArg(o, 'h', undefined) : (su ? su.prepregHmil * MM_PER_MIL : undefined);
+  need(h > 0, '--h 必须 > 0（或传 --stackup <嘉立创叠层代码>）');
+  const t = o.t !== undefined ? lengthArg(o, 't', type === 'stripline' ? 0.0175 : 0.035)
+    : (su ? su.outerCuOz * MM2_PER_OZ : (type === 'stripline' ? 0.0175 : 0.035));
+  need(t > 0, '--t 必须 > 0');
+  const er = o.er !== undefined ? pickNum(o, 'er', 4.4) : (su ? su.er : 4.4); need(er > 0, '--er 必须 > 0');
   let z0, eeff, basis;
   let b = null;
   if (type === 'microstrip') {
@@ -183,17 +239,26 @@ function cmdZ0(o) {
     z0_ohm: round(z0, 2), eeff: round(eeff, 3), tpd_ps_per_mm: round(3.3356 * Math.sqrt(eeff), 3),
     basis, note: '解析式误差约 ±10%，正式投板用板厂阻抗计算/叠层报告确认。' + SOURCE_NOTE,
   };
+  if (su) out.stackup = { code: su.code, layers: su.layers, prepregHmil: su.prepregHmil, er: su.er, outerCuOz: su.outerCuOz };
   if (type === 'stripline') out.input.b_mm = round(b, 4);
   return out;
 }
 function cmdZdiff(o) {
   const type = o.type === undefined ? 'microstrip' : o.type;
   need(type === 'microstrip' || type === 'stripline', '--type 只能是 microstrip|stripline');
+  let su = null;
+  if (o.stackup !== undefined && o.stackup !== true) {
+    su = getStackup(o.stackup);
+    need(type === 'microstrip', '--stackup 预设只用于外层 microstrip；stripline 请显式传 --h/--b');
+  }
   const w = lengthArg(o, 'w', undefined); need(w > 0, '--w 必须 > 0');
   const s = lengthArg(o, 's', undefined); need(s > 0, '--s 必须 > 0');
-  const h = lengthArg(o, 'h', undefined); need(h > 0, '--h 必须 > 0');
-  const t = lengthArg(o, 't', type === 'stripline' ? 0.0175 : 0.035); need(t > 0, '--t 必须 > 0');
-  const er = pickNum(o, 'er', 4.4); need(er > 0, '--er 必须 > 0');
+  const h = o.h !== undefined ? lengthArg(o, 'h', undefined) : (su ? su.prepregHmil * MM_PER_MIL : undefined);
+  need(h > 0, '--h 必须 > 0（或传 --stackup <嘉立创叠层代码>）');
+  const t = o.t !== undefined ? lengthArg(o, 't', type === 'stripline' ? 0.0175 : 0.035)
+    : (su ? su.outerCuOz * MM2_PER_OZ : (type === 'stripline' ? 0.0175 : 0.035));
+  need(t > 0, '--t 必须 > 0');
+  const er = o.er !== undefined ? pickNum(o, 'er', 4.4) : (su ? su.er : 4.4); need(er > 0, '--er 必须 > 0');
   let z0, eeff, zdiff, b = null;
   if (type === 'microstrip') {
     ({ z0, eeff } = microstripZ0(w, h, t, er));
@@ -210,6 +275,7 @@ function cmdZdiff(o) {
     z0_single_ohm: round(z0, 2), zdiff_ohm: round(zdiff, 2), eeff: round(eeff, 3),
     note: '差分阻抗强耦合近似；实际以板厂叠层计算为准。USB/以太网/HDMI 等目标值以对应规范为准。' + SOURCE_NOTE,
   };
+  if (su) out.stackup = { code: su.code, layers: su.layers, prepregHmil: su.prepregHmil, er: su.er, outerCuOz: su.outerCuOz };
   if (type === 'stripline') out.input.b_mm = round(b, 4);
   return out;
 }
@@ -359,7 +425,7 @@ function cmdPath(o) {
   };
 }
 
-const COMMANDS = { width: cmdWidth, current: cmdCurrent, table: cmdTable, via: cmdVia, z0: cmdZ0, zdiff: cmdZdiff,
+const COMMANDS = { width: cmdWidth, current: cmdCurrent, table: cmdTable, via: cmdVia, z0: cmdZ0, zdiff: cmdZdiff, stackups: cmdStackups,
   spacing: cmdSpacing, delay: cmdDelay, thermal: cmdThermal, viafence: cmdViafence, inset: cmdInset,
   viaind: cmdViaind, pdn: cmdPdn, path: cmdPath };
 
@@ -386,6 +452,6 @@ function main() {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { ipc2221AreaMil2, ipc2221Current, microstripZ0, striplineZ0, runCalc, COMMANDS,
     cmdWidth, cmdCurrent, cmdTable, cmdVia, cmdZ0, cmdZdiff, cmdSpacing, cmdDelay, cmdThermal, cmdViafence,
-    cmdInset, cmdViaind, cmdPdn, cmdPath };
+    cmdInset, cmdViaind, cmdPdn, cmdPath, cmdStackups, listStackups, getStackup, loadStackupData };
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) main();
