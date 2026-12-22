@@ -11,31 +11,27 @@
 
 这是一套**设计方法**，不是无头执行插件：关键网（电源 / 地 / 大电流 / 开关 / 晶振 / 差分 / 高速 / 模拟）手工或骨架引导，普通信号网由自研确定性求解器生成候选并经硬拦截与人工确认后落盘；**不用官方自动布局 / 自动布线，不用 Freerouting**。所有结论按 **PASS / FAIL / UNMEASURED** 三档证据分级，未实测的不宣称通过。
 
-**通用 Agent Skill，所有 AI 可用**（Claude / Gemini / DeepSeek / Codex 等能读取 Skill 的 Agent）；DeepSeek Harness（dsh）只是一键安装渠道之一，不是专属平台。
+**通用 Agent Skill**，面向所有能读取 Skill 的 AI Agent，平台无关。
 
 ## 安装
 
-**方式一：dsh 一键安装**
-
-```bash
-dsh plugin add dsh-lceda-pro-skill
-```
-
-**方式二：npm**
-
-```bash
-npm install dsh-lceda-pro-skill
-```
-
-npm 包名 `dsh-lceda-pro-skill`，内含 `skills/lceda-pro/` 通用 Skill 本体。
-
-**方式三：通用 AI（任意 Agent）**
+**方式一：克隆仓库**
 
 ```bash
 git clone https://github.com/yuan666-yuan/lceda-pro-skill.git
 ```
 
-将仓库内 `skills/lceda-pro/` 目录放入你的 Agent 技能目录（例如 `C:\Users\<用户名>\.agents\skills\lceda-pro\`，或对应工具的 skills 目录），重启 / 刷新 Agent 即可。Skill 本体与平台无关，dsh 包装层（`package.json` / `cordis.patch.yml` / `index.js`）可忽略。
+**方式二：下载 Release**
+
+```bash
+https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
+```
+
+下载最新版压缩包并解压，内含 `skills/lceda-pro/` 通用 Skill 本体。
+
+**安装到 Agent**
+
+将仓库内 `skills/lceda-pro/` 目录放入你的 Agent 技能目录（例如 `C:\Users\<用户名>\.agents\skills\lceda-pro\`，或对应工具的 skills 目录），重启 / 刷新 Agent 即可。Skill 本体与平台无关。
 
 ## 功能全景
 
