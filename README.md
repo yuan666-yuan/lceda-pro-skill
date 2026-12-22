@@ -1,6 +1,9 @@
 # lceda-pro
 
-[![Version](https://img.shields.io/badge/version-5.5.0-blue.svg)](#)
+> lceda-pro 是设计方法 Skill：38 项审板、自研确定性求解器、关键网手工、证据分级；不用 Freerouting/官方自动布线。
+
+
+[![Version](https://img.shields.io/badge/version-5.7.0-blue.svg)](#)
 [![Runtime](https://img.shields.io/badge/runtime-Zero--Dependency%20Node.js-green.svg)](#前置条件)
 [![CLI](https://img.shields.io/badge/transport-Official%20lceda--pro%20CLI-orange.svg)](#核心设计原则与硬约束)
 [![Tests](https://img.shields.io/badge/offline%20tests-110%2F110%20passed-brightgreen.svg)](#验证与基准测试)
@@ -103,6 +106,19 @@ lceda-pro/
 ---
 
 ## 安装与自检
+
+DeepSeek Harness（dsh）安装（npm）：
+
+```bash
+dsh plugin add dsh-lceda-pro-skill
+```
+
+或从 GitHub 安装：
+
+```bash
+dsh plugin --profile web add github:yuan666-yuan/lceda-pro-skill
+```
+
 
 将 `lceda-pro/` 目录放到你的 Agent 技能目录（例如 `C:\Users\<用户名>\.agents\skills\lceda-pro\`），然后执行：
 
