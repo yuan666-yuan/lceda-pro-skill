@@ -1,6 +1,6 @@
 {
   "name": "dsh-lceda-pro-skill",
-  "version": "5.7.0",
+  "version": "5.8.1",
   "description": "LCEDA Pro PCB and schematic automation skill via the official CLI, with placement, deterministic routing, high-speed checks and board review.",
   "type": "module",
   "main": "index.js",
@@ -18,5 +18,15 @@
   "engines": {
     "dsh": ">=0.1.0"
   },
-  "author": "yuan666-yuan"
+  "author": "yuan666-yuan",
+  "keywords": [
+    "agent-skill",
+    "easyeda",
+    "eda",
+    "jlcpcb",
+    "pcb",
+    "pcb-design",
+    "schematic",
+    "lceda-pro"
+  ]
 }

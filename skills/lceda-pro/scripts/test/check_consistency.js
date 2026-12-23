@@ -5,6 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const assert = require('assert');
+const { scanMarkdownLinks, scanScriptReferences } = require('../lib/doc_consistency.js');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 let passed = 0;
@@ -101,6 +102,16 @@ test('包体精简纯净：无 YYY 遗留、无静态 API 快照目录、无失�
   }
   const pyFiles = fs.readdirSync(path.join(ROOT, 'scripts')).filter((f) => f.endsWith('.py'));
   assert.deepStrictEqual(pyFiles, [], 'scripts/ 中不应残留 Python 文件: ' + pyFiles.join(', '));
+});
+
+test('全包 Markdown 相对链接零死链', () => {
+  const missing = scanMarkdownLinks(ROOT);
+  assert.deepStrictEqual(missing.map((x) => x.file + ' -> ' + x.target), [], '发现不存在的 Markdown 相对链接');
+});
+
+test('失效脚本引用清零（10 个旧 Python/检查脚本名）', () => {
+  const hits = scanScriptReferences(ROOT);
+  assert.deepStrictEqual(hits.map((x) => x.file + ' -> ' + x.name), [], '发现指向包内不存在脚本的引用');
 });
 
 test('大参考文档已拆分：_quick-reference.md 与 guide/cli-for-ai.md 为轻量索引（≤8KB）', () => {

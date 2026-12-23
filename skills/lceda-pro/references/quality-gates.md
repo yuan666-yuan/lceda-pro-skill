@@ -4,7 +4,7 @@
 
 > 参考来源（仅思路）：
 > - `yyy-skill`（MIT）：`references/compact-routing.md` RT-13/RT-14、`references/pcb-workflow.md`
->   三条铁律、`references/known-limits.md` 三档报告、`scripts/pcb_route_gate.py` / `pcb_spacing.py`。
+>   三条铁律、`references/known-limits.md` 三档报告；本包对应实现为 `scripts/js/pcb_route_gate.js`（含原 `pcb_spacing.py` 的 3W 初筛）。
 > - 用户提供的 `pcb-revision-release` 2026-11-21 版：§7.0.1 五条工整性强制约束、§7.1.0 完成判据、
 >   §7.1.1 候选回退、§8 证据覆盖、§12 收尾标准。
 >

@@ -13,6 +13,31 @@ const codeOf = (e) => (e && (e.code || (e.error && e.error.code))) || 'EXECUTION
 const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
 const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
 
+
+// v5.8 第10段：连接契约 sync 后核对（可选 args.contract + args.measuredNetlist）。
+function loadSchContractV58() {
+  try { if (typeof require === 'function') return require('../lib/sch_contract.js'); } catch (e) { /* 继续搜索 */ }
+  try {
+    if (typeof process === 'object' && process && typeof process.getBuiltinModule === 'function') {
+      const mod = process.getBuiltinModule('module'); const fs = process.getBuiltinModule('fs'); const path = process.getBuiltinModule('path');
+      if (mod && fs && path) {
+        const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+        for (const seed of seeds) {
+          let dir = seed;
+          for (let i = 0; i < 6; i += 1) {
+            for (const rel of ['scripts/lib/sch_contract.js', 'lib/sch_contract.js', '../lib/sch_contract.js']) {
+              const cand = path.resolve(dir, rel);
+              if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+            }
+            const parent = path.dirname(dir); if (parent === dir) break; dir = parent;
+          }
+        }
+      }
+    }
+  } catch (e) { /* UNMEASURED */ }
+  return null;
+}
+
 async function snapshot() {
   try {
     const p = await eda.dmt_Project.getCurrentProjectInfo();
@@ -219,6 +244,13 @@ try {
     netCount: Array.isArray(nets) ? nets.length : null,
     nets: Array.isArray(nets) ? nets.slice(0, 100) : null,
     diff,
+    contractCheck: (() => {
+      if (!A.contract) return null;
+      const lib = loadSchContractV58();
+      if (!lib) return { status: 'UNMEASURED', reason: 'sch_contract.js 未加载' };
+      if (!A.measuredNetlist) return { status: 'UNMEASURED', reason: 'sync_to_pcb 只回读网络名，引脚级 PCB 网表未提供（args.measuredNetlist），契约 sync 后核对标 UNMEASURED' };
+      return lib.verifyContractAfterSync(A.contract, A.measuredNetlist, { spec: A.spec });
+    })(),
     openedTab: tabId,
   }, '原理图变更已导入 PCB' + (components != null ? '（PCB 器件数：' + components + '）' : ''));
 } catch (e) {

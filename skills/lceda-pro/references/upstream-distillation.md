@@ -6,7 +6,7 @@
 
 | 来源 | 快照 | 许可 | 规模 |
 |---|---|---|---|
-| [Annmlo/JLC_CLI_SKILL](https://github.com/Annmlo/JLC_CLI_SKILL) | `main` @ `3f506859660c2749620db336941ffb276c8dcacc`（2026-12-13） | 仓库未声明 LICENSE（仅作思路/事实核对，不逐字搬运其脚本） | 4 个文件：SKILL.md / README.md / agents/openai.yaml / scripts/check.ps1 |
+| [Annmlo/JLC_CLI_SKILL](https://github.com/Annmlo/JLC_CLI_SKILL) | `main` @ `3f506859660c2749620db336941ffb276c8dcacc`（2026-12-13） | 仓库未声明 LICENSE（仅作思路/事实核对，不逐字搬运其脚本） | 4 个文件：SKILL.md / README.md / agents/openai.yaml / 环境检查脚本 |
 | [linxi27667/agent-eda-flow](https://github.com/linxi27667/agent-eda-flow) | `main` @ `a7cad6f85288a42f9f742947bf2d7c6166f50125`（2026-12-19） | MIT（Copyright 2026 Jeason Liu） | ~739 文件；Python 引擎 51 CLI / 53 MCP + 16 篇硬件手册 + 扩展 |
 
 本地快照：`research/upstream/JLC_CLI_SKILL-main/`、`research/upstream/agent-eda-flow-main/`（仅作研究，不随 skill 发布）。

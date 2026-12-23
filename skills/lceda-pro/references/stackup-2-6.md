@@ -1,6 +1,6 @@
 # 2~6 层叠层方案
 
-八层另按物理顺序聚合相邻介质记录，逐段核对上下参考及跨层回程。选用板厂确认的叠层，不能直接套用六层参数。 见[六层三相与八层 RK3566 复测](axdr-rk3566-cases.md)。
+八层另按物理顺序聚合相邻介质记录，逐段核对上下参考及跨层回程。选用板厂确认的叠层，不能直接套用六层参数。 见六层三相与八层 RK3566 复测。
 
 层数不是越多越好，而是**每个信号层都要有一个能用的参考平面**。这条不满足，层数再多也是白搭。
 
@@ -146,7 +146,7 @@ L4  GND2     L5  PWR      L6  Bottom
 
 **为什么**：布线时切层、查平面完整性、跟别人交接，都不用记"第几层是地"。改层名花 5 秒钟，省下的是每次误判的风险。
 
-一块 120A 的六层国冠主板就是这么命名的（`GND1 / SIG / GND2 / PWR`），叠层是「地-信号-地-电源」，两个地平面夹住内层信号，电源平面紧贴外层（见 [case-study.md](case-study.md)）。
+一块 120A 的六层国冠主板就是这么命名的（`GND1 / SIG / GND2 / PWR`），叠层是「地-信号-地-电源」，两个地平面夹住内层信号，电源平面紧贴外层（见 case-study.md）。
 
 ### 一个真实的 6 层实例
 
@@ -187,9 +187,9 @@ Z0 = 60 / √εr · ln( 4b / (0.67π(0.8w + t)) )
 用脚本算，不得手工估算：
 
 ```bash
-python scripts/pcb_calc.py z0    --w 0.33 --h 0.2 --er 4.4
-python scripts/pcb_calc.py zdiff --w 0.20 --s 0.10 --h 0.2 --er 4.4
-python scripts/pcb_calc.py z0    --type stripline --w 0.20 --h 0.5 --b 1.0
+node scripts/js/pcb_calc.js z0    --w 0.33 --h 0.2 --er 4.4
+node scripts/js/pcb_calc.js zdiff --w 0.20 --s 0.10 --h 0.2 --er 4.4
+node scripts/js/pcb_calc.js z0    --type stripline --w 0.20 --h 0.5 --b 1.0
 ```
 
 **4 层参考量级**（L1 介质 0.2 mm，εr 4.4，1 oz）：50 Ω 单端 ≈ 0.33 mm；90 Ω 差分 ≈ 0.20/0.10 mm；100 Ω 差分 ≈ 0.18/0.12 mm。
@@ -228,7 +228,7 @@ python scripts/pcb_calc.py z0    --type stripline --w 0.20 --h 0.5 --b 1.0
 
 **实操建议**：先按 **1 mm 内缩**起步（大多数板够用），面积允许再向 20H 靠。内缩后**必须在地平面边缘补缝合过孔**，否则边缘那一圈地悬空，反而更糟。
 
-计算目标值用 `pcb_calc.py inset --h 0.2 --ratio 20`（h=0.2 mm 时为 4 mm）。
+计算目标值用 `pcb_calc.js inset --h 0.2 --ratio 20`（h=0.2 mm 时为 4 mm）。
 
 ## 七、和板厂对接
 

@@ -1,6 +1,6 @@
 # v4.0 离线 PCB 工程计算器 `pcb_calc.js`
 
-> 来源：移植/改自 yyy-skill（MIT, Copyright © 2026 shizhiyuan）的 `scripts/pcb_calc.py`；
+> 来源：移植/改自 yyy-skill（MIT, Copyright © 2026 shizhiyuan）的工程计算器；
 > 见 `THIRD-PARTY-NOTICES.md`。纯 Node，无第三方依赖，不连 EDA 画布。
 > **所有结果是公式估算，不是实测或投板签核**：最后必须以板厂叠层/阻抗报告、器件手册、温升实测为准。
 
@@ -74,7 +74,7 @@ node scripts/js/pcb_calc.js path --current 3 --width 0.8 --oz 1 --layer outer --
 # 走线 usable 1.418A → verdict 不足（最弱为走线；必须改宽/加铜/加层或降流）
 ```
 
-以上数字与 yyy 的 `pcb_calc.py` **同一组输入逐字段比对**（仅 `path` 显示用的 `1.0oz` 文本格式不同）通过。
+以上数字与 yyy 的参考实现**同一组输入逐字段比对**（仅 `path` 显示用的 `1.0oz` 文本格式不同）通过。
 完整比对脚本不在包内；v4.0 的 8 项测试 `scripts/test/pcb_calc.mock.js` 覆盖了这些数值。
 
 ## 已知局限

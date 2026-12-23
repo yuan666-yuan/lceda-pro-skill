@@ -964,7 +964,7 @@ async function testManualRoute() {
   const state = baseRouteState();
   state.enableUltraFast = true; // 即使客户端有自动布线 API，也绝不能被调用
   const res = await runTool(TOOLS.route, state, {
-    confirmed: true, save: false,
+    confirmed: true, confirmUnalignedDrc: true, save: false, // 8.5: mock 无 DRC 矩阵=UNALIGNED，显式确认后落线
     routes: [
       { net: 'SIG', layer: 1, widthMil: 6, points: [[600, 600], [700, 600], [800, 700], [900, 700]] },
       { net: 'SIG', layer: 2, widthMil: 6, points: [[900, 700], [900, 800]] },

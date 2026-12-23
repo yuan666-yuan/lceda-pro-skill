@@ -1,0 +1,373 @@
+===== node scripts/test/check_consistency.js (exit 0) =====
+ok - 版本号一致：tools.json / skill.yaml / SKILL.md 与描述无旧版残留
+ok - 包署名与命名纯净度：不含外部技能名残留（cz_pcb_design）
+ok - 工具清单全对齐：tools.json === skill.yaml === scripts/js/*.js
+ok - SKILL.md 体积精简（≤14KB）、无自相矛盾、引用路径均存在
+ok - 包体精简纯净：无 YYY 遗留、无静态 API 快照目录、无失效 Python 脚本
+ok - 全包 Markdown 相对链接零死链
+ok - 失效脚本引用清零（10 个旧 Python/检查脚本名）
+ok - 大参考文档已拆分：_quick-reference.md 与 guide/cli-for-ai.md 为轻量索引（≤8KB）
+ALL 8 CONSISTENCY CHECKS PASSED
+
+===== node scripts/test/highspeed_bus.mock.js (exit 0) =====
+ok - v3.7 等长超限：busLength ERROR 并列出最长/最短网（含过孔折算，阈值可配）
+ok - v3.7 差分对内差超限：默认阈值 20mil → diffPairHighSpeed ERROR
+ok - v3.7 busGroup：SDRAM 4 层板整组布通（26/26），组内长度差达标
+ok - v3.7 蛇形绕线：DQ 长度差 300 → 193.96mil（≤200 阈值），加长 848.32mil
+ok - v3.7 绕不下时明说失败：短直段放不下蛇形 → 不改线、warnings 说明
+ok - v3.7 时钟网默认不被算法布（manualRequired）；allowBusGroup 显式开启才布候选
+ok - v3.7 差分对成对布：CLK_P/CLK_N 同层同形平移，平均间距 30mil，内差 0
+ok - v3.7 时钟网检查：长度上限 / 过孔数上限 / 相邻信号间距 超限均 ERROR
+ALL 8 HIGH-SPEED BUS TESTS PASSED
+
+===== node scripts/test/pcb_calc.mock.js (exit 0) =====
+ok - v4.0 IPC-2221：3A/10°C/1oz/外层 → 最小线宽 1.375mm（54.1mil），width/current 互逆
+ok - v4.0 过孔载流：Ø0.3mm/25µm 单孔约 1.8A，2A 需 2 个并联
+ok - v4.0 阻抗：微带 0.2/0.2/0.035/er4.4 → Z0 65.46Ω；差分 0.15/s0.15 → 113.04Ω
+ok - v4.0 IPC-2221B 电气间距：48V outer_bare → B2/0.64mm；海拔>3050m → B3；压差>500V 线性外推
+ok - v4.0 传播延迟：er4.4 微带 0.2/0.2 → 5.94 ps/mm，100ps≈16.83mm
+ok - v4.0 热/EMI：9×Ø0.3 热过孔 ≈21.6K/W；100MHz λ/20 ≈71.5mm；20H≈4mm；过孔电感≈0.659nH
+ok - v4.0 PDN 目标阻抗：3.3V±5% / ΔI=1A → 0.165Ω
+ok - v4.0 电源路径评级：指出最弱环节；不足/资料不全/估算通过；CLI 参数错误退出 2
+ALL 8 PCB CALC TESTS PASSED
+
+===== node scripts/test/pcb_route_solve.mock.js (exit 0) =====
+ok - 简单直连：同层直线，0 过孔，形状兼容 pcb_route
+ok - 绕障：中间有禁布区时绕开且不穿过
+ok - 45°：斜向目标产生 45° 段且转角不锐
+ok - 过孔罚分选层：顶层被墙挡住时换层且过孔数克制
+ok - 关键网拒绝：电源/地/晶振/差分/高速标记 manualRequired
+ok - 布不通失败：全层墙封死时返回 NO_PATH 而不是硬挤
+ok - 多端点与后续网络避让已布铜
+ok - 焊盘正交扇出优先：padExits 给出时首段沿扇出方向
+ok - 转角约束：绕障后所有转折都 ≤45°，不再出现 v3.4 的 90°/135° 斜接
+ok - 非对齐小数坐标：端点仍精确落在焊盘中心，段方向 45°/正交，无 0 长度段
+ok - padExit 扇出：整条输出仍满足 45° 方向与 ≤45° 转角
+ok - stats 统计：返回 expansions / astarCalls / 耗时等调试字段（不改变 routes 形状）
+ok - rip-up 1/3：绕远网被拆挡路网后重布改善
+ok - rip-up 2/3：布不通网 rip-up 后布通
+ok - rip-up 3/3：重布变差时回滚（结果与 no-ripUp 完全一致）
+ok - rip-up：关键网不参与、不会被拆（allowCritical 时也一样）
+ALL 16 ROUTE SOLVE TESTS PASSED
+
+===== node scripts/test/pcb_tools.mock.js (exit 0) =====
+inspect OK  comps=2 nets=3 rats=2
+plan OK  nets=8 willRoute=7 power=1 highSpeed=3 keepout=3
+diffpair OK  created=1 skipped=1
+place OK  hpwl 1210 -> 30 overlap=0 applied=3
+place no-movable OK
+place antenna OK  edge=bottom
+pour OK  created=2 keepouts=2 dedup=2
+pour keepout excludes pads OK  poly=["R",475,435,50,70]
+pour dryRun OK
+pour errors OK
+review advanced OK  keepout=1 antenna=1 highSpeed=1 diffPair=2
+review OK  categories=acuteAngle,rightAngle,traceWidth,viaSize,overlap,bounds,short passed=false
+inspect v3 OK  oz=2 profile=rules/design-profile-4layer.json
+plan v3 OK  sw=1 autoDiff=1
+rules OK  created=4 eq=1
+diffpair auto OK  created=2
+place v3 OK  bindings={"decoupling":1,"crystal":1,"crystalLoadCap":1,"esd":1,"regulatorCluster":0,"passivePair":1} rotated=1
+place legalize guard OK  code=PLACEMENT_NOT_LEGAL
+manual route OK  lines=4 vias=1
+manual route dryRun OK
+manual route guards OK  none=MANUAL_ROUTING_REQUIRED unconfirmed=NEED_CONFIRMATION diag=INVALID_ROUTE right=INVALID_ROUTE
+manual route floors OK  width=7.992 via={"index":0,"net":"SIG","x":700,"y":600,"holeMil":11.811,"diameterMil":19.811,"thermal":false}
+pour v3 OK  y1Layers=1 antLayers=4 inner2=+5V
+stitch OK  total=28 byMode={"gndPadVia":0,"returnVia":1,"perimeter":21,"grid":6}
+review v3 fixes OK  bounds=0 antenna=0 tJunctionAcute=1
+review v3 new checks OK  traceClearance,diffPair,returnVia,stitching,annularRing,copperEdge
+export_pnp OK  path=C:/work/mfg/CPL.csv
+place bus-untangle & bank-align OK  crossings 6 -> 0 banks=1
+place silkscreen auto-tidy OK  silk={"enabled":true,"tidiedDesignators":1,"hiddenValues":1,"padOverlapsResolved":1,"orientationNormalized":1,"applied":2}
+review v3.2 layout aesthetics OK  {"spaceUtilization":1,"placementAlignment":1,"gndPadAccess":1,"silkscreen":2}
+plan v3.2 river/padExits OK  exits=9 buses=2 decouple=1
+route v3.2 quality & strict gate OK  issues={"padExit":1,"bottomJumper":1,"viaBudget":1,"slotCrossing":1,"crosstalk3W":1}
+stitch gndPadVia anti-island OK  vias=1 stubs=1
+review v3.2 routing & SI OK  {"viaBudget":1,"groundSlot":2,"padExit":1,"routeNeatness":1,"crosstalk3W":1}
+review v3.3 decoupling + crystal trace OK  {"decoupling":1,"crystal":1}
+review v3.3 analog ground OK  {"analogGround":1}
+review v3.7 high-speed bus OK  {"busLength":1,"diffPairHighSpeed":1,"metrics":300}
+review v4.0 cap-body + 3W OK  {"capBody":1,"parallelSpacing":1}
+ALL 38 PCB MOCK TESTS PASSED
+
+===== node scripts/test/sch_from_spec.mock.js (exit 0) =====
+explicit OK  wires=9 labels=0 flags=7 warnings=4
+powerFlags=false OK  labels=7 flags=0
+auto OK  bounds={"minX":40,"minY":40,"maxX":1130,"maxY":785} wires=9 labels=0 warnings=18
+auto warnings: [
+  '未显式指定 pageBounds：按图页实际尺寸 1170×825 留 40 单位边距（Source 坐标）',
+  '有 4 个器件的坐标被吸附到 10 网格（可用 options.snap=false 关闭）',
+  '电源符号与导线重叠：VCC_3V3 × SIG_B:leg0:36（bbox 估算，非实测）',
+  '电源符号与导线重叠：VCC_3V3 × SIG_B:leg0:37（bbox 估算，非实测）',
+  '电源符号与导线重叠：VCC_3V3 × SIG_B:leg0:26（bbox 估算，非实测）',
+  '电源符号与导线重叠：VCC_3V3 × SIG_B:leg0:27（bbox 估算，非实测）'
+]
+validation OK  PIN_NOT_FOUND / empty-net ok
+rotation/mirror OK  u1={"minX":460,"minY":380,"maxX":540,"maxY":420}
+rollback OK  code=WRITE_FAILED
+partial placement rollback OK
+netlist mismatch OK  1 mismatch(es)
+netlist pins[] format OK
+ALL MOCK TESTS PASSED
+
+===== node scripts/test/v51_fixes.mock.js (exit 0) =====
+ok - v5.1 pcb_stitch: viaType=0 default, THT skipped, rect pad & hole2hole safe
+ok - v5.1 pcb_pour: header H1 excluded, pads-collapse skipped cleanly
+ok - v5.1 pcb_route: clearExisting scoped + dryRun preview + explicit viaType=0
+ok - v5.1 pcb_review: neckDown warning, in-pad branch exempt, crystal 1-hop own-net exempt
+ok - v5.1 inspect_to_inventory: snapshot / place / inventory conversions
+ALL 5 V5.1 FIX TESTS PASSED
+
+===== node scripts/test/v53_upgrades.mock.js (exit 0) =====
+ok - v5.3 P0-1 pcb_route dryRun 拦截异网线-线短路与间距违规
+ok - v5.3 P0-1 pcb_route 拦截线-焊盘与过孔-焊盘/孔-孔间距违规且不落盘
+ok - v5.3 P0-1 + P2 求解器默认严格过孔间距：dense-mcu 16/16 且 viaClr=0 / padClr=0
+ok - v5.3 P0-2 skill_doctor + pcb_route_gate + pcb_delivery_check 零依赖 Node 工具
+ok - v5.3 P2 pcb_review 覆盖圆弧、含 ARC 复杂折线、线-焊盘短路与焊盘-铺铜短路
+ok - v5.3 P2 spec_draft_validate 拦截读图不确定项并校验 C1523/引脚冲突
+ALL 6 V5.3 UPGRADE TESTS PASSED
+
+===== node scripts/test/v54_upgrades.mock.js (exit 0) =====
+ok - v5.4 pcb_junction_audit：检出同网擦边弱接头并排除已强连通附带重叠
+ok - v5.4 pcb_review 第 37/38 项：检出 weakJunction 与 danglingStub
+ok - v5.4 pcb_stitch & pcb_pour：多地网（GND + PGND）严格单地网隔离不混缝
+ok - v5.4 pcb_delivery_check：BOM/CPL/原生/DNP 四方对账 + SHA-256 manifest
+ALL 4 V5.4 UPGRADE TESTS PASSED
+
+===== node scripts/test/v55_wave1.mock.js (exit 0) =====
+ok - v5.5 #1 lceda-run.ps1: -OutFile & -Summary 语法与参数校验通过
+ok - v5.5 #3a sch_probe_parts: 并发批量探测、料号去重、引脚排序与缺失容错通过
+ok - v5.5 #3b sch_from_spec: PIN_NOT_FOUND 模糊候选引脚提示通过
+ok - v5.5 #5 pcb_route_solve: 关键网骨架引导（45°/避障/途经点安全微移/线宽锁定）通过
+ALL 4 V5.5 WAVE-1 TESTS PASSED
+
+===== node scripts/test/v55_wave2.mock.js (exit 0) =====
+ok - v5.5 #7a pcb_route fills[]: 异网铜皮拦截、实心多边形创建与 thermalVias 自动避障阵列通过
+ok - v5.5 #7b pcb_route_solve autoNeckDown: 粗线进窄焊盘自动渐缩通过
+ok - v5.5 #8a pcb_place zones: 功能分区矩形与靠边约束通过
+ok - v5.5 #8b pcb_route suggestedFix: 异网间距违规精确偏移向量建议通过
+ok - v5.5 #6a pcb_route_solve autoBatch: 空间聚类分批与走廊障碍裁剪通过
+ok - v5.5 #6b pcb_route onlyMissing: 增量跳过已布网络与重复段通过
+ALL 6 V5.5 WAVE-2 TESTS PASSED
+
+===== node scripts/test/v56_upgrades.mock.js (exit 0) =====
+ok - v5.6 #0 skill/package.json CommonJS 作用域修复，node 可直接运行随包工具
+ok - v5.6 #1 stackups: 22 套预设 / 按层筛选 / JSON 输出
+ok - v5.6 #2 pcb_calc --stackup: 预填 / 覆盖 / 拒绝未知与带状线 / 旧用法不受影响
+ok - v5.6 #3 doctor 严格判据：exitCode/ok/connected/versionMatch/resultChannel 与空输出拦截
+ok - v5.6 #4 detect-easyeda-cli.ps1: UTF-8 BOM / 语法 / 运行中优先与 doctor 判据字段
+ok - v5.6 #5 新参考 6 篇、rules/jlc-stackups.json、tools/skill.yaml 版本与路由
+ALL 6 V5.6 UPGRADE TESTS PASSED
+
+===== node scripts/test/v57_board_setup.mock.js (exit 0) =====
+ok - v5.7 #1 矩形 mm/mil、面积周长、安装孔只计划、默认 dryRun 零写
+ok - v5.7 #2 圆角坐标、官方创建调用形状、11 层闭合与 bbox 回读
+ok - v5.7 #3 多边形坐标与未 confirmed 零写拦截
+ok - v5.7 #4 已有板框无 replace 拒绝；replace dryRun 先报旧尺寸且零写
+ok - v5.7 #5 API_UNAVAILABLE + GUI 手工闭合坐标 + UNMEASURED，不假装成功
+ok - v5.7 #6 sync diff 增删器件/网络、同封装同位置改名启发式、无封装清单
+ok - v5.7 #7 sync 封装字段读不到明确 UNMEASURED
+ok - v5.7 #8 stackupCheck match/diffs/UNMEASURED
+ok - v5.7 #9 rulePlan 与 pcb_calc 同输入逐字段一致，dryRun 仅报将写内容
+ok - v5.7 #10 confirmed 时仅官方 DRC overwrite + 回读；方括号路径回读修正，非 dryRun 分支
+ok - v5.7 #11 keepoutPlan 对齐类别字段，板边/高压/方向 polygon 限制透明且零 Region 写
+ok - v5.7 #12 创建失败不假装成功；显式叠层/profile 默认代码 fallback 全报告
+ok - v5.7 #13 importChanges/save 旧语义保留：失败不改报成功，force/verify/save 选项不丢失
+ok - v5.7 #14 sync 网络缺/错/空快照不静默归零、旧别名回退、重复和缺位号标 UNMEASURED、改名只对同封装同坐标
+ok - v5.7 #15 stackup 单位换算/缺失铜层与未知单位不报 match，0 介质不静默漏检，比对不改板
+ok - v5.7 #16 rulePlan 直接调用与独立 pcb_calc CLI 同输入一致：宽/过孔/单端/差分/所需孔数及最小线宽裁决
+ok - v5.7 #17 keepoutPlan 结构对齐、缺 bbox 标未测、显式方向无效报未测、明确 polygon/pour 边界并零写
+ok - v5.7 #18 DRC 返回 false/回读不一致/入口缺失均不伪报写入，keepout 仍零写
+ok - v5.7 #19 API 缺失矩阵/null eda/bbox 不一致/替换删除 false 均 API_UNAVAILABLE+手工坐标+UNMEASURED
+ok - v5.7 #20 dryRun 零写（含 replace/DRC/keepout/孔计划），当前规则配置未被就地改动
+ok - v5.7 #21 save:false 保留几何回读证据但持久化 UNMEASURED，save 调用为零
+ALL 21 V5.7 BOARD SETUP TESTS PASSED (MOCK ONLY; LIVE API UNMEASURED)
+
+===== node scripts/test/v57_placement.mock.js (exit 0) =====
+ok - v5.7 1.1 IC 默认允许旋转，180° 交换焊盘方向并报告 rotatedIcs
+ok - v5.7 1.1 allowIcRotation=false 禁止 IC 旋转，固定连接器不变
+ok - v5.7 1.2/1.4 同 seed 全 data 字段确定可复现
+ok - v5.7 1.2 最终真实代价不高于精修前合法解
+ok - v5.7 1.2 极短超时确定性回退，同 seed 全 data 逐字段一致
+ok - v5.7 1.3 默认 200mil 网格、最热 5 箱、预估非布通率且精修降峰值
+ok - v5.7 1.4 candidates 至少 2 个且按总代价严格升序
+ok - v5.7 1.4 candidateIndex 选择排序后的指定候选
+ok - v5.7 锁定与 fixed 器件坐标/角度不变，dryRun/禁自动布局无副作用
+ok - v5.7 禁布区计入硬违规与容量，candidateIndex 越界拒绝写回
+ok - v5.7 保存语义：save:false 明确未请求；保存失败返回 SAVE_FAILED 和部分写入证据
+ALL 11 V5.7 PLACEMENT TESTS PASSED
+
+===== node scripts/test/v57_routing.mock.js (exit 0) =====
+ok - legacy：7 块固定板 negotiation:false 与 v5.6 solver 逐字段一致，且不新增 v5.7 字段
+ok - input.profile.routing：profile 提供 v5.7 默认值，显式 options 优先；negotiation:false 仍逐字段兼容
+ok - negotiation 改善：瓶颈板关=2/3、开=3/3，history 每轮 46→53 格且上限=2
+ok - negotiation 轮次上限：ripUpRounds=1 只进行 1 轮且 history 不越界，只增不减；=0 时零轮但 history 复用
+ok - 关键网不拆：allowCritical+negotiation 下 GND 不进 blockers/history，不被回滚或拆除，且产出与 legacy 相同
+ok - QFP 成组逃逸：pcb_route_plan 同侧单排 6 脚合并为 1 组，锚点互斥、等长、按引脚序不交叉
+ok - QFP 成组逃逸：相邻锚点在侧向/单排下不交叉，且不与既有 padExit 锚点重合
+ok - QFP 逃逸失败 → 求解器：escapeFailed 网进入 failed[code=escapeFailed] 且不出非法候选；正常组出候选
+ok - QFP 逃逸段角度：带 escape 的候选路线全部 45° 网格方向且转角 ≤45°，无零长段
+ok - 回流孔建议：合法孔位满足 80mil 距离/间距/板边，且不混入 vias；关闭开关则不产出
+ok - 回流孔 missing：缺地 / 多种地歧义 / 窗口内找不到合法位置 → returnViaMissing 且不硬塞
+ok - 回流孔阈值：普通网 viaCount < returnViaMinSignalVias 不给建议；达到阈值才给；高速/差分/引导网总是给
+ok - autoBatch：negotiation:false 与 v5.6 严格一致；开启时汇总回流孔和 negotiation stats
+ok - 梯形蛇形：默认 trapezoid135，绕后组内长度差落在阈值内且 style/3W 指标齐备
+ok - 梯形蛇形 vs legacy：legacy 显式风格不输出 style，两者几何不同但都满足 45° 且不越阈值
+ok - 梯形蛇形：3W 间距门禁严格执行（窄线宽 W=4 → 要求 12），SDRAM 板全组通过且 DQ 差 ≤200
+ALL 16 V57 ROUTING TESTS PASSED
+
+===== node scripts/test/v57_schematic.mock.js (exit 0) =====
+ok - 3.1 #01 explicit 严格 error：器件重叠列出对象对和 bbox 坐标且零写入
+ok - 3.1 #02 explicit 默认只 warn：保留用户坐标并返回降级清单
+ok - 3.1 #03 导线穿异网/未连接引脚默认 error，报告引脚坐标
+ok - 3.1 #04 auto 正常布局零 error，文字估算明确非实测且网表 PASS
+ok - 3.1 #05 auto 首轮失败只重试一轮；仍失败返回完整清单且零写入
+ok - 3.1 #06 collisionGate=off 明确跳过，不把未测当 PASS
+ok - 3.2 #07 Bento-lite 功能框不重叠不出界，components[].block 显式优先
+ok - 3.2 #08 缺 Source Text/Rectangle API 时仅报坐标与 UNMEASURED，不假装成功
+ok - 3.2 #09 官方 Source Rectangle/Text.add 成功才标记持久化并记录 primitiveId
+ok - 3.3 #10 PinMux 网名外设模式与可选功能不匹配，error 指向物理脚
+ok - 3.3 #11 同物理脚显式选择两个功能冲突；可配置为 warning
+ok - 3.3 #12 无 pinFunctions 显式 UNMEASURED，不猜 MCU 也不阻断旧 spec
+ok - 3.3 #13 IC 电源/地脚未接网产生启发式 warning
+ok - 3.3 #14 去耦电容挂错对应轨与 IC 同轨缺失均警告
+ok - 兼容 #15 旧 sch-spec-example 校验与 Source 建图通过，网表验证不变
+ok - 3.3 #17 只有引脚名不等于 pinFunctions：外设能力仍 UNMEASURED
+ok - 兼容 #16 重复位号仍 error、未连接器件与空网仍只 warning
+ALL 17 V5.7 SCHEMATIC TESTS PASSED
+
+===== node scripts/test/v58_pad_geometry.mock.js (exit 0) =====
+ok - padGeometry: RECT [55.5, 53.1, 0] 旋转 0/90/-90/270
+ok - padGeometry: OVAL [11.8, 59.1] 旋转 0/90/-90
+ok - padGeometry: ELLIPSE [70.9, 70.9] 旋转 0/90 与单值形式
+ok - padGeometry: 旧对象形状 width/height 与 bbox 回归
+ok - padGeometry: THT 层 12 映射为 [1, 2]（数组与旧对象）
+ok - padGeometry: 无效输入返回 valid:false 与 null 几何（禁默认 20/18mil）
+ok - padGeometry: lceda-run.ps1 注入 preamble 与共享模块同源可运行
+ok - pcb_route_plan: 数组形状焊盘输出真实 width/height/bbox/layerIds 与 padExits
+ok - pcb_route_plan: 全部焊盘为 null 时 routeContext 标 INVALID 且不伪造尺寸
+ok - pcb_route_plan: 局部焊盘缺失时标 INVALID 并精确报数
+ok - pcb_route_plan: 数组焊盘缺少层号时标 INVALID (MISSING_LAYER_IDS)
+ok - pcb_route_plan: 单焊盘抛异常时计入 invalidPadCount 并标 INVALID
+ok - pcb_route: 旋转 90° OVAL 数组焊盘在 dryRun 中检出真实间距违规并警示不可读焊盘
+ok - pcb_review: RECT 与 THT 层 12 ELLIPSE 数组焊盘正确检出 viaOnPad 并警示不可读焊盘
+ok - pcb_pour: keepout 排除旋转 90° OVAL/RECT 数组焊盘并警示不可读焊盘
+ok - pcb_stitch: gndPadVia 适配数组 SMD 焊盘、跳过 THT 层 12 并警示不可读焊盘
+ok - pcb_place: 适配 RECT/OVAL/ELLIPSE 数组焊盘并在不可读时告警且不崩溃
+ALL 17 V5.8 P0-A PAD GEOMETRY TESTS PASSED
+
+===== node scripts/test/v58_route_drc_unit.mock.js (exit 0) =====
+ok - SPACING_PAIRS 四类两两组合严格为 10 对规范名
+ok - parseSafeSpacingMatrix 解析 cfg.config/form.data 扁平键与 mm 单位
+ok - parseSafeSpacingMatrix 支持 um/inch/数值字符串与节点单位覆盖
+ok - parseSafeSpacingMatrix 解析 track:{pad:value} 嵌套矩阵
+ok - parseSafeSpacingMatrix 解析 {a,b,value}/{obj1,obj2,minValue} 数组项
+ok - requiredClearance 保留逐对差异且对称查询不混淆
+ok - requiredClearance 规范 trace/line 与 tht/through-hole/through_hole/pth 别名
+ok - 缺 cfg 或缺 Safe Spacing 时显式 UNALIGNED
+ok - 完整矩阵缺任一对即降级且保留其它已读值
+ok - defaultClearanceMil/单一 floor 不得冒充完整矩阵
+ok - 没有任何显式单位时矩阵严格 UNALIGNED，不默认 mil
+ok - 重复 pair 保守取最大间距而非后值覆盖
+ok - 负数/Infinity/NaN/空值不作为有效矩阵值
+ok - partitionRatlines 按 length<=eps 识别幽灵并累计真实长度
+ok - partitionRatlines 坐标重合判幽灵，缺 length 可算时补算
+ok - partitionRatlines 未知长度/不完整坐标不静默删除
+ok - mapDrcViolations globalIndex 按新 line ID 映射并保留官方字段
+ok - mapDrcViolations obj1/obj2 支持 via 与 route ID 映射
+ok - mapDrcViolations 位置按最近线段与 2mil+半线宽容差映射
+ok - mapDrcViolations 超容差/等距歧义不伪造 routeIndex
+ok - mapDrcViolations 官方 minDistance/clearance 以 10mil 为单位换算
+ok - Safe Spacing 可从项目矩阵补所需间距，未映射提示 route[i]
+ok - No Connection 建议检查对应网端点/飞线，其它规则建议人工复核
+ok - summarizeOfficialDrc totalCount=0 且 failedItems=0 才判 PASS
+ok - summarizeOfficialDrc 有违规或 failed 状态判 FAIL 并返回 mapped
+ok - summarizeOfficialDrc failedItems>0 表示不完整，必须 UNMEASURED
+ok - summarizeOfficialDrc incomplete/缺失结果判 UNMEASURED
+1..27
+# 27 named tests passed
+
+===== node scripts/test/v58_p0b_route.mock.js (exit 0) =====
+ok - P0-B 工具：fab 4mil 通过但工程 track-track 8mil 拦截并映射 routeIndex
+ok - P0-B 工具：完整矩阵下两档均通过才 dryRunGate=PASS
+ok - P0-B 工具：读不到完整矩阵明确口径未对齐且不得报通过
+ok - P0-B 工具：apply 返回原始数/真实非零数/幽灵数并标需重开
+ok - P0-B 工具：可选官方 DRC 按新图元 ID 映射 routeIndex 并给 suggestedFix
+ALL 5 V5.8 P0-B ROUTE INTEGRATION TESTS PASSED (MOCK ONLY; LIVE UNMEASURED)
+
+===== node scripts/test/v58_mutation_outcome.mock.js (exit 0) =====
+ok - 超时或无回读 => outcome=unknown，禁止自动或盲目重试
+ok - 回读确认已落盘 => 成功且不得重发，即使原调用超时
+ok - 回读明确未落盘 => 仅允许人工依据证据重发，不自动重试
+ok - 正常写入并回读一致 => success
+ok - 回读明确不一致 => FAIL 而非 unknown，禁止盲目重发
+ALL 5 V5.8 P0-C MUTATION OUTCOME TESTS PASSED (MOCK ONLY)
+
+===== node scripts/test/v58_board_setup_p0c.mock.js (exit 0) =====
+ok - P0-C #1 矩形/圆角 R source 精确生成（3960×2510/r100）、单次创建、三档 PASS
+ok - P0-C #2 dryRun plan=PASS、write/readback=NOT_REQUESTED 且全部写计数为零
+ok - P0-C #3 旧多边形 M/L/Z 主路径不回归、不误用 R source
+ok - P0-C #4 create undefined => unknown、禁止自动重试且 Polyline.create 仅一次
+ok - P0-C #5 回读 bbox 明确不一致 => readback=FAIL、outcome=failure、不得 ok/保存
+ok - P0-C #6 回读层不符/明确开放 source 均 readback=FAIL，不伪报成功
+ok - P0-C #7 已明确返回图元但无回读确认 => write=PASS、readback=UNMEASURED、unknown
+ALL 7 V5.8 P0-C BOARD SETUP TESTS PASSED (MOCK ONLY; LIVE UNMEASURED)
+
+===== node scripts/test/v58_consistency.mock.js (exit 0) =====
+ok - 临时干净副本一致性退出码 0
+ok - 植入 Markdown 死链后扫描非零且指出目标
+ok - 移除死链后恢复退出码 0
+ok - 植入失效 Python 脚本引用后扫描非零
+ok - 移除失效脚本引用后再次恢复退出码 0
+ALL 5 V5.8 CONSISTENCY FIXTURE TESTS PASSED
+
+===== node scripts/test/placement_benchmark.js (exit 0) =====
+board | version | HPWL | cross | congMax | congMean | overlap | OOB | comparisonCost | ms
+dense-qfp | v5.7 | 2710.23 | 0 | 0.151 | 0.008 | 0 | 0 | 2728.447 | 111.827
+connector-bus | v5.7 | 7529.8 | 1 | 0.438 | 0.036 | 0 | 0 | 7628.055 | 75.193
+decoupling-cluster | v5.7 | 102.3 | 0 | 0 | 0 | 0 | 0 | 102.3 | 49.306
+congested-2layer | v5.7 | 2730.91 | 0 | 0.111 | 0.011 | 0 | 0 | 2744.406 | 68.043
+
+===== node scripts/test/route_benchmark.js --v57 (exit 0) =====
+board                          | solved/total | vias | length(mil) | bends | ms    | angle | turn | zero | conn | padClr | viaClr | dqΔ    | addrΔ | clkΔ
+-------------------------------+--------------+------+-------------+-------+-------+-------+------+------+------+--------+--------+--------+-------+-----
+simple-signal (简单信号板)          | 8/8          | 0    | 10962.84    | 9     | 27.3  | 0     | 0    | 0    | 0    | 0      | 0      | -      | -     | -   
+dense-mcu (密引脚 MCU 板)          | 16/16        | 4    | 18379.87    | 65    | 426.3 | 0     | 0    | 0    | 0    | 0      | 0      | -      | -     | -   
+keepout-antenna (带禁布/天线板)      | 8/8          | 0    | 12256.71    | 25    | 34.2  | 0     | 0    | 0    | 0    | 0      | 0      | -      | -     | -   
+congested-2layer (双层拥塞板)       | 14/14        | 12   | 20359.19    | 64    | 332   | 0     | 0    | 0    | 0    | 0      | 0      | -      | -     | -   
+sdram-4layer (SDRAM 高速总线板)     | 26/26        | 0    | 48048.32    | 64    | 147.7 | 0     | 0    | 0    | 0    | 0      | 0      | 193.96 | 0     | 0   
+negotiation-bottleneck (协商瓶颈板) | 3/3          | 0    | 3103.38     | 11    | 22.3  | 0     | 0    | 0    | 0    | 0      | 0      | -      | -     | -   
+qfp-escape (QFP 成组逃逸板)         | 6/6          | 0    | 4500        | 0     | 7.4   | 0     | 0    | 0    | 0    | 0      | 0      | -      | -     | -   
+
+===== STAGE04 SUMMARY =====
+
+Test                         Exit
+----                         ----
+check_consistency.js            0
+highspeed_bus.mock.js           0
+pcb_calc.mock.js                0
+pcb_route_solve.mock.js         0
+pcb_tools.mock.js               0
+sch_from_spec.mock.js           0
+v51_fixes.mock.js               0
+v53_upgrades.mock.js            0
+v54_upgrades.mock.js            0
+v55_wave1.mock.js               0
+v55_wave2.mock.js               0
+v56_upgrades.mock.js            0
+v57_board_setup.mock.js         0
+v57_placement.mock.js           0
+v57_routing.mock.js             0
+v57_schematic.mock.js           0
+v58_pad_geometry.mock.js        0
+v58_route_drc_unit.mock.js      0
+v58_p0b_route.mock.js           0
+v58_mutation_outcome.mock.js    0
+v58_board_setup_p0c.mock.js     0
+v58_consistency.mock.js         0
+placement_benchmark.js          0
+route_benchmark.js --v57        0
+
+
+

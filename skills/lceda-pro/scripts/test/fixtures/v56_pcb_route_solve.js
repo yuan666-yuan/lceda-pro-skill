@@ -1,0 +1,1889 @@
+// lceda-pro skill / pcb_route_solve.js (v5.3) — 本 skill 自研的确定性布线求解器（离线纯函数）
+//
+// 重要边界（用户硬规则）：
+// - 这不是嘉立创官方自动布线。绝不调用 autoLayout / autoRouting / startAutoRouting /
+//   ULTRA_FAST，也不依赖 eda.* 画布 API；本文件是纯几何计算，node 即可运行。
+// - 它只生成「候选」显式 routes/vias JSON。落线仍必须走 pcb_route：
+//   先 pcb_route dryRun:true 校验 -> 人工确认 -> confirmed:true 落线 -> pcb_review + run_drc。
+// - 只布普通信号网。电源/地/大电流/开关/模拟敏感/高速/差分/晶振网默认拒绝求解，
+//   标记 manualRequired，继续由 AI/人工按原手工流程画（保质量下限）。
+// - 布不通就返回失败原因，不硬挤、不放宽 clearance、不偷偷改线宽。
+//
+// v3.5 相对 v3.4 的算法改动（输出语义/入参保持兼容）：
+// 1) A* 状态全改用定长 TypedArray + 手写二叉堆：去掉每个节点一个对象的 Map 开销
+//    （v3.4 在真实板上 3.3e7ms 的绝大部分耗在 heap pop / A* 的对象与 Map 上）。
+// 2) 方向约束不再只是罚分：下一步只允许 直行 或 ±45°（本 skill 与 pcb_route 默认
+//    都禁止 90° 转角）。v3.4 只罚分不禁止，会输出 90°/135°/180° 转角，pcb_route
+//    会以 INVALID_ROUTE 拒绝。现在输出保证全部是水平/垂直/45° 段且转角 ≤45°。
+// 3) 端点不再用「最近格点」硬凑：每次搜索把网格原点平移锚定在起点（起点严丝合缝
+//    落在格点上，padExit 的正交出线方向作为初始方向）；终点用 ≤2 段的 45° 小连接
+//    （并在 3×3 邻域里选最优/可行节点）接回真实焊盘/exit，并校验连接段不碰障碍。
+//    修掉 v3.4 在非 0 起点坐标的板上产出 1°~88° 斜段 / 0 长度段的问题。
+// 4) 搜索按边只建一次障碍格（网格平移后按新原点重建），near 罚分直接预存成数组；
+//    起点按 padExit 锚定 + 目标端连接器搜索，避免重复造格与重复 near 扫描。
+// 5) 新增 heuristicWeight（默认 1.05；=1.0 为精确最优的 A*，>1 为加权 A*，更快但
+//    可能稍绕）、viaClearanceStrict（默认 false，沿用 v3.4 口径；true 时过孔按盘径
+//    膨胀并全层检查 clearance）与 stats 统计（expansions / astarCalls / 耗时）。
+//    默认 maxExpansions 250000 -> 500000（单次扩展 ~13x 快，墙钟仍比 v3.4 少）。
+//    代价模型仍为：长度 + 拐弯罚分 + 过孔罚分 + 底层长跳线罚分 + 贴障罚分。
+// 6) 端点只解封端点所在格（v3.4 连 4 邻格一起解封，会在 0.5mm 间距 MCU 排针里
+//    造出 0 clearance 的非法通道）。
+//
+// v3.6 新增：rip-up & reroute（只动普通信号网，关键网不参与、不会被拆）
+// 7) 触发：网布不通（failed）或 绕行比 lengthMil / 曼哈顿参考长 > ripUpDetourRatio
+//    （默认 1.8；曼哈顿参考长 = MST 各边 |dx|+|dy| 之和）。
+// 8) 找挡路网：先把已布信号铜临时清空，取该网的「幽灵路线」（只避开 fixed 障碍），
+//    再按 clearance 冲突采样找出挡路的已布普通信号网（最多 ripUpMaxBlockers 个，默认 3）。
+// 9) 拆掉 trigger + blockers → 先布 trigger，再按原相对顺序重布 blockers → 代价变优才接受；
+//    代价 = 1e9*失败网数 + 总走线长 + viaPenalty*过孔数 + turnPenalty*弯折数。
+//    不更优（含相等）就回滚到重布前（order / records / exist 铜一起恢复）。
+//    最多 ripUpRounds 轮（默认 3）；没找到可拆挡路网时不算一轮。
+// 10) options: ripUp(true) / ripUpDetourRatio(1.8) / ripUpRounds(3) / ripUpMaxBlockers(3)；
+//     返回新增 stats.ripUp{enabled,detourRatioLimit,maxRounds,maxBlockers,attempts,accepted,
+//     rolledBack,history[]}。routes/vias/solved/manualRequired/failed/warnings 形状不变。
+// 11) 堆的比较改为单 key（f - g*1e-9；f 小优先，f 同则 g 大优先），同结果下再省一点时间。
+'use strict';
+
+const CRITICAL_PATTERNS = [
+  ['ground', [/^GND/i, /^AGND$/i, /^DGND$/i, /^PGND$/i, /^GNDA$/i, /^GNDD$/i, /^SGND$/i, /^CGND$/i, /^FGND$/i, /^VSS/i, /^0V$/i]],
+  ['switching', [/^SW\d*$/i, /^LX\d*$/i, /^PH\d*$/i, /^PHASE/i, /^BUCK_?SW/i, /^BOOST_?SW/i, /^DCDC_?SW/i, /^BOOT\d*$/i, /^BST\d*$/i]],
+  ['highCurrent', [/^MOTOR/i, /^VCHG/i, /^BAT_?P/i, /^VDRV/i, /^COIL/i, /^HEATER/i]],
+  ['power', [/^VCC/i, /^VDD/i, /^VBAT/i, /^VIN/i, /^VBUS/i, /^VSYS/i, /^VOUT/i, /^VCORE/i, /^\+?3V3/i, /^\+?5V/i, /^\+?12V/i, /^\+?24V/i, /^\+?1V8/i, /^PWR/i, /^AVDD/i, /^DVDD/i, /^VREF/i]],
+  ['analogSensitive', [/^FB\d*$/i, /^VFB/i, /^VSENSE/i, /^COMP\d*$/i, /^ADC/i, /^AIN/i, /^MIC/i, /^AUDIO/i, /^NTC/i, /^IREF/i]],
+  ['crystal', [/^XTAL/i, /^OSC/i, /^HSE/i, /^LSE/i, /^XIN$/i, /^XOUT$/i]],
+  ['diffPair', [/^(USB_?D[PN]|D[+-]|HDMI.*[PN]|ETH.*[PN]|CAN_?[HL]|RS485_?[AB])$/i, /(_DP|_DM|_P|_N)$/i]],
+  ['highSpeed', [/^CLK/i, /CLK$/i, /^USB/i, /^MISO/i, /MISO$/i, /^MOSI/i, /MOSI$/i, /^SCK/i, /SCK$/i, /^SCLK/i, /SCLK$/i, /^QSPI/i, /^SDIO/i, /^ETH_/i, /^MIPI/i, /^HDMI/i, /^DDR/i, /^SWDIO/i, /SWDIO$/i, /^SWCLK/i, /SWCLK$/i, /^JTAG/i, /^CAN/i, /^RS485/i]],
+];
+
+function classifyNet(net) {
+  const n = String(net || '');
+  for (const [cls, pats] of CRITICAL_PATTERNS) {
+    if (pats.some((p) => p.test(n))) return cls;
+  }
+  return 'signal';
+}
+
+const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
+const round2 = (v) => Math.round(v * 100) / 100;
+const round3 = (v) => Math.round(v * 1000) / 1000;
+const nowMs = () => (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now());
+
+// ---------- 几何小工具 ----------
+function distToSegmentSq(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1, dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+  if (t < 0) t = 0; else if (t > 1) t = 1;
+  const cx = px - (x1 + t * dx), cy = py - (y1 + t * dy);
+  return cx * cx + cy * cy;
+}
+function distToSegment(px, py, x1, y1, x2, y2) {
+  return Math.sqrt(distToSegmentSq(px, py, x1, y1, x2, y2));
+}
+
+// 方向序号：0=E,1=NE,2=N,3=NW,4=W,5=SW,6=S,7=SE（与 DIRS 表一致）
+function dirIndex(dx, dy) {
+  if (Math.abs(dx) < 1e-9 && Math.abs(dy) < 1e-9) return -1;
+  const a = Math.atan2(dy, dx) * 180 / Math.PI;
+  let k = Math.round(a / 45);
+  k = ((k % 8) + 8) % 8;
+  return k;
+}
+// 两个方向序号之间的最小转角（以 45° 为步长，0..4）
+function turnSteps(a, b) {
+  const d = Math.abs(a - b) % 8;
+  return d > 4 ? 8 - d : d;
+}
+
+// 去掉相邻重复点，再合并同向共线的中间点（保留拐点）
+function simplifyCollinear(points) {
+  const dedup = [];
+  for (let i = 0; i < points.length; i++) {
+    const p = points[i], q = dedup[dedup.length - 1];
+    if (!q || Math.abs(p[0] - q[0]) > 1e-6 || Math.abs(p[1] - q[1]) > 1e-6) dedup.push([p[0], p[1]]);
+  }
+  if (dedup.length <= 2) return dedup;
+  const out = [dedup[0]];
+  for (let i = 1; i < dedup.length - 1; i++) {
+    const a = out[out.length - 1], b = dedup[i], c = dedup[i + 1];
+    const ux = b[0] - a[0], uy = b[1] - a[1], vx = c[0] - b[0], vy = c[1] - b[1];
+    const cross = ux * vy - uy * vx;
+    const scale = Math.max(1, Math.hypot(ux, uy) * Math.hypot(vx, vy));
+    const dot = ux * vx + uy * vy;
+    if (Math.abs(cross) <= 1e-6 * scale && dot > 0) continue; // 同向共线
+    out.push(b);
+  }
+  out.push(dedup[dedup.length - 1]);
+  return out;
+}
+
+function polylineLength(pts) {
+  let s = 0;
+  for (let i = 1; i < pts.length; i++) s += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  return s;
+}
+
+// 给定格点 node 与实际终点 goal，生成候选的 45° 小连接（≤2 段，自带 45° 转弯）
+// 返回「不含 node」的点数组列表。所有候选仅由水平/垂直/45° 方向组成。
+function connectorShapes(nx0, ny0, gx, gy) {
+  const dx = gx - nx0, dy = gy - ny0;
+  const ax = Math.abs(dx), ay = Math.abs(dy);
+  const EPS = 1e-7;
+  if (ax < EPS && ay < EPS) return [[]];
+  const sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1;
+  const out = [];
+  if (ax >= ay) {
+    if (ay < EPS) out.push([[gx, gy]]); // 纯水平
+    else {
+      // 斜->水平
+      out.push([[nx0 + sx * ay, ny0 + sy * ay], [gx, gy]]);
+      // 水平->斜
+      out.push([[gx - sx * ay, ny0], [gx, gy]]);
+    }
+  } else {
+    if (ax < EPS) out.push([[gx, gy]]); // 纯垂直
+    else {
+      // 斜->垂直
+      out.push([[nx0 + sx * ax, ny0 + sy * ax], [gx, gy]]);
+      // 垂直->斜
+      out.push([[nx0, gy - sy * ax], [gx, gy]]);
+    }
+  }
+  return out;
+}
+
+// ---------- 主求解 ----------
+function solve(input) {
+  const inp0 = input || {};
+  if (inp0.options && inp0.options.autoBatch === true && !inp0._inBatch) {
+    return solveBatched(inp0);
+  }
+  const tStart = nowMs();
+  const warnings = [];
+  const routes = [], vias = [], solved = [], manualRequired = [], failed = [];
+  const inp = input || {};
+  const ctx = inp.routeContext || inp.context || inp || {};
+  const opts = Object.assign({
+    gridMil: 5, clearanceMil: 6, layers: [1, 2],
+    viaPenaltyMil: 180, turnPenaltyMil: 25,
+    bottomCostFactor: 1.6, nearObstaclePenaltyMil: 3,
+    maxExpansions: 500000, allowCritical: false,
+    viaHoleMil: 12, viaDiameterMil: 20, defaultWidthMil: 6,
+    boardMarginMil: 20,
+    viaClearanceStrict: true,
+    heuristicWeight: 1.25,
+    corridorFirst: true,
+    corridorMarginMil: 240,
+    ripUp: true, ripUpDetourRatio: 1.8, ripUpRounds: 6, ripUpMaxBlockers: 4,
+    allowBusGroup: false, busViaLengthMil: 20, busMaxDeltaMil: 200, diffPairMaxSkewMil: 20, busPitchMil: 30, busSerpentine: true,
+  }, inp.options || {});
+
+  const pads = Array.isArray(ctx.pads) ? ctx.pads : [];
+  const existLines = (Array.isArray(ctx.lines) ? ctx.lines : []).slice();
+  const existVias = (Array.isArray(ctx.vias) ? ctx.vias : []).slice();
+  const keepouts = Array.isArray(ctx.keepouts) ? ctx.keepouts : [];
+  const padExits = Array.isArray(ctx.padExits) ? ctx.padExits : [];
+
+  // v3.7：busGroups 通过 input.busGroups 或 options.busGroups 传入；不传 = 旧调用行为不变。
+  const busGroupDefs = (Array.isArray(inp.busGroups) ? inp.busGroups : (Array.isArray(opts.busGroups) ? opts.busGroups : []))
+    .filter((g) => g && (Array.isArray(g.nets) || Array.isArray(g.netNames)));
+  const busGroupOf = new Map();
+  for (const g of busGroupDefs) for (const n of (g.nets || g.netNames)) { const k = String(n); if (!busGroupOf.has(k)) busGroupOf.set(k, g); }
+  const allowBusGroup = !!opts.allowBusGroup;
+
+  // 待布网络清单（含 v5.5 关键网骨架引导 guidedRoutes）
+  const guidedReqs = Array.isArray(inp.guidedRoutes) ? inp.guidedRoutes.filter((g) => g && g.net && Array.isArray(g.waypoints) && g.waypoints.length) : [];
+  let netReqs = [];
+  if (Array.isArray(inp.nets) && inp.nets.length) {
+    netReqs = inp.nets.map((n) => (typeof n === 'string' ? { net: n } : n));
+  } else if (Array.isArray(inp.netNames) && inp.netNames.length) {
+    netReqs = inp.netNames.map((n) => ({ net: n }));
+  } else if (Array.isArray(inp.routingNets) && inp.routingNets.length) {
+    netReqs = inp.routingNets.map((n) => ({ net: n }));
+  }
+  for (const g of guidedReqs) {
+    netReqs.push(Object.assign({}, g, { _guided: true }));
+  }
+  if (!netReqs.length) {
+    return { ok: false, tool: 'pcb_route_solve', code: 'NO_NETS', message: '未给出待布网络 nets/netNames/guidedRoutes', routes, vias, solved, manualRequired, failed, warnings };
+  }
+
+  // 板框：优先 boardBox/outline，否则用焊盘包围盒外扩
+  let box = ctx.boardBox || ctx.outline || (ctx.board && ctx.board.boardBox) || null;
+  if (!box || typeof box.minX !== 'number') {
+    if (!pads.length) {
+      return { ok: false, tool: 'pcb_route_solve', code: 'NO_BOARD', message: '缺少板框 boardBox 且无焊盘可推导范围', routes, vias, solved, manualRequired, failed, warnings };
+    }
+    const xs = pads.map((p) => p.x), ys = pads.map((p) => p.y);
+    const m = 200;
+    box = { minX: Math.min(...xs) - m, minY: Math.min(...ys) - m, maxX: Math.max(...xs) + m, maxY: Math.max(...ys) + m };
+    warnings.push('未提供板框，已用焊盘包围盒外扩 200mil 推导求解范围；落线前必须核对真实板框。');
+  }
+
+  // 网格：控制规模，板子大时自动放粗并警告
+  let grid = Math.max(1, num(opts.gridMil, 5));
+  const W0 = box.maxX - box.minX, H0 = box.maxY - box.minY;
+  while ((W0 / grid) * (H0 / grid) > 360000 && grid < 50) grid *= 2;
+  if (grid !== num(opts.gridMil, 5)) warnings.push('板面较大，网格已自动放粗到 ' + grid + 'mil；细间距处可能布不通，可分批缩小范围再求解。');
+  const nx = Math.max(2, Math.floor(W0 / grid) + 1);
+  const ny = Math.max(2, Math.floor(H0 / grid) + 1);
+  const layers = (Array.isArray(opts.layers) && opts.layers.length ? opts.layers : [1, 2]).map(Number);
+  const L = layers.length;
+  const layerIdx = new Map(layers.map((l, i) => [l, i]));
+  const N = nx * ny;
+  const SZ = N * L * 9;
+
+  const clearance = num(opts.clearanceMil, 6);
+  const turnPenalty = num(opts.turnPenaltyMil, 25);
+  const nearPenalty = num(opts.nearObstaclePenaltyMil, 3);
+  const viaPenalty = num(opts.viaPenaltyMil, 180);
+  const bottomFactor = num(opts.bottomCostFactor, 1.6);
+  const w = Math.max(1, num(opts.heuristicWeight, 1.05));
+  const maxExpansions = num(opts.maxExpansions, 500000);
+  const boardMargin = num(opts.boardMarginMil, 20);
+  const viaClearanceStrict = opts.viaClearanceStrict !== false;
+  const corridorFirst = opts.corridorFirst !== false;
+  const corridorMarginMil = Math.max(80, num(opts.corridorMarginMil, 240));
+  const viaHoleMil = num(opts.viaHoleMil, 12);
+  const viaDiameterMil = num(opts.viaDiameterMil, 20);
+  const defaultWidthMil = num(opts.defaultWidthMil, 6);
+
+  // 预计算每个 cell 的 (ix, iy)，避免 A* 内层重复做 % nx 和 / nx 除法
+  const cellX = new Uint16Array(N);
+  const cellY = new Uint16Array(N);
+  for (let iy = 0, c = 0; iy < ny; iy++) {
+    for (let ix = 0; ix < nx; ix++, c++) { cellX[c] = ix; cellY[c] = iy; }
+  }
+  const allLayerIndices = layers.map((_, i) => i);
+  // 预解析每个焊盘和禁布区的层索引与半宽，避免每次 buildBlocked 重复分配数组
+  const padMeta = pads.map((p) => {
+    let lis;
+    if (Array.isArray(p.layerIds) && p.layerIds.length === 1) lis = [layerIdx.get(Number(p.layerIds[0]))].filter((v) => v != null);
+    else if (p.layer != null && Array.isArray(p.layerIds) && p.layerIds.length > 1) lis = allLayerIndices;
+    else if (p.layer != null && layerIdx.has(Number(p.layer))) lis = [layerIdx.get(Number(p.layer))];
+    else lis = allLayerIndices;
+    return { net: p.net || '', x: p.x, y: p.y, hw: num(p.width, 20) / 2, hh: num(p.height, 20) / 2, lis };
+  });
+  const keepoutMeta = keepouts.filter((k) => k && typeof k.minX === 'number').map((k) => {
+    const kLayers = Array.isArray(k.layers) ? k.layers : (k.layer != null ? [k.layer] : layers);
+    const lis = kLayers.map((Lr) => layerIdx.get(Number(Lr))).filter((v) => v != null);
+    return { minX: k.minX, maxX: k.maxX, minY: k.minY, maxY: k.maxY, lis };
+  });
+
+  // 每个方向的前进步长（按层乘底层系数）；方向表必须与 dirIndex 的顺序一致
+  // 2 层板底层（layers[1]）承担完整参考地，乘 bottomFactor 抑制长跳线；
+  // 4+ 层板专用信号内层不按 2 层底面割地罚分（仅 L===2 时对非顶层生效）。
+  const DIRS = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const DX = [1, 1, 0, -1, -1, -1, 0, 1];
+  const DY = [0, 1, 1, 1, 0, -1, -1, -1];
+  const layerFactor = new Float32Array(L);
+  const stepByLayer = new Float32Array(L * 8);
+  for (let li = 0; li < L; li++) {
+    const fac = (L === 2 && layers[li] !== layers[0]) ? bottomFactor : 1;
+    layerFactor[li] = fac;
+    for (let d = 0; d < 8; d++) stepByLayer[li * 8 + d] = grid * (d & 1 ? Math.SQRT2 : 1) * fac;
+  }
+
+  // 定长状态：state = ((li*N + cell) * 9 + dir)
+  // gen 戳避免每次搜索都清空整张表
+  const gScore = new Float32Array(SZ);
+  const seen = new Uint16Array(SZ);
+  const parent = new Int32Array(SZ);
+  const bestCell = new Float32Array(N * L);
+  const bestSeen = new Uint16Array(N * L);
+  let gen = 0;
+
+  // 手写二叉堆：key = f - g*1e-9（f 小优先；f 相同则 g 大优先）——单次浮点比较
+  let heapState = new Int32Array(Math.min(1 << 22, Math.max(1 << 16, N * L)));
+  let heapK = new Float64Array(heapState.length);
+  let heapG = new Float32Array(heapState.length);
+  let heapLen = 0;
+  let poppedG = 0;
+
+  function heapPush(s, f, g) {
+    if (heapLen >= heapK.length) {
+      const cap = heapK.length * 2;
+      const ns = new Int32Array(cap); ns.set(heapState);
+      const nk = new Float64Array(cap); nk.set(heapK);
+      const ng = new Float32Array(cap); ng.set(heapG);
+      heapState = ns; heapK = nk; heapG = ng;
+    }
+    const key = f - g * 1e-9;
+    let i = heapLen++;
+    while (i > 0) {
+      const p = (i - 1) >> 1;
+      if (heapK[p] <= key) break;
+      heapState[i] = heapState[p]; heapK[i] = heapK[p]; heapG[i] = heapG[p];
+      i = p;
+    }
+    heapState[i] = s; heapK[i] = key; heapG[i] = g;
+  }
+  function heapPop() {
+    const top = heapState[0];
+    poppedG = heapG[0];
+    const last = heapLen - 1;
+    heapLen = last;
+    if (last > 0) {
+      const ls = heapState[last], lk = heapK[last], lg = heapG[last];
+      let i = 0;
+      for (;;) {
+        let c = 2 * i + 1;
+        if (c >= last) break;
+        const r = c + 1;
+        if (r < last && heapK[r] < heapK[c]) c = r;
+        if (lk <= heapK[c]) break;
+        heapState[i] = heapState[c]; heapK[i] = heapK[c]; heapG[i] = heapG[c];
+        i = c;
+      }
+      heapState[i] = ls; heapK[i] = lk; heapG[i] = lg;
+    }
+    return top;
+  }
+
+  // 当前搜索的平移网格原点（每边重置）
+  let ox = box.minX, oy = box.minY;
+  const blocked = new Uint8Array(L * N);
+  const nearPen = new Float32Array(L * N);
+
+  function markCell(li, ix, iy) { blocked[li * N + iy * nx + ix] = 1; }
+
+  // 按给定膨胀量把障碍画进 bk（bk 长度 L*N）。不处理端点豁免/贴障罚分。
+  function paintObstacles(net, widthMil, inflate, bk) {
+    const invGrid = 1 / grid;
+    // 板边内缩：只涂 4 条边带（O(border) 替代全板扫描）
+    const leftEnd = Math.min(nx, Math.max(0, Math.ceil((box.minX + boardMargin - ox) * invGrid)));
+    const rightStart = Math.max(0, Math.min(nx, Math.floor((box.maxX - boardMargin - ox) * invGrid) + 1));
+    const botEnd = Math.min(ny, Math.max(0, Math.ceil((box.minY + boardMargin - oy) * invGrid)));
+    const topStart = Math.max(0, Math.min(ny, Math.floor((box.maxY - boardMargin - oy) * invGrid) + 1));
+    for (let li = 0; li < L; li++) {
+      const base = li * N;
+      if (botEnd > 0) bk.fill(1, base, base + botEnd * nx);
+      if (topStart < ny) bk.fill(1, base + topStart * nx, base + N);
+      for (let iy = botEnd; iy < topStart; iy++) {
+        const row = base + iy * nx;
+        for (let ix = 0; ix < leftEnd; ix++) bk[row + ix] = 1;
+        for (let ix = rightStart; ix < nx; ix++) bk[row + ix] = 1;
+      }
+    }
+
+    // 焊盘（矩形膨胀）；ownNet 的焊盘不算障碍
+    for (let pi = 0; pi < padMeta.length; pi++) {
+      const p = padMeta[pi];
+      if (p.net && p.net === net) continue;
+      let ix1 = Math.ceil((p.x - p.hw - inflate - ox) * invGrid);
+      let ix2 = Math.floor((p.x + p.hw + inflate - ox) * invGrid);
+      let iy1 = Math.ceil((p.y - p.hh - inflate - oy) * invGrid);
+      let iy2 = Math.floor((p.y + p.hh + inflate - oy) * invGrid);
+      if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+      if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
+      if (ix1 > ix2 || iy1 > iy2) continue;
+      const lis = p.lis;
+      for (let liIdx = 0; liIdx < lis.length; liIdx++) {
+        const base = lis[liIdx] * N;
+        for (let iy = iy1; iy <= iy2; iy++) {
+          const row = base + iy * nx;
+          for (let ix = ix1; ix <= ix2; ix++) bk[row + ix] = 1;
+        }
+      }
+    }
+
+    // 已有走线（线段膨胀，只扫包围盒，使用平方距离消除 Math.hypot）
+    for (let ei = 0; ei < existLines.length; ei++) {
+      const ln = existLines[ei];
+      if (ln.net && ln.net === net) continue;
+      const li = layerIdx.get(Number(ln.layer));
+      if (li == null) continue;
+      const r = inflate + num(ln.width, 6) * 0.5;
+      const r2 = r * r;
+      const x1 = ln.x1, y1 = ln.y1, x2 = ln.x2, y2 = ln.y2;
+      const bx1 = (x1 < x2 ? x1 : x2) - r, bx2 = (x1 > x2 ? x1 : x2) + r;
+      const by1 = (y1 < y2 ? y1 : y2) - r, by2 = (y1 > y2 ? y1 : y2) + r;
+      let ix1 = Math.ceil((bx1 - ox) * invGrid), ix2 = Math.floor((bx2 - ox) * invGrid);
+      let iy1 = Math.ceil((by1 - oy) * invGrid), iy2 = Math.floor((by2 - oy) * invGrid);
+      if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+      if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
+      if (ix1 > ix2 || iy1 > iy2) continue;
+      const base = li * N;
+      const sdx = x2 - x1, sdy = y2 - y1, len2 = sdx * sdx + sdy * sdy;
+      for (let iy = iy1; iy <= iy2; iy++) {
+        const wy = oy + iy * grid;
+        const row = base + iy * nx;
+        const py = wy - y1;
+        for (let ix = ix1; ix <= ix2; ix++) {
+          const wx = ox + ix * grid;
+          const px = wx - x1;
+          let t = len2 ? (px * sdx + py * sdy) / len2 : 0;
+          if (t < 0) t = 0; else if (t > 1) t = 1;
+          const cx = px - t * sdx, cy = py - t * sdy;
+          if (cx * cx + cy * cy < r2) bk[row + ix] = 1;
+        }
+      }
+    }
+
+    // 已有过孔（全层，平方距离）
+    for (let vi = 0; vi < existVias.length; vi++) {
+      const v = existVias[vi];
+      if (v.net && v.net === net) continue;
+      const r = inflate + num(v.diameter, 20) * 0.5;
+      const r2 = r * r;
+      let ix1 = Math.ceil((v.x - r - ox) * invGrid), ix2 = Math.floor((v.x + r - ox) * invGrid);
+      let iy1 = Math.ceil((v.y - r - oy) * invGrid), iy2 = Math.floor((v.y + r - oy) * invGrid);
+      if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+      if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
+      if (ix1 > ix2 || iy1 > iy2) continue;
+      for (let iy = iy1; iy <= iy2; iy++) {
+        const dy = oy + iy * grid - v.y, dy2 = dy * dy;
+        for (let ix = ix1; ix <= ix2; ix++) {
+          const dx = ox + ix * grid - v.x;
+          if (dx * dx + dy2 < r2) {
+            const c = iy * nx + ix;
+            for (let li = 0; li < L; li++) bk[li * N + c] = 1;
+          }
+        }
+      }
+    }
+
+    // 禁布区（矩形）
+    for (let ki = 0; ki < keepoutMeta.length; ki++) {
+      const k = keepoutMeta[ki];
+      let ix1 = Math.round((k.minX - inflate - ox) * invGrid), ix2 = Math.round((k.maxX + inflate - ox) * invGrid);
+      let iy1 = Math.round((k.minY - inflate - oy) * invGrid), iy2 = Math.round((k.maxY + inflate - oy) * invGrid);
+      if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+      if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
+      if (ix1 > ix2 || iy1 > iy2) continue;
+      const lis = k.lis;
+      for (let liIdx = 0; liIdx < lis.length; liIdx++) {
+        const base = lis[liIdx] * N;
+        for (let iy = iy1; iy <= iy2; iy++) {
+          const row = base + iy * nx;
+          for (let ix = ix1; ix <= ix2; ix++) bk[row + ix] = 1;
+        }
+      }
+    }
+  }
+
+  const viaBlocked = new Uint8Array(L * N);
+  const viaUnsafe = new Uint8Array(N);
+
+  function applyExempt(bk, ex) {
+    // v3.5：只解封端点所在格（不再解封 4 邻格）。4 邻格常是相邻密间距焊盘的
+    // clearance 区，v3.4 解封它会造出 0 间距的非法通道（0.5mm 间距 MCU 实测）。
+    for (const ep of ex || []) {
+      if (!ep || typeof ep.x !== 'number') continue;
+      const gx = Math.round((ep.x - ox) / grid), gy = Math.round((ep.y - oy) / grid);
+      if (gx < 0 || gy < 0 || gx >= nx || gy >= ny) continue;
+      const lis = ep.layer != null && layerIdx.has(Number(ep.layer)) ? [layerIdx.get(Number(ep.layer))] : layers.map((_, i) => i);
+      for (const li of lis) bk[li * N + gy * nx + gx] = 0;
+    }
+  }
+
+  // 建立某条边（同 net，widthMil）用的障碍格 + 贴障罚分，网格原点为 (ox,oy)
+  function buildBlocked(net, widthMil, ex) {
+    blocked.fill(0);
+    nearPen.fill(0);
+    // 斜段中点距障碍可能比格点近 grid/(2*sqrt2)，viaClearanceStrict 下为走线增加微小安全余量防次格违规
+    const traceSafety = viaClearanceStrict ? Math.min(1.5, grid * 0.2) : 0;
+    paintObstacles(net, widthMil, clearance + widthMil / 2 + traceSafety, blocked);
+    applyExempt(blocked, ex);
+
+    // 贴障罚分：只对可通行格检查 8 邻域是否有障碍（跳过板边外实心带，且无重复写）
+    if (nearPenalty > 0) {
+      const invGrid = 1 / grid;
+      const xStart = Math.max(1, Math.floor((box.minX + boardMargin - ox) * invGrid));
+      const xEnd = Math.min(nx - 2, Math.ceil((box.maxX - boardMargin - ox) * invGrid));
+      const yStart = Math.max(1, Math.floor((box.minY + boardMargin - oy) * invGrid));
+      const yEnd = Math.min(ny - 2, Math.ceil((box.maxY - boardMargin - oy) * invGrid));
+      for (let li = 0; li < L; li++) {
+        const base = li * N;
+        for (let iy = yStart; iy <= yEnd; iy++) {
+          const row = base + iy * nx;
+          const prev = row - nx, next = row + nx;
+          for (let ix = xStart; ix <= xEnd; ix++) {
+            if (blocked[row + ix]) continue;
+            if (blocked[row + ix - 1] | blocked[row + ix + 1] | blocked[prev + ix] | blocked[next + ix] |
+                blocked[prev + ix - 1] | blocked[prev + ix + 1] | blocked[next + ix - 1] | blocked[next + ix + 1]) {
+              nearPen[row + ix] = nearPenalty;
+            }
+          }
+        }
+      }
+    }
+
+    // v5.3：viaClearanceStrict 默认 true。过孔按盘半径(viaDiameterMil/2)+clearance 全层严格避障，
+    // 且不对 viaBlocked 做端点焊盘豁免（防止 20mil 过孔直接压在 20mil 间距 SMD 焊盘中心造成邻盘短路/间距违规）。
+    if (L > 1 && viaClearanceStrict) {
+      viaBlocked.fill(0);
+      paintObstacles(net, widthMil, clearance + viaDiameterMil / 2 + 0.25, viaBlocked);
+      for (let i = 0; i < N; i++) {
+        let u = 0;
+        for (let li = 0; li < L; li++) if (viaBlocked[li * N + i]) { u = 1; break; }
+        viaUnsafe[i] = u;
+      }
+    } else if (L > 1) {
+      viaUnsafe.fill(0);
+    }
+  }
+
+  function exitFor(pad) {
+    if (!pad || !pad.designator) return null;
+    const e = padExits.find((x) => x.designator === pad.designator && String(x.padNumber) === String(pad.padNumber));
+    return e ? { x: e.exitX, y: e.exitY, layer: e.layer != null ? e.layer : pad.layer } : null;
+  }
+
+  // 连接段不碰障碍（按格心采样）
+  function segmentClear(li, ax0, ay0, bx, by) {
+    const len = Math.hypot(bx - ax0, by - ay0);
+    const n = Math.max(1, Math.ceil(len / (grid / 4)));
+    const base = li * N;
+    for (let i = 1; i <= n; i++) {
+      const t = i / n;
+      const x = ax0 + (bx - ax0) * t, y = ay0 + (by - ay0) * t;
+      const ix = Math.round((x - ox) / grid), iy = Math.round((y - oy) / grid);
+      if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) return false;
+      if (blocked[base + iy * nx + ix]) return false;
+    }
+    return true;
+  }
+
+  // 在当前障碍格下，从格点 node 到真实终点 goal 找一个合法 45° 小连接。
+  // inDir: 到达 node 的方向（0..7，或 8=无方向约束）
+  // finalDir: 到 goal 之后还要走的方向（如 padExit->pad center 的方向），-1 表示无约束
+  function tryGoalConnector(nodeX, nodeY, li, inDir, goalPt, finalDir) {
+    const shapes = connectorShapes(nodeX, nodeY, goalPt.x, goalPt.y);
+    let best = null;
+    for (const shape of shapes) {
+      // 组合 [node, ...shape] 并去重（防 0 长度段）
+      const pts = [[nodeX, nodeY]];
+      for (const p of shape) {
+        const q = pts[pts.length - 1];
+        if (Math.abs(p[0] - q[0]) < 1e-7 && Math.abs(p[1] - q[1]) < 1e-7) continue;
+        pts.push(p);
+      }
+      const dirs = [];
+      for (let i = 1; i < pts.length; i++) dirs.push(dirIndex(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]));
+      if (dirs.some((d) => d < 0)) continue;
+      if (dirs.length === 0) {
+        if (inDir !== 8 && finalDir >= 0 && turnSteps(inDir, finalDir) > 1) continue;
+      } else {
+        if (inDir !== 8 && turnSteps(inDir, dirs[0]) > 1) continue;
+        let ok = true;
+        for (let i = 1; i < dirs.length; i++) if (turnSteps(dirs[i - 1], dirs[i]) > 1) { ok = false; break; }
+        if (!ok) continue;
+        if (finalDir >= 0 && turnSteps(dirs[dirs.length - 1], finalDir) > 1) continue;
+      }
+      // 障碍检查
+      let clear = true;
+      for (let i = 1; i < pts.length; i++) {
+        if (!segmentClear(li, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1])) { clear = false; break; }
+      }
+      if (!clear) continue;
+      const len = polylineLength(pts);
+      if (!best || len < best.len - 1e-9) best = { pts: pts.slice(1), len };
+    }
+    return best;
+  }
+
+  // A* 一次搜索。返回 { states:[...], connector:[...], expansions } 或 {path:null, reason, expansions}
+  let astarCalls = 0, totalExpansions = 0, heapPushes = 0;
+
+  function astarBounded(sx, sy, sLi, sDir, goalPt, gLi, finalDir, allowedMask, minIx, maxIx, minIy, maxIy, expLimit) {
+    astarCalls++;
+    if (gen >= 65534) { seen.fill(0); bestSeen.fill(0); gen = 0; }
+    gen++;
+    const genNow = gen;
+    heapLen = 0;
+    let expansions = 0;
+
+    const gcx = Math.round((goalPt.x - ox) / grid);
+    const gcy = Math.round((goalPt.y - oy) / grid);
+    const wGrid = w * grid;
+    // 层感知启发式：当某层步长因子 > 1（如 2 层底面 1.6x）时，真实到达终点的最小代价是
+    // min(dist * fac, dist + switchVias * viaPenalty)，保证既可采纳又不会退化成盲目洪泛
+    const singleLayerOnly = !!(allowedMask && (allowedMask & (allowedMask - 1)) === 0);
+    function hFor(liCur, adx, ady) {
+      const dMil = (adx > ady ? adx + 0.41421356237 * ady : ady + 0.41421356237 * adx) * grid;
+      const fac = layerFactor[liCur];
+      if (singleLayerOnly) return w * dMil * fac;
+      let est = dMil;
+      if (fac > 1) {
+        const switchCost = dMil + (liCur === gLi ? 2 * viaPenalty : viaPenalty);
+        const stayCost = dMil * fac;
+        est = stayCost < switchCost ? stayCost : switchCost;
+      } else if (liCur !== gLi) {
+        est = dMil + viaPenalty;
+      }
+      return w * est;
+    }
+
+    const startCell = sy * nx + sx;
+    const startState = (sLi * N + startCell) * 9 + sDir;
+    seen[startState] = genNow;
+    gScore[startState] = 0;
+    parent[startState] = -1;
+    let adx0 = sx > gcx ? sx - gcx : gcx - sx;
+    let ady0 = sy > gcy ? sy - gcy : gcy - sy;
+    heapPush(startState, hFor(sLi, adx0, ady0), 0);
+
+    while (heapLen > 0) {
+      const s = heapPop();
+      const pg = poppedG;
+      const dir = s % 9;
+      const temp = (s - dir) / 9;
+      const li = (temp / N) | 0;
+      const cell = temp - li * N;
+      const gcur = gScore[s];
+      if (pg > gcur + 1e-4) continue; // stale
+
+      const ckey = li * N + cell;
+      const bc = bestSeen[ckey] === genNow ? bestCell[ckey] : Infinity;
+      if (bc !== Infinity && gcur > bc + turnPenalty) continue;
+      if (gcur < bc) { bestSeen[ckey] = genNow; bestCell[ckey] = gcur; }
+
+      const ix = cellX[cell];
+      const iy = cellY[cell];
+
+      // 终点检测（层要对，且落在终点附近 3x3 内）
+      const dgx = ix > gcx ? ix - gcx : gcx - ix;
+      const dgy = iy > gcy ? iy - gcy : gcy - iy;
+      if (li === gLi && dgx <= 1 && dgy <= 1) {
+        const nodeX = ox + ix * grid, nodeY = oy + iy * grid;
+        const conn = tryGoalConnector(nodeX, nodeY, li, dir, goalPt, finalDir);
+        if (conn) {
+          const states = [];
+          let k = s;
+          while (k >= 0) { states.push(k); k = parent[k]; }
+          states.reverse();
+          totalExpansions += expansions;
+          return { states, connector: conn.pts, expansions };
+        }
+      }
+
+      if (++expansions > expLimit) {
+        totalExpansions += expansions;
+        return { path: null, reason: 'expansion-limit', expansions };
+      }
+
+      const baseLayer = li * N;
+      const stepBase = li * 8;
+
+      // 方向约束：只允许 直行 或 ±45°（转角 ≤45°，与 pcb_route 默认规则一致）
+      const nAllow = dir === 8 ? 8 : 3;
+      for (let k = 0; k < nAllow; k++) {
+        const d = dir === 8 ? k : (k === 0 ? dir : (k === 1 ? ((dir + 7) & 7) : ((dir + 1) & 7)));
+        const nix = ix + DX[d], niy = iy + DY[d];
+        if (nix < minIx || niy < minIy || nix > maxIx || niy > maxIy) continue;
+        const nc = cell + DX[d] + DY[d] * nx;
+        const nidx = baseLayer + nc;
+        if (blocked[nidx]) continue;
+        if (d & 1) {
+          if (blocked[baseLayer + cell + DX[d]] && blocked[baseLayer + cell + DY[d] * nx]) continue;
+        }
+        const turnAdd = (dir === 8 || k === 0) ? 0 : turnPenalty;
+        const ng = gcur + stepByLayer[stepBase + d] + turnAdd + nearPen[nidx];
+        const ns = nidx * 9 + d;
+        if (seen[ns] === genNow && ng >= gScore[ns] - 1e-6) continue;
+        seen[ns] = genNow; gScore[ns] = ng; parent[ns] = s;
+        const adx = nix > gcx ? nix - gcx : gcx - nix;
+        const ady = niy > gcy ? niy - gcy : gcy - niy;
+        heapPush(ns, ng + hFor(li, adx, ady), ng); heapPushes++;
+      }
+
+      // 换层（过孔）：保持方向不变
+      if (L > 1 && !(viaClearanceStrict && viaUnsafe[cell])) {
+        for (let lj = 0; lj < L; lj++) {
+          if (lj === li) continue;
+          if (allowedMask && !(allowedMask & (1 << lj))) continue;
+          if (!viaClearanceStrict && blocked[lj * N + cell]) continue;
+          const ng = gcur + viaPenalty;
+          const ns = (lj * N + cell) * 9 + dir;
+          if (seen[ns] === genNow && ng >= gScore[ns] - 1e-6) continue;
+          seen[ns] = genNow; gScore[ns] = ng; parent[ns] = s;
+          heapPush(ns, ng + hFor(lj, dgx, dgy), ng); heapPushes++;
+        }
+      }
+    }
+    totalExpansions += expansions;
+    return { path: null, reason: 'no-path', expansions };
+  }
+
+  function astar(sx, sy, sLi, sDir, goalPt, gLi, finalDir, allowedMask) {
+    if (corridorFirst) {
+      const gcx = Math.round((goalPt.x - ox) / grid);
+      const gcy = Math.round((goalPt.y - oy) / grid);
+      const span = Math.max(Math.abs(sx - gcx), Math.abs(sy - gcy)) * grid;
+      const padCells = Math.ceil(Math.max(corridorMarginMil, span * 0.35) / grid);
+      const minIx = Math.max(0, Math.min(sx, gcx) - padCells);
+      const maxIx = Math.min(nx - 1, Math.max(sx, gcx) + padCells);
+      const minIy = Math.max(0, Math.min(sy, gcy) - padCells);
+      const maxIy = Math.min(ny - 1, Math.max(sy, gcy) + padCells);
+      const isFull = (minIx === 0 && maxIx === nx - 1 && minIy === 0 && maxIy === ny - 1);
+      if (!isFull) {
+        const fastLimit = Math.min(maxExpansions, Math.max(40000, Math.floor((maxIx - minIx + 1) * (maxIy - minIy + 1) * L * 2)));
+        const r1 = astarBounded(sx, sy, sLi, sDir, goalPt, gLi, finalDir, allowedMask, minIx, maxIx, minIy, maxIy, fastLimit);
+        if (r1.states) return r1;
+      }
+    }
+    return astarBounded(sx, sy, sLi, sDir, goalPt, gLi, finalDir, allowedMask, 0, nx - 1, 0, ny - 1, maxExpansions);
+  }
+
+  function octile(ix, iy, gx, gy) {
+    const dx = Math.abs(ix - gx), dy = Math.abs(iy - gy);
+    return Math.max(dx, dy) + 0.41421356237 * Math.min(dx, dy);
+  }
+
+  // =====================================================================
+  // v3.6：逐网求解（可回滚状态 + rip-up & reroute）
+  // =====================================================================
+  // 关键网先分类：只进 manualRequired（不参与布线、不参与 rip-up、不会被拆）。
+  const signalReqs = [];
+  const earlyFails = [];
+  const metaByNet = new Map();
+  for (const req of netReqs) {
+    const net = String(req.net || '');
+    if (!net) { earlyFails.push({ net: '', code: 'INVALID_NET', reason: '网络名为空' }); continue; }
+    const cls = classifyNet(net);
+    const hasWaypoints = Array.isArray(req.waypoints) && req.waypoints.length > 0;
+    const isGuided = !!(req._guided || hasWaypoints);
+    if (cls !== 'signal' && !opts.allowCritical && !isGuided && !(allowBusGroup && busGroupOf.has(net))) {
+      manualRequired.push({ net, class: cls, reason: '关键网（' + cls + '）默认不由求解器布线，请 AI/人工手工画或提供 waypoints 骨架引导后走 pcb_route（v3.7：显式 allowBusGroup:true 且列入 busGroups 也可由算法布候选）' });
+      continue;
+    }
+    const meta = { req, net, cls, isGuided };
+    signalReqs.push(meta);
+    if (!metaByNet.has(net)) metaByNet.set(net, meta);
+  }
+  // v5.5：骨架引导关键网优先于普通信号网布线，且不参与 rip-up
+  if (signalReqs.some((m) => m.isGuided)) {
+    const guidedList = signalReqs.filter((m) => m.isGuided);
+    const normalList = signalReqs.filter((m) => !m.isGuided);
+    signalReqs.length = 0;
+    for (const m of guidedList) signalReqs.push(m);
+    for (const m of normalList) signalReqs.push(m);
+  }
+
+  // v3.7：同组网络整组规划——组内网络相邻成块（组内顺序 = busGroups 的 nets 顺序）。
+  // 没有 busGroups 时这一段完全不动 signalReqs 的顺序（旧调用不变）。
+  if (busGroupDefs.length) {
+    const byNet = new Map(signalReqs.map((m) => [m.net, m]));
+    const seen = new Set();
+    const reordered = [];
+    for (const meta of signalReqs) {
+      if (seen.has(meta.net)) continue;
+      const g = busGroupOf.get(meta.net);
+      if (g) {
+        for (const n of (g.nets || g.netNames)) {
+          const k = String(n);
+          if (byNet.has(k) && !seen.has(k)) { reordered.push(byNet.get(k)); seen.add(k); }
+        }
+      } else { reordered.push(meta); seen.add(meta.net); }
+    }
+    signalReqs.length = 0;
+    for (const m of reordered) signalReqs.push(m);
+  }
+
+  // ctx 自带铜（lines/vias）是固定障碍，rip-up 永远不会拆它们
+  const baseExistLines = existLines.slice();
+  const baseExistVias = existVias.slice();
+
+  function addRecordCopperToExist(rec) {
+    if (!rec.ok) return;
+    for (const r of rec.netRoutes) for (let i = 1; i < r.points.length; i++) {
+      existLines.push({ net: r.net, layer: r.layer, x1: r.points[i - 1][0], y1: r.points[i - 1][1], x2: r.points[i][0], y2: r.points[i][1], width: r.widthMil });
+    }
+    for (const v of rec.netViaList) existVias.push({ net: v.net, x: v.x, y: v.y, hole: v.holeMil, diameter: v.diameterMil });
+  }
+
+  // 用 order 里的成功记录重建 existLines/existVias（基底铜 + 当前已布信号铜）
+  function rebuildExistWith(names) {
+    existLines.length = 0;
+    existVias.length = 0;
+    for (const l of baseExistLines) existLines.push(l);
+    for (const v of baseExistVias) existVias.push(v);
+    for (const n of names) {
+      const rec = recs.get(n);
+      if (rec && rec.ok) addRecordCopperToExist(rec);
+    }
+  }
+
+  // ---- 单网求解：只读全局 existLines/existVias，不改状态（也不写入 routes/solved 等） ----
+  function routeSignalNet(req, allowedMask) {
+    const net = String(req.net || '');
+    const widthMil = num(req.widthMil, defaultWidthMil);
+    const cls = classifyNet(net);
+
+    // v5.5：骨架引导路由（Guided Waypoints）——按人工/AI 给定的途经点链逐段 45° 零违规寻路
+    const hasWaypoints = Array.isArray(req.waypoints) && req.waypoints.length > 0;
+    const isGuided = !!(req._guided || hasWaypoints);
+    const defaultLyr = req.layer != null ? Number(req.layer) : layers[0];
+    const normWp = (w) => {
+      if (Array.isArray(w)) return { x: Number(w[0]), y: Number(w[1]), layer: w[2] != null ? Number(w[2]) : defaultLyr, isWaypoint: true };
+      return { x: Number(w.x), y: Number(w.y), layer: w.layer != null ? Number(w.layer) : defaultLyr, isWaypoint: true, designator: w.designator, padNumber: w.padNumber };
+    };
+
+    // 端点：骨架引导优先，其次显式 from/to，否则取该网焊盘
+    let edges = [];
+    if (hasWaypoints) {
+      const wps = req.waypoints.map(normWp).filter((p) => isFinite(p.x) && isFinite(p.y));
+      const chain = [];
+      if (req.from) chain.push(Object.assign({ layer: defaultLyr }, req.from));
+      else if (req.attachPads) {
+        const netPads = pads.filter((p) => p.net === net);
+        if (netPads.length && wps.length) {
+          let bestP = netPads[0], bestD = Infinity;
+          for (const p of netPads) { const d = Math.hypot(p.x - wps[0].x, p.y - wps[0].y); if (d < bestD) { bestD = d; bestP = p; } }
+          if (bestD > 1e-3) chain.push({ x: bestP.x, y: bestP.y, layer: (Array.isArray(bestP.layerIds) && bestP.layerIds.length === 1) ? bestP.layerIds[0] : (bestP.layer != null ? bestP.layer : defaultLyr), designator: bestP.designator, padNumber: bestP.padNumber });
+        }
+      }
+      for (const wp of wps) chain.push(wp);
+      if (req.to) chain.push(Object.assign({ layer: defaultLyr }, req.to));
+      else if (req.attachPads) {
+        const netPads = pads.filter((p) => p.net === net);
+        if (netPads.length && wps.length) {
+          const lastWp = wps[wps.length - 1];
+          let bestP = netPads[0], bestD = Infinity;
+          for (const p of netPads) { const d = Math.hypot(p.x - lastWp.x, p.y - lastWp.y); if (d < bestD) { bestD = d; bestP = p; } }
+          if (bestD > 1e-3) chain.push({ x: bestP.x, y: bestP.y, layer: (Array.isArray(bestP.layerIds) && bestP.layerIds.length === 1) ? bestP.layerIds[0] : (bestP.layer != null ? bestP.layer : defaultLyr), designator: bestP.designator, padNumber: bestP.padNumber });
+        }
+      }
+      if (chain.length < 2) {
+        return { ok: false, net, cls, widthMil, isGuided: true, failedItem: { net, code: 'NOT_ENOUGH_WAYPOINTS', reason: 'guided waypoints 链节点少于 2 个，无法求解' } };
+      }
+      for (let wi = 0; wi + 1 < chain.length; wi++) edges.push([chain[wi], chain[wi + 1]]);
+    } else {
+      let terminals = [];
+      if (req.from && req.to) terminals = [req.from, req.to];
+      else terminals = pads.filter((p) => p.net === net).map((p) => ({
+        x: p.x, y: p.y,
+        layer: (Array.isArray(p.layerIds) && p.layerIds.length === 1) ? p.layerIds[0] : (p.layer != null ? p.layer : layers[0]),
+        designator: p.designator, padNumber: p.padNumber,
+      }));
+      if (terminals.length < 2) {
+        return { ok: false, net, cls, widthMil, failedItem: { net, code: 'NOT_ENOUGH_TERMINALS', reason: '该网焊盘/端点少于 2 个（找到 ' + terminals.length + ' 个），无法求解' } };
+      }
+
+      // 多端点：Prim MST 顺序逐边连接
+      if (terminals.length === 2) edges.push([terminals[0], terminals[1]]);
+      else {
+        const inTree = [terminals[0]], rest = terminals.slice(1);
+        while (rest.length) {
+          let best = null;
+          for (const a of inTree) for (let i = 0; i < rest.length; i++) {
+            const d = Math.hypot(a.x - rest[i].x, a.y - rest[i].y);
+            if (!best || d < best.d) best = { a, b: rest[i], i, d };
+          }
+          edges.push([best.a, best.b]);
+          inTree.push(best.b); rest.splice(best.i, 1);
+        }
+      }
+    }
+    // 绕行比分子/分母：路径长 / 曼哈顿参考长（MST 各边的 |dx|+|dy| 之和）
+    let manhattan = 0;
+    for (const [a, b] of edges) manhattan += Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+
+    let netOk = true, netLength = 0, netVias = 0, netTurns = 0;
+    const netRoutes = [], netViaList = [];
+    let netExpansions = 0;
+    let failItem = null;
+
+    const edgeEndpoints = [];
+    for (let ei = 0; ei < edges.length; ei++) {
+      let [a, b] = edges[ei];
+      // 若前一段骨架引导的终点因避障微移，当前段起点继承该真实落点保证连通
+      if (isGuided && edgeEndpoints.length > 0 && a.isWaypoint) {
+        const prevEnd = edgeEndpoints[edgeEndpoints.length - 1];
+        a = Object.assign({}, a, { x: prevEnd.x, y: prevEnd.y, layer: prevEnd.layer });
+      }
+      const aExit = a.isWaypoint ? null : exitFor(a);
+      const bExit = b.isWaypoint ? null : exitFor(b);
+      const start = aExit || a;
+      let goal = bExit || b;
+
+      // 平移网格原点锚定在起点 => 起点恰在格点上，不需要再加连接段
+      const shiftX = Math.floor((start.x - box.minX) / grid + 1e-9);
+      const shiftY = Math.floor((start.y - box.minY) / grid + 1e-9);
+      ox = start.x - shiftX * grid;
+      oy = start.y - shiftY * grid;
+      const sx = shiftX, sy = shiftY;
+      if (sx < 0 || sy < 0 || sx >= nx || sy >= ny) {
+        failItem = { net, code: 'ENDPOINT_OUTSIDE', reason: '起点超出板框范围' };
+        netOk = false; break;
+      }
+
+      const exemptPts = [];
+      if (!a.isWaypoint) exemptPts.push(a);
+      if (!b.isWaypoint) exemptPts.push(b);
+      if (aExit) exemptPts.push(aExit);
+      if (bExit) exemptPts.push(bExit);
+      buildBlocked(net, widthMil, exemptPts);
+
+      const sLi = layerIdx.has(Number(start.layer)) ? layerIdx.get(Number(start.layer)) : 0;
+      const gLi = layerIdx.has(Number(goal.layer)) ? layerIdx.get(Number(goal.layer)) : 0;
+
+      // 骨架中间途经点若刚好落在障碍内，在允许半径内自动吸到最近无碰撞格点（不放宽间距）
+      if (isGuided && b.isWaypoint) {
+        const gx0 = Math.round((goal.x - ox) / grid);
+        const gy0 = Math.round((goal.y - oy) / grid);
+        const tolCells = Math.max(1, Math.ceil(num(req.waypointToleranceMil, Math.max(65, widthMil * 2 + clearance * 3)) / grid));
+        if (gx0 < 0 || gx0 >= nx || gy0 < 0 || gy0 >= ny || blocked[gLi * N + gy0 * nx + gx0]) {
+          let bestCell = null, bestD2 = Infinity;
+          for (let dy = -tolCells; dy <= tolCells; dy++) {
+            const cy = gy0 + dy;
+            if (cy < 0 || cy >= ny) continue;
+            for (let dx = -tolCells; dx <= tolCells; dx++) {
+              const cx = gx0 + dx;
+              if (cx < 0 || cx >= nx) continue;
+              if (blocked[gLi * N + cy * nx + cx]) continue;
+              const d2 = dx * dx + dy * dy;
+              if (d2 < bestD2) { bestD2 = d2; bestCell = [cx, cy]; }
+            }
+          }
+          if (bestCell) {
+            goal = Object.assign({}, goal, { x: round3(ox + bestCell[0] * grid), y: round3(oy + bestCell[1] * grid) });
+          }
+        }
+      }
+
+      // 骨架锁定层：当起终点同层且未显式允许换层时，优先锁定在该层；堵死时按 allowLayerChange 决定是否回退
+      let legMask = allowedMask;
+      if (isGuided && sLi === gLi && req.lockLayer !== false && req.allowLayerChange !== true) {
+        legMask = (1 << sLi);
+      }
+
+      // 初始方向：有 padExit 时沿用 pad center -> exit 的方向（正交扇出）
+      let sDir = 8;
+      if (aExit) {
+        const d0 = dirIndex(aExit.x - a.x, aExit.y - a.y);
+        if (d0 >= 0) sDir = d0;
+      }
+      let finalDir = -1;
+      if (bExit) {
+        const fd = dirIndex(b.x - bExit.x, b.y - bExit.y);
+        if (fd >= 0) finalDir = fd;
+      }
+
+      let res = astar(sx, sy, sLi, sDir, goal, gLi, finalDir, legMask);
+      if (!res.states && isGuided && legMask != null && req.lockLayer !== true) {
+        res = astar(sx, sy, sLi, sDir, goal, gLi, finalDir, allowedMask);
+      }
+      netExpansions += res.expansions || 0;
+      if (!res.states) {
+        failItem = { net, code: 'NO_PATH', reason: res.reason === 'expansion-limit' ? '搜索超限（网格太细或板面太大），请分批缩小范围或放粗 gridMil' : '在当前 clearance/禁布/已有铜约束下无路可走，未放宽规则硬挤' };
+        netOk = false; break;
+      }
+
+      // ---- 把 state 链 + 终点连接段 + 返回焊盘段 串成带层的点列 ----
+      const nodes = [];
+      if (aExit) nodes.push({ x: round3(a.x), y: round3(a.y), layer: layers[sLi] }); // pad center -> exit 正交段
+      for (const st of res.states) {
+        const d = st % 9;
+        const t = (st - d) / 9;
+        const lii = (t / N) | 0;
+        const cell = t - lii * N;
+        const ix = cell % nx, iy = (cell - ix) / nx;
+        nodes.push({ x: round3(ox + ix * grid), y: round3(oy + iy * grid), layer: layers[lii] });
+      }
+      for (const p of (res.connector || [])) nodes.push({ x: round3(p[0]), y: round3(p[1]), layer: layers[gLi] });
+      if (bExit) nodes.push({ x: round3(b.x), y: round3(b.y), layer: layers[gLi] });
+      if (nodes.length) edgeEndpoints.push(nodes[nodes.length - 1]);
+
+      // ---- 按层切分成 routes；换层点打 via ----
+      let i0 = 0;
+      while (i0 < nodes.length) {
+        let j0 = i0;
+        while (j0 + 1 < nodes.length && nodes[j0 + 1].layer === nodes[i0].layer) j0++;
+        const group = [];
+        for (let k = i0; k <= j0; k++) group.push([nodes[k].x, nodes[k].y]);
+        const simp = simplifyCollinear(group);
+        if (simp.length >= 2) {
+          netRoutes.push({ net, layer: nodes[i0].layer, widthMil, points: simp });
+          netLength += polylineLength(simp);
+          netTurns += Math.max(0, simp.length - 2);
+        }
+        if (j0 + 1 < nodes.length) {
+          netViaList.push({ net, x: nodes[j0].x, y: nodes[j0].y, holeMil: viaHoleMil, diameterMil: viaDiameterMil });
+          netVias++;
+        }
+        i0 = j0 + 1;
+      }
+    }
+
+    // v5.5 #7b：粗线进细焊盘自动渐缩（Neck-down）——保护密脚 IC/QFN/BGA 不因大电流主干线宽短路相邻焊盘
+    let netNeckDowns = 0;
+    if (opts.autoNeckDown !== false && netRoutes.length) {
+      const minNeckW = Math.max(4, num(opts.minNeckWidthMil, 6));
+      const maxNeckLen = Math.max(8, num(opts.neckDownMaxLenMil, 25));
+      const netPads = pads.filter((p) => p.net === net);
+      const findNarrowPadAt = (px, py, layerId, traceW) => {
+        for (const pd of netPads) {
+          if (Array.isArray(pd.layerIds) && pd.layerIds.length && pd.layerIds.indexOf(layerId) < 0) continue;
+          if (Math.hypot(pd.x - px, pd.y - py) > 1.5) continue;
+          const pw = num(pd.width, num(pd.w, 0));
+          const ph = num(pd.height, num(pd.h, 0));
+          const narrow = (pw > 0 && ph > 0) ? Math.min(pw, ph) : Math.max(pw, ph);
+          if (narrow > 0 && traceW > narrow + 0.5) {
+            return Math.max(minNeckW, Math.min(traceW, round2(narrow)));
+          }
+        }
+        return null;
+      };
+      const expanded = [];
+      for (const r of netRoutes) {
+        if (!r.points || r.points.length < 2) { expanded.push(r); continue; }
+        const pts = r.points.map((p) => [p[0], p[1]]);
+        const wMain = r.widthMil;
+        let headStub = null, tailStub = null;
+        // 起点渐缩
+        const startNeckW = findNarrowPadAt(pts[0][0], pts[0][1], r.layer, wMain);
+        if (startNeckW != null && startNeckW < wMain - 0.1) {
+          const d0 = Math.hypot(pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]);
+          if (d0 > 4) {
+            const cut = Math.min(maxNeckLen, d0 * 0.45);
+            const t = cut / d0;
+            const mx = round3(pts[0][0] + (pts[1][0] - pts[0][0]) * t);
+            const my = round3(pts[0][1] + (pts[1][1] - pts[0][1]) * t);
+            headStub = { net: r.net, layer: r.layer, widthMil: startNeckW, neckDown: true, points: [[pts[0][0], pts[0][1]], [mx, my]] };
+            pts[0] = [mx, my];
+            netNeckDowns++;
+          }
+        }
+        // 终点渐缩
+        const last = pts.length - 1;
+        const endNeckW = findNarrowPadAt(pts[last][0], pts[last][1], r.layer, wMain);
+        if (endNeckW != null && endNeckW < wMain - 0.1) {
+          const d1 = Math.hypot(pts[last][0] - pts[last - 1][0], pts[last][1] - pts[last - 1][1]);
+          if (d1 > 4) {
+            const cut = Math.min(maxNeckLen, d1 * 0.45);
+            const t = cut / d1;
+            const mx = round3(pts[last][0] + (pts[last - 1][0] - pts[last][0]) * t);
+            const my = round3(pts[last][1] + (pts[last - 1][1] - pts[last][1]) * t);
+            tailStub = { net: r.net, layer: r.layer, widthMil: endNeckW, neckDown: true, points: [[mx, my], [pts[last][0], pts[last][1]]] };
+            pts[last] = [mx, my];
+            netNeckDowns++;
+          }
+        }
+        if (headStub) expanded.push(headStub);
+        expanded.push(Object.assign({}, r, { points: pts }));
+        if (tailStub) expanded.push(tailStub);
+      }
+      netRoutes.length = 0;
+      for (const er of expanded) netRoutes.push(er);
+    }
+
+    if (!netOk) return { ok: false, net, cls, widthMil, isGuided, failedItem: failItem };
+    const solvedItem = { net, class: cls, lengthMil: round2(netLength), viaCount: netVias, turns: netTurns, segments: netRoutes.length, expansions: netExpansions };
+    if (isGuided) solvedItem.guided = true;
+    if (netNeckDowns > 0) solvedItem.neckDowns = netNeckDowns;
+    return {
+      ok: true, net, cls, widthMil, isGuided, manhattan,
+      netRoutes, netViaList,
+      solvedItem,
+    };
+  }
+
+  // ---- 状态 ----
+  const recs = new Map();   // net -> record（成功/失败都记）
+  let order = [];           // 当前成功+失败的信号网处理顺序（rip-up 会改它）
+
+  // v3.7：同组网络优先同层（busGroup.layer；未给则 layers[0] 顶层）。
+  // 首选层被堵死时回退到任意层，绝不放弃布线。
+  function routeMeta(meta) {
+    const g = busGroupOf.get(meta.net);
+    if (g) {
+      const lyr = (g.layer != null) ? layerIdx.get(Number(g.layer)) : 0;
+      if (lyr != null) {
+        const r = routeSignalNet(meta.req, 1 << lyr);
+        if (r.ok) { r.busLayerPreferred = true; return r; }
+      }
+    }
+    return routeSignalNet(meta.req);
+  }
+
+  // 第一遍：按（可能已被 busGroup 分块的）顺序
+  for (const meta of signalReqs) {
+    const rec = routeMeta(meta);
+    recs.set(meta.net, rec);
+    order.push(meta.net);
+    if (rec.ok) addRecordCopperToExist(rec);
+  }
+
+  // ---- 总代价：失败网 1e9 罚 + 走线长 + 过孔罚 + 转角罚（与求解器代价同量纲） ----
+  const RIPUP_FAIL_PENALTY = 1e9;
+  function stateCost() {
+    let len = 0, vc = 0, tc = 0, fails = 0;
+    for (const n of order) {
+      const rec = recs.get(n);
+      if (!rec) continue;
+      if (!rec.ok) { fails++; continue; }
+      len += rec.solvedItem.lengthMil; vc += rec.solvedItem.viaCount; tc += rec.solvedItem.turns;
+    }
+    return fails * RIPUP_FAIL_PENALTY + len + viaPenalty * vc + turnPenalty * tc;
+  }
+
+  const ripUpOn = opts.ripUp !== false;
+  const ripUpDetourRatio = Math.max(1, num(opts.ripUpDetourRatio, 1.8));
+  const ripUpRounds = Math.max(0, Math.floor(num(opts.ripUpRounds, 6)));
+  const ripUpMaxBlockers = Math.max(1, Math.floor(num(opts.ripUpMaxBlockers, 4)));
+
+  function computeTriggers() {
+    const out = [];
+    for (const n of order) {
+      const rec = recs.get(n);
+      if (!rec || rec.cls !== 'signal' || rec.isGuided) continue; // 关键网与骨架引导网不参与 rip-up
+      if (!rec.ok) out.push({ net: n, kind: 'failed', ratio: Infinity });
+      else if (rec.manhattan > 0 && rec.solvedItem.lengthMil > ripUpDetourRatio * rec.manhattan + 1e-6) {
+        out.push({ net: n, kind: 'detour', ratio: rec.solvedItem.lengthMil / rec.manhattan });
+      }
+    }
+    out.sort((a, b) => (a.kind === b.kind ? (b.ratio - a.ratio) : (a.kind === 'failed' ? -1 : 1)));
+    return out;
+  }
+
+  // 用一个"无信号铜"的幽灵路径（只避开固定障碍）来找挡路网（含包围盒快筛）
+  function conflictScore(ghost, other) {
+    let hits = 0;
+    const c = clearance;
+    for (const gr of ghost.netRoutes) {
+      const gw = gr.widthMil || defaultWidthMil;
+      for (let i = 1; i < gr.points.length; i++) {
+        const gx1 = gr.points[i - 1][0], gy1 = gr.points[i - 1][1];
+        const gx2 = gr.points[i][0], gy2 = gr.points[i][1];
+        const gminX = Math.min(gx1, gx2), gmaxX = Math.max(gx1, gx2);
+        const gminY = Math.min(gy1, gy2), gmaxY = Math.max(gy1, gy2);
+        const glen = Math.hypot(gx2 - gx1, gy2 - gy1);
+        const steps = Math.max(1, Math.ceil(glen / 2));
+        // 先筛可能冲突的段和孔
+        const nearSegs = [];
+        for (const or of other.netRoutes) {
+          if (or.layer !== gr.layer) continue;
+          const ow = or.widthMil || defaultWidthMil;
+          const thr = c + (gw + ow) / 2 - 0.01;
+          const thr2 = thr * thr;
+          for (let j = 1; j < or.points.length; j++) {
+            const ox1 = or.points[j - 1][0], oy1 = or.points[j - 1][1];
+            const ox2 = or.points[j][0], oy2 = or.points[j][1];
+            if (Math.max(ox1, ox2) + thr < gminX || Math.min(ox1, ox2) - thr > gmaxX ||
+                Math.max(oy1, oy2) + thr < gminY || Math.min(oy1, oy2) - thr > gmaxY) continue;
+            nearSegs.push({ ox1, oy1, ox2, oy2, thr2 });
+          }
+        }
+        const nearVias = [];
+        for (const ov of other.netViaList) {
+          const thr = (ov.diameterMil || viaDiameterMil) / 2 + c + gw / 2 - 0.01;
+          if (ov.x + thr < gminX || ov.x - thr > gmaxX || ov.y + thr < gminY || ov.y - thr > gmaxY) continue;
+          nearVias.push({ x: ov.x, y: ov.y, thr2: thr * thr });
+        }
+        if (!nearSegs.length && !nearVias.length) continue;
+        for (let s = 0; s <= steps; s++) {
+          const t = s / steps, x = gx1 + (gx2 - gx1) * t, y = gy1 + (gy2 - gy1) * t;
+          for (let ns = 0; ns < nearSegs.length; ns++) {
+            const sg = nearSegs[ns];
+            if (distToSegmentSq(x, y, sg.ox1, sg.oy1, sg.ox2, sg.oy2) < sg.thr2) { hits++; break; }
+          }
+          for (let nv = 0; nv < nearVias.length; nv++) {
+            const ov = nearVias[nv];
+            const dx = x - ov.x, dy = y - ov.y;
+            if (dx * dx + dy * dy < ov.thr2) hits++;
+          }
+        }
+      }
+    }
+    for (const gv of ghost.netViaList) {
+      const vr = (gv.diameterMil || viaDiameterMil) / 2;
+      for (const or of other.netRoutes) {
+        const ow = or.widthMil || defaultWidthMil;
+        const thr = vr + c + ow / 2 - 0.01, thr2 = thr * thr;
+        for (let j = 1; j < or.points.length; j++) {
+          if (distToSegmentSq(gv.x, gv.y, or.points[j - 1][0], or.points[j - 1][1], or.points[j][0], or.points[j][1]) < thr2) { hits++; break; }
+        }
+      }
+      for (const ov of other.netViaList) {
+        const thr = vr + (ov.diameterMil || viaDiameterMil) / 2 + c - 0.01;
+        const dx = gv.x - ov.x, dy = gv.y - ov.y;
+        if (dx * dx + dy * dy < thr * thr) hits++;
+      }
+    }
+    return hits;
+  }
+
+  function findBlockers(tnet) {
+    const meta = metaByNet.get(tnet);
+    if (!meta) return [];
+    // 幽灵路径：临时只留基底铜，忽略所有已布信号网（不修改 recs/order）
+    rebuildExistWith([]);
+    const ghost = routeSignalNet(meta.req);
+    rebuildExistWith(order);
+    if (!ghost.ok) return [];
+
+    const scored = [];
+    for (const n of order) {
+      if (n === tnet) continue;
+      const rec = recs.get(n);
+      if (!rec || !rec.ok || rec.cls !== 'signal' || rec.isGuided) continue; // 关键网/骨架引导网/失败网都不是可拆对象
+      const hits = conflictScore(ghost, rec);
+      if (hits > 0) scored.push({ net: n, hits });
+    }
+    scored.sort((a, b) => (b.hits - a.hits) || (order.indexOf(a.net) - order.indexOf(b.net)));
+    return scored.slice(0, ripUpMaxBlockers).map((x) => x.net);
+  }
+
+  const ripHistory = [];
+  let ripAttempts = 0, ripAccepted = 0, ripRolledBack = 0;
+
+  if (ripUpOn && ripUpRounds > 0 && signalReqs.length > 0) {
+    const tried = new Set();
+    let round = 0;
+    // 若第一遍有 ≥2 个普通信号网布不通（典型场景：密引脚排针/MCU 顺序遮挡），先尝试
+    // “面向目标侧剥洋葱重排”（target-facing peel order）：对每个网找出最密集的端点
+    // （最近邻焊盘距离最小），按该端点沿“源→目标主方向”的投影从前到后排序，优先扇出靠前引脚。
+    // 仅在总代价严格下降时采纳，否则完全回滚，不破坏原有单网/双网 rip-up 语义。
+    function tryReorderPass(tag, sortedSigOrder) {
+      const beforeCost = stateCost();
+      const snapOrder = order.slice();
+      const snapRecs = new Map(recs);
+      const nonSigOrder = order.filter((n) => { const m = metaByNet.get(n); return !m || m.cls !== 'signal' || m.isGuided; });
+      const newOrder = nonSigOrder.concat(sortedSigOrder);
+      order = [];
+      recs.clear();
+      rebuildExistWith([]);
+      for (const n of newOrder) {
+        const m = metaByNet.get(n);
+        const r = (m && (m.cls !== 'signal' || m.isGuided) && snapRecs.has(n)) ? snapRecs.get(n) : routeMeta(m);
+        recs.set(n, r);
+        order.push(n);
+        if (r.ok) addRecordCopperToExist(r);
+      }
+      const afterCost = stateCost();
+      if (afterCost < beforeCost - 1e-6) {
+        ripAccepted++;
+        ripAttempts++;
+        ripHistory.push({ round: round + 1, trigger: tag, kind: 'failed', blockers: sortedSigOrder.slice(0, 6), beforeCost: Math.round(beforeCost), afterCost: Math.round(afterCost), accepted: true });
+        return true;
+      }
+      order = snapOrder;
+      recs.clear();
+      for (const [k, v] of snapRecs) recs.set(k, v);
+      rebuildExistWith(order);
+      return false;
+    }
+
+    function computePeelOrder(sigList) {
+      // 计算每个焊盘到最近异网/相邻焊盘的距离，用于识别密集引脚端
+      const padNearest = (p) => {
+        let best = Infinity;
+        for (let i = 0; i < pads.length; i++) {
+          const q = pads[i];
+          if (q === p) continue;
+          const d = Math.hypot(p.x - q.x, p.y - q.y);
+          if (d > 1e-3 && d < best) best = d;
+        }
+        return best;
+      };
+      const info = [];
+      let sumUx = 0, sumUy = 0;
+      for (const n of sigList) {
+        const meta = metaByNet.get(n);
+        const req = meta && meta.req;
+        const ts = (req && req.from && req.to) ? [req.from, req.to] : pads.filter((p) => p.net === n);
+        if (ts.length < 2) { info.push({ n, src: { x: 0, y: 0 }, span: 0 }); continue; }
+        let dense = ts[0], denseD = padNearest(ts[0]);
+        for (let i = 1; i < ts.length; i++) {
+          const nd = padNearest(ts[i]);
+          if (nd < denseD) { denseD = nd; dense = ts[i]; }
+        }
+        let tx = 0, ty = 0, cnt = 0;
+        for (const p of ts) { if (p !== dense) { tx += p.x; ty += p.y; cnt++; } }
+        tx /= Math.max(1, cnt); ty /= Math.max(1, cnt);
+        const dx = tx - dense.x, dy = ty - dense.y, d = Math.hypot(dx, dy);
+        if (d > 1e-3) { sumUx += dx / d; sumUy += dy / d; }
+        info.push({ n, src: dense, span: Math.abs(dx) + Math.abs(dy) });
+      }
+      const uLen = Math.hypot(sumUx, sumUy);
+      const ux = uLen > 1e-3 ? sumUx / uLen : 1;
+      const uy = uLen > 1e-3 ? sumUy / uLen : 0;
+      info.sort((a, b) => ((b.src.x * ux + b.src.y * uy) - (a.src.x * ux + a.src.y * uy)) || (a.span - b.span));
+      return info.map((x) => x.n);
+    }
+
+    const initFailedSignals = order.filter((n) => { const r = recs.get(n); return r && !r.ok && r.cls === 'signal' && !r.isGuided; });
+    if (initFailedSignals.length >= 2 && !busGroupDefs.length) {
+      const sigOrder = order.filter((n) => { const m = metaByNet.get(n); return m && m.cls === 'signal' && !m.isGuided; });
+      tryReorderPass('__reorder_peel__', computePeelOrder(sigOrder));
+    }
+
+    while (round < ripUpRounds) {
+      const triggers = computeTriggers();
+      const cand = triggers.find((t) => !tried.has(t.net));
+      if (!cand) break;
+      tried.add(cand.net);
+      const beforeCost = stateCost();
+      const blockers = findBlockers(cand.net);
+      if (!blockers.length) {
+        ripHistory.push({ round: round + 1, trigger: cand.net, kind: cand.kind, blockers: [], attempted: false });
+        continue; // 没有可拆的挡路信号网 → 不算一轮，也不改状态
+      }
+      // 快照（order + 记录引用；记录对象本身不可变）
+      const snapOrder = order.slice();
+      const snapRecs = new Map(recs);
+
+      const removed = new Set([cand.net].concat(blockers));
+      order = order.filter((n) => !removed.has(n));
+      rebuildExistWith(order);
+
+      const routeOne = (n) => {
+        const m = metaByNet.get(n);
+        const r = routeMeta(m);
+        recs.set(n, r);
+        order.push(n);
+        if (r.ok) addRecordCopperToExist(r);
+        return r;
+      };
+      routeOne(cand.net);
+      const blockersInOrder = snapOrder.filter((n) => n !== cand.net && blockers.indexOf(n) >= 0);
+      for (const bn of blockersInOrder) routeOne(bn);
+
+      const afterCost = stateCost();
+      const accepted = afterCost < beforeCost - 1e-6; // 只有严格更优才接受（相等也回滚）
+      if (accepted) {
+        ripAccepted++;
+        for (const n of order) {
+          const r = recs.get(n);
+          if (r && !r.ok) tried.delete(n);
+        }
+      } else {
+        ripRolledBack++;
+        order = snapOrder;
+        recs.clear();
+        for (const [k, v] of snapRecs) recs.set(k, v);
+        rebuildExistWith(order);
+      }
+      ripAttempts++;
+      round++;
+      ripHistory.push({
+        round, trigger: cand.net, kind: cand.kind, blockers,
+        beforeCost: Math.round(beforeCost), afterCost: Math.round(afterCost), accepted,
+      });
+    }
+
+    // 若常规 rip-up 后仍有未布通普通信号网，兜底再试一次最短曼哈顿重排
+    const stillFailedSignal = order.some((n) => { const r = recs.get(n); return r && !r.ok && r.cls === 'signal'; });
+    if (stillFailedSignal && !busGroupDefs.length) {
+      const sigOrder = order.filter((n) => { const m = metaByNet.get(n); return m && m.cls === 'signal'; });
+      const netSpan = (n) => {
+        const meta = metaByNet.get(n);
+        if (!meta) return 0;
+        const req = meta.req;
+        const ts = (req.from && req.to) ? [req.from, req.to] : pads.filter((p) => p.net === n);
+        if (ts.length < 2) return 0;
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const p of ts) {
+          if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+        }
+        return (maxX - minX) + (maxY - minY);
+      };
+      sigOrder.sort((a, b) => netSpan(a) - netSpan(b));
+      tryReorderPass('__reorder_shortest__', sigOrder);
+    }
+  }
+
+  // =====================================================================
+  // v3.7 busGroup（opt-in）：整组等长报告 + 蛇形补偿 + 差分对报告
+  // =====================================================================
+  let busReport = null;
+  if (busGroupDefs.length) {
+    const busViaLenDefault = num(opts.busViaLengthMil, 20);
+
+    function bgRound2(v) { return Math.round(v * 100) / 100; }
+    function bgRouteLen(points) {
+      let l = 0;
+      for (let i = 1; i < points.length; i++) l += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+      return l;
+    }
+    function bgNetLen(net, viaLen) {
+      const rec = recs.get(net);
+      if (!rec || !rec.ok) return null;
+      return rec.solvedItem.lengthMil + rec.solvedItem.viaCount * viaLen;
+    }
+    function bgRefreshSolved(rec) {
+      let len = 0, turnsN = 0, segN = 0;
+      for (const r of rec.netRoutes) {
+        len += bgRouteLen(r.points);
+        turnsN += Math.max(0, r.points.length - 2);
+        segN += 1;
+      }
+      rec.solvedItem.lengthMil = bgRound2(len);
+      rec.solvedItem.turns = turnsN;
+      rec.solvedItem.segments = segN;
+    }
+    function bgAllSegs() {
+      const out = [];
+      for (const n of order) {
+        const rec = recs.get(n);
+        if (!rec || !rec.ok) continue;
+        for (const r of rec.netRoutes) for (let i = 1; i < r.points.length; i++) {
+          out.push({ net: n, layer: r.layer, x1: r.points[i - 1][0], y1: r.points[i - 1][1], x2: r.points[i][0], y2: r.points[i][1], width: r.widthMil });
+        }
+      }
+      return out;
+    }
+    function bgAllVias() {
+      const out = [];
+      for (const n of order) {
+        const rec = recs.get(n);
+        if (!rec || !rec.ok) continue;
+        for (const v of rec.netViaList) out.push({ net: n, x: v.x, y: v.y, diameter: v.diameterMil });
+      }
+      return out;
+    }
+
+    // 蛇形绕线：在一条水平/垂直直段上插 45° 梯形“小包”。
+    // 每个包：NE 45 → 平顶 → SE 45 回到基线；抬升 a（≥? 由候选给出）。
+    // 相邻包沿基线留 gap = ceil(3W*sqrt2) → 两条 45° 斜段的垂直间距 = gap/sqrt2 ≥ 3W（防自耦合）。
+    // 包本身用 blocked 网格采样校验（对 pad/异网铜/禁布/板边），通不过就换幅度/方向/段，不硬绕。
+    function bgTryMeander(rec, need) {
+      if (need <= 0.01) return { added: 0, remaining: 0, ok: true };
+      const w = num(rec.widthMil, num(opts.defaultWidthMil, 6));
+      const gap = Math.ceil(3 * w * Math.SQRT2);
+      const b = Math.max(grid, w);
+      let remaining = need, added = 0;
+      for (const rt of rec.netRoutes) {
+        if (remaining <= 0.01) break;
+        const li = layerIdx.get(Number(rt.layer));
+        if (li == null) continue;
+
+        rebuildExistWith(order);
+        ox = box.minX; oy = box.minY;
+        buildBlocked(rec.net, w, []); // 当前其它铜（含 rec 自己？rebuild 含自己，但 buildBlocked 跳过同 net → 不会把自身当前路径当障碍）
+
+        function pathBlocked(pts) {
+          for (let i = 1; i < pts.length; i++) {
+            const ax = pts[i - 1][0], ay = pts[i - 1][1], bx = pts[i][0], by = pts[i][1];
+            const len = Math.hypot(bx - ax, by - ay);
+            const sn = Math.max(1, Math.ceil(len / Math.max(1, grid / 2)));
+            for (let k = 0; k <= sn; k++) {
+              const xx = ax + (bx - ax) * k / sn, yy = ay + (by - ay) * k / sn;
+              const ix = Math.round((xx - ox) / grid), iy = Math.round((yy - oy) / grid);
+              if (ix < 0 || iy < 0 || ix >= nx || iy >= ny) return true;
+              if (blocked[li * N + iy * nx + ix]) return true;
+            }
+          }
+          return false;
+        }
+
+        let rtPts = rt.points;
+        let placed = false;
+        for (let si = 1; si < rtPts.length && !placed; si++) {
+          const A = rtPts[si - 1], B = rtPts[si];
+          const ddx = B[0] - A[0], ddy = B[1] - A[1];
+          const Lseg = Math.hypot(ddx, ddy);
+          const horiz = Math.abs(ddy) < 1e-6, vert = Math.abs(ddx) < 1e-6;
+          if (!horiz && !vert) continue;
+          if (Lseg < 2 * gap + 4 * w) continue;
+          const ux = ddx / Lseg, uy = ddy / Lseg;
+          const aMax = Math.min(Math.floor(Lseg / 8), Math.round(64), Math.round(w * 12));
+          if (aMax < 3 * w) continue;
+          const amps = [];
+          for (let a = aMax; a >= 3 * w; a = Math.floor(a * 0.8)) amps.push(a);
+
+          for (const a of amps) {
+            const per = 2 * a * (Math.SQRT2 - 1);
+            const n = Math.ceil(remaining / per);
+            const bumpW = 2 * a + b;
+            const span = n * bumpW + (n - 1) * gap;
+            if (span > Lseg - 2 * gap) continue;
+            const slack = Lseg - 2 * gap - span;
+            const offs = [gap + slack / 2];
+            if (slack > grid) { offs.push(gap); offs.push(Lseg - gap - span); }
+            let sideTry = null;
+            for (const off of offs) {
+              for (const side of [1, -1]) {
+                // 垂直方向 v：水平段的平顶在上/下（y+/-），垂直段在 x+/-。
+                const vx = horiz ? 0 : side, vy = horiz ? side : 0;
+                const cand = [];
+                for (let k = 0; k < n; k++) {
+                  const t0 = off + k * (bumpW + gap);
+                  cand.push([A[0] + ux * t0, A[1] + uy * t0]);
+                  cand.push([A[0] + ux * (t0 + a) + vx * a, A[1] + uy * (t0 + a) + vy * a]);
+                  cand.push([A[0] + ux * (t0 + a + b) + vx * a, A[1] + uy * (t0 + a + b) + vy * a]);
+                  cand.push([A[0] + ux * (t0 + 2 * a + b), A[1] + uy * (t0 + 2 * a + b)]);
+                }
+                if (pathBlocked(cand)) continue;
+                sideTry = cand;
+                break;
+              }
+              if (sideTry) break;
+            }
+            if (sideTry) {
+              const before = rtPts;
+              const newPts = before.slice(0, si).concat(sideTry).concat(before.slice(si));
+              rt.points = newPts;
+              bgRefreshSolved(rec);
+              const gained = n * per;
+              added += gained; remaining -= gained;
+              placed = true;
+              break;
+            }
+          }
+        }
+      }
+      return { added: bgRound2(added), remaining: bgRound2(Math.max(0, remaining)), ok: remaining <= 0.01 };
+    }
+
+    // 差分对“成对布”的补充：若 P 的整条候选路线平移 (dx,dy) 正好落在 N 的端点上，
+    // 且平移后的路径对其它铜/焊盘/禁布仍然 clearance 通过 → 直接把 N 的路径设为 P 的
+    // 平移副本（两线等长、每个弯折同步、中心距=平移量）。失败就保持各自 A* 的结果。
+    function bgTryCompanionPair(pRec, nRec) {
+      try {
+        if (!pRec || !nRec || !pRec.ok || !nRec.ok) return null;
+        if (pRec.netRoutes.length !== 1 || nRec.netRoutes.length !== 1) return null;
+        const pp = pRec.netRoutes[0].points, np = nRec.netRoutes[0].points;
+        if (pp.length < 2 || np.length < 2) return null;
+        const p0 = pp[0], p1 = pp[pp.length - 1], n0 = np[0], n1 = np[np.length - 1];
+        const tol = grid * 0.51;
+        const cands = [[n0[0] - p0[0], n0[1] - p0[1]], [n1[0] - p0[0], n1[1] - p0[1]]];
+        for (const v of cands) {
+          const a = [p0[0] + v[0], p0[1] + v[1]], b = [p1[0] + v[0], p1[1] + v[1]];
+          const fwd = Math.hypot(a[0] - n0[0], a[1] - n0[1]) <= tol && Math.hypot(b[0] - n1[0], b[1] - n1[1]) <= tol;
+          const rev = Math.hypot(a[0] - n1[0], a[1] - n1[1]) <= tol && Math.hypot(b[0] - n0[0], b[1] - n0[1]) <= tol;
+          if (!fwd && !rev) continue;
+          const li = layerIdx.get(Number(pRec.netRoutes[0].layer));
+          if (li == null) continue;
+          rebuildExistWith(order);
+          ox = box.minX; oy = box.minY;
+          buildBlocked(nRec.net, num(nRec.widthMil, defaultWidthMil), []);
+          let bad = false;
+          for (let i = 1; i < pp.length && !bad; i++) {
+            const axx = pp[i - 1][0] + v[0], ayy = pp[i - 1][1] + v[1], bxx = pp[i][0] + v[0], byy = pp[i][1] + v[1];
+            const len = Math.hypot(bxx - axx, byy - ayy);
+            const sn = Math.max(1, Math.ceil(len / Math.max(1, grid / 2)));
+            for (let k = 0; k <= sn; k++) {
+              const xx = axx + (bxx - axx) * k / sn, yy = ayy + (byy - ayy) * k / sn;
+              const ix = Math.round((xx - ox) / grid), iy = Math.round((yy - oy) / grid);
+              if (ix < 0 || iy < 0 || ix >= nx || iy >= ny || blocked[li * N + iy * nx + ix]) { bad = true; break; }
+            }
+          }
+          if (bad) continue;
+          const pts2 = pp.map(([x, y]) => [x + v[0], y + v[1]]);
+          nRec.netRoutes[0].points = pts2;
+          nRec.netRoutes[0].layer = pRec.netRoutes[0].layer;
+          const nv = pRec.netViaList.map((vv) => ({ net: nRec.net, x: vv.x + v[0], y: vv.y + v[1], holeMil: vv.holeMil, diameterMil: vv.diameterMil }));
+          nRec.netViaList.length = 0;
+          for (const vv of nv) nRec.netViaList.push(vv);
+          nRec.solvedItem.viaCount = pRec.solvedItem.viaCount;
+          bgRefreshSolved(nRec);
+          return { dx: v[0], dy: v[1] };
+        }
+      } catch (e) { return null; }
+      return null;
+    }
+
+    busReport = {
+      enabled: true, viaLengthMil: busViaLenDefault, groups: [],
+      note: 'busGroup 为 opt-in：仅当 input.busGroups/options.busGroups 提供时产生；不改无 busGroups 的旧调用。',
+    };
+
+    for (const g of busGroupDefs) {
+      const gNets = (g.nets || g.netNames || []).map(String);
+      const kind = (g.kind === 'diffPair' || g.diffPair === true) ? 'diffPair' : (g.kind || 'bus');
+      const viaLen = num(g.viaLengthMil, busViaLenDefault);
+      const isDiff = kind === 'diffPair' && gNets.length >= 2;
+      const thrKey = isDiff ? 'diffPairMaxSkewMil' : 'busMaxDeltaMil';
+      const thr = isDiff
+        ? num(g.maxSkewMil, num(g.maxDeltaMil, num(opts.diffPairMaxSkewMil, 20)))
+        : num(g.maxDeltaMil, num(g.maxLengthDeltaMil, num(opts.busMaxDeltaMil, 200)));
+
+      function bgAnalyze() {
+        const rows = gNets.map((n) => {
+          const rec = recs.get(n);
+          const L = bgNetLen(n, viaLen);
+          return L == null ? { net: n, missing: true } : { net: n, lengthMil: rec.solvedItem.lengthMil, viaCount: rec.solvedItem.viaCount, lengthWithViasMil: bgRound2(L) };
+        });
+        const okRows = rows.filter((r) => !r.missing);
+        okRows.sort((a, b) => a.lengthWithViasMil - b.lengthWithViasMil);
+        return {
+          rows,
+          delta: okRows.length ? bgRound2(okRows[okRows.length - 1].lengthWithViasMil - okRows[0].lengthWithViasMil) : null,
+          maxNet: okRows.length ? okRows[okRows.length - 1].net : null,
+          minNet: okRows.length ? okRows[0].net : null,
+          maxLen: okRows.length ? okRows[okRows.length - 1].lengthWithViasMil : null,
+          minLen: okRows.length ? okRows[0].lengthWithViasMil : null,
+        };
+      }
+
+      let companionCopy = null;
+      if (isDiff) companionCopy = bgTryCompanionPair(recs.get(gNets[0]), recs.get(gNets[1]));
+
+      let an0 = bgAnalyze();
+      let serpentine = { attempted: false, addedMil: 0, ok: true, status: 'notNeeded' };
+      let meanderNote = '';
+      if (an0.delta != null && an0.delta > thr + 1e-6 && opts.busSerpentine !== false && g.serpentine !== false) {
+        serpentine = { attempted: true, addedMil: 0, ok: false, status: 'failed' };
+        let round = 0;
+        for (; round < Math.max(8, gNets.length * 2); round++) {
+          const an = bgAnalyze();
+          if (an.delta == null || an.delta <= thr + 1e-6) break;
+          const recMin = recs.get(an.minNet);
+          if (!recMin || !recMin.ok) break;
+          const need = an.delta - thr + 1; // +1mil：长度按 2 位小数舍入，避免差 0.04mil 反复触发
+          const res = bgTryMeander(recMin, need);
+          serpentine.addedMil = bgRound2(serpentine.addedMil + res.added);
+          if (res.added <= 0.01) break; // 绕不下，停止，不硬绕
+        }
+        const an1 = bgAnalyze();
+        if (an1.delta != null && an1.delta <= thr + 1e-6) {
+          serpentine.ok = true;
+          serpentine.status = 'ok';
+        } else if (serpentine.addedMil > 0.01) {
+          serpentine.ok = false;
+          serpentine.status = 'partial';
+          meanderNote = '蛇形绕线只补到部分长度：剩余长度差 ' + (an1.delta == null ? '?' : an1.delta) + 'mil 仍 > 阈值 ' + thr + 'mil；已停止，不硬绕。';
+          warnings.push('busGroup ' + (g.id || '?') + '：' + meanderNote);
+        } else {
+          serpentine.ok = false;
+          serpentine.status = 'failed';
+          meanderNote = '蛇形绕线绕不下（没有可用的直段/净空，长度差 ' + (an1.delta == null ? '?' : an1.delta) + 'mil > 阈值 ' + thr + 'mil）；不硬绕，短线保持原样，需人工处理。';
+          warnings.push('busGroup ' + (g.id || '?') + '：' + meanderNote);
+        }
+      }
+
+      const an = bgAnalyze();
+      const gr = {
+        id: g.id || g.name || ('bus' + busReport.groups.length), kind, nets: gNets,
+        thresholdMil: thr, viaLengthMil: viaLen,
+        lengths: an.rows,
+        missing: an.rows.filter((r) => r.missing).map((r) => r.net),
+        maxNet: an.maxNet, minNet: an.minNet,
+        maxLengthMil: an.maxLen, minLengthMil: an.minLen,
+        maxDeltaMil: an.delta,
+        beforeMeanderDeltaMil: an0.delta,
+        withinTolerance: an.delta != null && an.delta <= thr + 1e-6,
+        serpentine,
+        companionCopy: !!companionCopy,
+      };
+      if (meanderNote) gr.serpentine.message = meanderNote;
+
+      if (isDiff) {
+        const pNet = gNets[0], nNet = gNets[1];
+        let geo = null;
+        try {
+          if (typeof require === 'function') {
+            const HS = require('./highspeed_check.js');
+            geo = HS.measureDiffPair(pNet, nNet, bgAllSegs(), { sampleStepMil: 5, diffPairSpacingJumpMil: 5 });
+          }
+        } catch (e) { /* optional metric */ }
+        const pr = recs.get(pNet), nr = recs.get(nNet);
+        gr.pNet = pNet; gr.nNet = nNet;
+        gr.pLengthMil = pr && pr.ok ? bgRound2(pr.solvedItem.lengthMil + pr.solvedItem.viaCount * viaLen) : null;
+        gr.nLengthMil = nr && nr.ok ? bgRound2(nr.solvedItem.lengthMil + nr.solvedItem.viaCount * viaLen) : null;
+        gr.skewMil = an.delta;
+        gr.pitchMil = num(g.pitchMil, num(opts.busPitchMil, 30));
+        if (geo) {
+          gr.avgSpacingMil = geo.avgSpacingMil;
+          gr.spacingJumps = geo.spacingJumps;
+          gr.minSpacingMil = geo.minSpacingMil;
+          gr.maxSpacingMil = geo.maxSpacingMil;
+        }
+      }
+      busReport.groups.push(gr);
+    }
+
+    busReport.summary = {
+      groups: busReport.groups.length,
+      withinTolerance: busReport.groups.filter((g) => g.withinTolerance).length,
+      failedGroups: busReport.groups.filter((g) => !g.withinTolerance).map((g) => g.id),
+      meanderOk: busReport.groups.filter((g) => g.serpentine && g.serpentine.status === 'ok').length,
+      meanderFailed: busReport.groups.filter((g) => g.serpentine && (g.serpentine.status === 'failed' || g.serpentine.status === 'partial')).map((g) => g.id),
+    };
+  }
+
+  // ---- 把状态物化回 v3.5 的返回数组（形状不变） ----
+  routes.length = 0; vias.length = 0; solved.length = 0; failed.length = 0;
+  for (const f of earlyFails) failed.push(f);
+  for (const n of order) {
+    const rec = recs.get(n);
+    if (!rec) continue;
+    if (rec.ok) {
+      for (const r of rec.netRoutes) routes.push(r);
+      for (const v of rec.netViaList) vias.push(v);
+      solved.push(rec.solvedItem);
+    } else failed.push(rec.failedItem);
+  }
+
+  const ripUpStats = {
+    enabled: ripUpOn,
+    detourRatioLimit: ripUpDetourRatio,
+    maxRounds: ripUpRounds,
+    maxBlockers: ripUpMaxBlockers,
+    attempts: ripAttempts,
+    accepted: ripAccepted,
+    rolledBack: ripRolledBack,
+    history: ripHistory,
+  };
+
+  const stats = {
+    elapsedMs: Math.round((nowMs() - tStart) * 10) / 10,
+    ripUp: ripUpStats,
+    gridMil: grid, nx, ny, layers: L,
+    astarCalls, expansions: totalExpansions, heapPushes,
+    solved: solved.length, guidedSolved: solved.filter((s) => s.guided).length, failed: failed.length, manualRequired: manualRequired.length,
+    heuristicWeight: w,
+  };
+
+  return {
+    ok: failed.length === 0 && manualRequired.length === 0,
+    tool: 'pcb_route_solve',
+    message: '候选 routes/vias 已生成；落线前必须 pcb_route dryRun:true 校验并人工确认，禁止直接 confirmed 落线。',
+    routes, vias, solved, manualRequired, failed, warnings, stats,
+    busReport,
+  };
+}
+
+// ---------- v5.5 #6a：自动空间聚类分批 + routeContext 走廊裁剪求解 ----------
+function solveBatched(input) {
+  const t0 = nowMs();
+  const inp = input || {};
+  const ctx = inp.routeContext || inp.context || inp || {};
+  const opts = Object.assign({ batchSize: 20, cropMarginMil: 300 }, inp.options || {});
+  const batchSize = Math.max(2, Math.floor(num(opts.batchSize, 20)));
+  const cropMargin = Math.max(80, num(opts.cropMarginMil, 300));
+
+  const pads = Array.isArray(ctx.pads) ? ctx.pads : [];
+  const existLines = (Array.isArray(ctx.lines) ? ctx.lines : []).slice();
+  const existVias = (Array.isArray(ctx.vias) ? ctx.vias : []).slice();
+  const keepouts = Array.isArray(ctx.keepouts) ? ctx.keepouts : [];
+  const padExits = Array.isArray(ctx.padExits) ? ctx.padExits : [];
+
+  const guidedList = Array.isArray(inp.guidedRoutes) ? inp.guidedRoutes : [];
+  let rawNets = [];
+  if (Array.isArray(inp.nets) && inp.nets.length) rawNets = inp.nets.map((n) => (typeof n === 'string' ? { net: n } : n));
+  else if (Array.isArray(inp.netNames) && inp.netNames.length) rawNets = inp.netNames.map((n) => ({ net: n }));
+  else if (Array.isArray(inp.routingNets) && inp.routingNets.length) rawNets = inp.routingNets.map((n) => ({ net: n }));
+
+  const busGroupDefs = (Array.isArray(inp.busGroups) ? inp.busGroups : (Array.isArray(opts.busGroups) ? opts.busGroups : []));
+  const busNetSet = new Set();
+  for (const g of busGroupDefs) for (const n of (g.nets || g.netNames || [])) busNetSet.add(String(n));
+
+  // 计算每网空间重心（按主轴排序聚簇），保证同空间走廊内的网在同一批求解
+  const netCentroid = (req) => {
+    const pts = [];
+    if (req.from) pts.push(req.from);
+    if (req.to) pts.push(req.to);
+    if (Array.isArray(req.waypoints)) {
+      for (const w of req.waypoints) pts.push(Array.isArray(w) ? { x: Number(w[0]), y: Number(w[1]) } : w);
+    }
+    if (!pts.length) {
+      for (const p of pads) if (p.net === req.net) pts.push(p);
+    }
+    if (!pts.length) return { cx: 0, cy: 0, minX: 0, maxX: 0, minY: 0, maxY: 0 };
+    const xs = pts.map((p) => num(p.x, 0)), ys = pts.map((p) => num(p.y, 0));
+    const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+    return { cx: (minX + maxX) / 2, cy: (minY + maxY) / 2, minX, maxX, minY, maxY };
+  };
+
+  // 构建批次：1) guidedRoutes 单独优先批；2) busGroups 每组保持不拆；3) 其余网按空间分批
+  const batches = [];
+  if (guidedList.length) batches.push({ kind: 'guided', guidedRoutes: guidedList, nets: [], busGroups: [] });
+  if (busGroupDefs.length) {
+    const busNetReqs = rawNets.filter((r) => busNetSet.has(String(r.net || '')));
+    if (busNetReqs.length) batches.push({ kind: 'bus', guidedRoutes: [], nets: busNetReqs, busGroups: busGroupDefs });
+  }
+  const restNets = rawNets.filter((r) => !busNetSet.has(String(r.net || '')));
+  if (restNets.length) {
+    const withPos = restNets.map((r) => ({ req: r, pos: netCentroid(r) }));
+    const spanX = Math.max(...withPos.map((w) => w.pos.cx)) - Math.min(...withPos.map((w) => w.pos.cx));
+    const spanY = Math.max(...withPos.map((w) => w.pos.cy)) - Math.min(...withPos.map((w) => w.pos.cy));
+    withPos.sort((a, b) => (spanX >= spanY ? (a.pos.cx - b.pos.cx || a.pos.cy - b.pos.cy) : (a.pos.cy - b.pos.cy || a.pos.cx - b.pos.cx)));
+    for (let i = 0; i < withPos.length; i += batchSize) {
+      batches.push({ kind: 'signal', guidedRoutes: [], nets: withPos.slice(i, i + batchSize).map((w) => w.req), busGroups: [] });
+    }
+  }
+  if (!batches.length) return solve(Object.assign({}, inp, { _inBatch: true }));
+
+  const accLines = existLines.slice();
+  const accVias = existVias.slice();
+  const allRoutes = [], allVias = [], allSolved = [], allManual = [], allFailed = [], allWarnings = [];
+  const batchStats = [];
+  let busReport = null;
+
+  for (let bi = 0; bi < batches.length; bi++) {
+    const b = batches[bi];
+    const bNets = new Set(b.nets.map((r) => String(r.net || '')).concat(b.guidedRoutes.map((g) => String(g.net || ''))));
+    // 计算本批包围盒并外扩 cropMargin 裁剪障碍物（减少无关焊盘/线段扫描）
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    const expandPt = (x, y) => { if (isFinite(x) && isFinite(y)) { if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y; } };
+    for (const r of b.nets.concat(b.guidedRoutes)) {
+      if (r.from) expandPt(r.from.x, r.from.y);
+      if (r.to) expandPt(r.to.x, r.to.y);
+      if (Array.isArray(r.waypoints)) for (const w of r.waypoints) expandPt(Array.isArray(w) ? w[0] : w.x, Array.isArray(w) ? w[1] : w.y);
+    }
+    for (const p of pads) if (bNets.has(p.net)) expandPt(p.x, p.y);
+
+    let cropPads = pads, cropLines = accLines, cropVias = accVias, cropKeepouts = keepouts, cropExits = padExits;
+    if (isFinite(minX)) {
+      const cMinX = minX - cropMargin, cMaxX = maxX + cropMargin, cMinY = minY - cropMargin, cMaxY = maxY + cropMargin;
+      cropPads = pads.filter((p) => bNets.has(p.net) || (p.x >= cMinX && p.x <= cMaxX && p.y >= cMinY && p.y <= cMaxY));
+      cropLines = accLines.filter((l) => Math.max(l.x1, l.x2) >= cMinX && Math.min(l.x1, l.x2) <= cMaxX && Math.max(l.y1, l.y2) >= cMinY && Math.min(l.y1, l.y2) <= cMaxY);
+      cropVias = accVias.filter((v) => v.x >= cMinX && v.x <= cMaxX && v.y >= cMinY && v.y <= cMaxY);
+      cropKeepouts = keepouts.filter((k) => Math.max(k.x1, k.x2) >= cMinX && Math.min(k.x1, k.x2) <= cMaxX && Math.max(k.y1, k.y2) >= cMinY && Math.min(k.y1, k.y2) <= cMaxY);
+      cropExits = padExits.filter((e) => bNets.has(e.net) || (e.x >= cMinX && e.x <= cMaxX && e.y >= cMinY && e.y <= cMaxY));
+    }
+
+    const sub = solve({
+      _inBatch: true,
+      routeContext: Object.assign({}, ctx, { pads: cropPads, lines: cropLines, vias: cropVias, keepouts: cropKeepouts, padExits: cropExits }),
+      guidedRoutes: b.guidedRoutes,
+      nets: b.nets,
+      busGroups: b.busGroups,
+      options: Object.assign({}, opts, { autoBatch: false }),
+    });
+
+    for (const r of sub.routes) {
+      allRoutes.push(r);
+      for (let i = 1; i < r.points.length; i++) {
+        accLines.push({ net: r.net, layer: r.layer, x1: r.points[i - 1][0], y1: r.points[i - 1][1], x2: r.points[i][0], y2: r.points[i][1], width: r.widthMil });
+      }
+    }
+    for (const v of sub.vias) {
+      allVias.push(v);
+      accVias.push({ net: v.net, x: v.x, y: v.y, hole: v.holeMil, diameter: v.diameterMil });
+    }
+    for (const s of sub.solved) allSolved.push(s);
+    for (const m of sub.manualRequired) allManual.push(m);
+    for (const f of sub.failed) allFailed.push(f);
+    for (const w of sub.warnings) if (allWarnings.indexOf(w) < 0) allWarnings.push(w);
+    if (sub.busReport) busReport = sub.busReport;
+
+    batchStats.push({
+      batch: bi + 1, kind: b.kind, nets: bNets.size,
+      croppedPads: cropPads.length, totalPads: pads.length,
+      solved: sub.solved.length, failed: sub.failed.length,
+      elapsedMs: sub.stats ? sub.stats.elapsedMs : 0,
+    });
+  }
+
+  return {
+    ok: allFailed.length === 0 && allManual.length === 0,
+    tool: 'pcb_route_solve',
+    message: '候选 routes/vias 已分批裁剪生成（共 ' + batches.length + ' 批）；落线前必须 pcb_route dryRun:true 校验并人工确认，禁止直接 confirmed 落线。',
+    routes: allRoutes, vias: allVias, solved: allSolved, manualRequired: allManual, failed: allFailed, warnings: allWarnings,
+    stats: {
+      elapsedMs: Math.round((nowMs() - t0) * 10) / 10,
+      autoBatch: true, batchSize, cropMarginMil: cropMargin,
+      batches: batchStats,
+      solved: allSolved.length, guidedSolved: allSolved.filter((s) => s.guided).length,
+      failed: allFailed.length, manualRequired: allManual.length,
+    },
+    busReport,
+  };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { solve, solveBatched, classifyNet, dirIndex, turnSteps, connectorShapes, simplifyCollinear };
+}
+if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
+  const fs = require('fs');
+  const file = process.argv[2];
+  const raw = file ? fs.readFileSync(file, 'utf8') : fs.readFileSync(0, 'utf8');
+  const input = JSON.parse(raw);
+  process.stdout.write(JSON.stringify(solve(input), null, 2) + '\n');
+}

@@ -18,8 +18,62 @@ const isObj = (v) => !!(v && typeof v === 'object' && !Array.isArray(v));
 const msgOf = (e) => String(e == null ? (e === null ? 'null' : 'undefined') : (e.message || (e.error && e.error.message)) || e);
 const codeOf = (e) => (e && (e.code || (e.error && e.error.code))) || 'EXECUTION_ERROR';
 const sleep = (ms) => new Promise((r) => eda.sys_Timer.setTimeoutTimer('lceda_' + Math.random().toString(36).slice(2), ms, r));
-const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
-const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
+const UNKNOWN_NEXT_ACTION = '先只用 pcb_inspect 或官方只读 API 回读 11 层板框、primitiveId、bbox、闭合与持久化状态；禁止自动重试或重复 create。仅在只读回读确认未创建且未落盘后，才允许人工重新发送。';
+const { resolveMutationOutcome } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_MUTATION_OUTCOME__) return globalThis.__LCEDA_MUTATION_OUTCOME__;
+  if (typeof require === 'function') {
+    try { return require('../lib/mutation_outcome.js'); } catch (e) { /* Node 沙箱回退；invoke 由运行器注入 */ }
+  }
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/mutation_outcome.js', 'lib/mutation_outcome.js', '../lib/mutation_outcome.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/mutation_outcome.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/mutation_outcome.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'MUTATION_OUTCOME_MODULE_UNAVAILABLE' });
+})();
+// v5.8 8.5 返工：四工具统一走 mutation_outcome 共享裁决（超时=unknown、不自动重试、回读再判定）。
+function adjudicateOutcome(outcome) {
+  if (outcome === 'unknown') return resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' });
+  if (outcome === 'success') return resolveMutationOutcome({ writeAttempted: true, writeConfirmed: true, readbackStatus: 'PASS' });
+  return resolveMutationOutcome({ writeAttempted: false, readbackStatus: 'UNMEASURED' });
+}
+function withOutcome(result, data, outcome) {
+  const adjudicated = adjudicateOutcome(outcome);
+  result.outcome = adjudicated.outcome;
+  if (data) {
+    if (!data.outlineStages) {
+      const notRequested = A.dryRun !== false || !A.outline;
+      data.outlineStages = { plan: 'UNMEASURED', write: notRequested ? 'NOT_REQUESTED' : 'UNMEASURED', readback: notRequested ? 'NOT_REQUESTED' : 'UNMEASURED' };
+    }
+    data.outcome = adjudicated.outcome;
+    if (adjudicated.outcome === 'unknown') {
+      result.retryAllowed = adjudicated.retryAllowed;
+      result.nextAction = UNKNOWN_NEXT_ACTION;
+      data.retryAllowed = adjudicated.retryAllowed;
+      data.nextAction = UNKNOWN_NEXT_ACTION;
+    }
+  }
+  return result;
+}
+const fail = (code, message, project, data) => withOutcome({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 }, data, 'failure');
+const unknown = (code, message, project, data) => withOutcome({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 }, data, 'unknown');
+const ok = (project, data, message) => withOutcome({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 }, data, 'success');
 
 // 与 rules/jlc-stackups.json / pcb_calc.js 相同的 22 套起算值；脚本运行时不直接读写工程文件。
 const STACKUPS = [
@@ -184,6 +238,10 @@ function polygonSource(outline) {
   for (let i = 1; i < outline._rawPoints.length; i += 1) src.push('L', round(outline._rawPoints[i].x, 6), round(outline._rawPoints[i].y, 6));
   src.push('Z');
   return src;
+}
+function rectangleSource(outline) {
+  const box = bboxOf(outline._rawPoints);
+  return ['R', round(box.minX, 6), round(box.maxY, 6), round(box.maxX - box.minX, 6), round(box.maxY - box.minY, 6), 0, outline.cornerRadiusMil];
 }
 function publicOutline(outline) {
   if (!outline) return null;
@@ -542,6 +600,7 @@ function regionRecord(category, name, layer, rules, polygon, extra) {
     category, regionName: name, layer, layerId: layer, ruleTypes: rules,
     polygon: polygon || null, lineWidth: 0, primitiveLock: false,
     writePerformed: false, applicationStatus: 'NOT_SUPPORTED_BY_CURRENT_PCB_POUR',
+    applicationStatusV58: 'PLANNED_POLYGON_SUPPORTED',
     limitation: '当前 pcb_pour 只按器件 bbox/categories 创建矩形，不消费任意 polygon；本条仅为计划，未创建 Region。',
   }, extra || {});
 }
@@ -684,9 +743,14 @@ function makeKeepoutPlan(outline, oldOutline, components, selected) {
     applicationStatus: proposedRegions.some((r) => r.applicationStatus === 'UNMEASURED') ? 'UNMEASURED' : proposedRegions.some((r) => r.applicationStatus === 'NOT_SUPPORTED_BY_CURRENT_PCB_POUR') ? 'PLANNED_WITH_LIMITATIONS' : proposedRegions.length ? 'PARTIAL_COMPONENT_BBOX_SUPPORTED' : 'UNMEASURED',
     profileReady: components.status === 'MEASURED',
     pcbPourProfile,
-    pcbPourArgs: { action: 'keepout', dryRun: true, profile: pcbPourProfile },
+    pcbPourArgs: { action: 'keepout', dryRun: true, profile: pcbPourProfile, proposedRegions },
     pcbPourProfileNote: '仅为有意的通用四向 bbox 外扩 profile（excludePads:false），不含方向性净空/板边/高压；不能把 proposedRegions 或 connectorClearance[].polygon 当作 pcb_pour 可消费的 profile；使用前核对既有禁布和覆盖范围。',
     supportedByCurrentPcbPour: ['profile.pour.keepout.categories（含 connector 的器件 bbox 四向外扩）'],
+    supportedByCurrentPcbPourV58: ['proposedRegions（polygon.source M/L/Z 或 R；非 dryRun 仍需 confirmed:true）'],
+    limitationsV58: [
+      'applicationStatus/limitation 为 v5.7 兼容字段；v5.8 多边形支持状态以 applicationStatusV58/supportedByCurrentPcbPourV58 为准。',
+      '连接器方向仍由旋转估算；高压电压/安规与板厂工艺仍需人工确认。',
+    ],
     limitations: [
       '本工具从未调用 pcb_PrimitiveRegion.create/delete；所有条目均未落盘。',
       '当前 pcb_pour 不接受任意 polygon、板边带或高压网络计划；这些条目标 NOT_SUPPORTED_BY_CURRENT_PCB_POUR，不能声称可直接落盘。',
@@ -712,7 +776,18 @@ function drcWritePlan(current, rulePlan, selected) {
     { field: 'via.holeMil', value: rulePlan.via.holeMil },
     { field: 'via.diameterMil', value: rulePlan.via.diameterMil },
   ];
-  const out = { api: 'eda.pcb_Drc.overwriteCurrentRuleConfiguration', plannedWrites, concreteChanges: [], unmapped: ['differentialWidth/differentialGap/minimumClearance 的当前官方配置路径未由现有源码核实'], status: 'UNMEASURED', writePerformed: false, readbackStatus: 'UNMEASURED' };
+  const unmappedDetails = [
+    ['differentialWidthMil', '差分线宽'],
+    ['differentialGapMil', '差分间距'],
+    ['minimumClearanceMil', '通用最小净距'],
+    ['netClassWidth', '网络类线宽'],
+    ['netClassClearance', '网络类间距'],
+  ].map(([field, label]) => ({
+    field, label, status: 'UNMEASURED',
+    reason: label + ' 的当前官方配置路径未由包内源码或可核实文档证实，禁止猜写',
+    missingEvidence: '需要 Sus 实机 getCurrentRuleConfiguration 脱敏快照，证明该字段的完整路径、单位及 overwrite 后回读语义',
+  }));
+  const out = { api: 'eda.pcb_Drc.overwriteCurrentRuleConfiguration', plannedWrites, concreteChanges: [], unmapped: ['differentialWidth/differentialGap/minimumClearance/netClassWidth/netClassClearance 的当前官方配置路径未由现有源码核实'], unmappedDetails, status: 'UNMEASURED', writePerformed: false, readbackStatus: 'UNMEASURED', stages: { plan: 'PASS', write: 'UNMEASURED', readback: 'UNMEASURED' } };
   if (!current || !rulePlan) return out;
   const next = cloneJson(current), root = next.config && isObj(next.config) ? next.config : next;
   const changes = [];
@@ -758,6 +833,7 @@ async function writeDrcPlan(plan, current, capabilities) {
     const result = await eda.pcb_Drc.overwriteCurrentRuleConfiguration(next);
     if (result !== true) { plan.status = 'UNMEASURED'; plan.reason = 'overwriteCurrentRuleConfiguration 未明确返回 true，未确认写入'; return plan; }
     plan.writePerformed = true;
+    plan.stages.write = 'PASS';
     const readback = await eda.pcb_Drc.getCurrentRuleConfiguration();
     if (!readback || typeof readback !== 'object') throw new Error('回读 DRC 配置为空，不能确认写入');
     const root = readback.config && isObj(readback.config) ? readback.config : readback;
@@ -767,6 +843,7 @@ async function writeDrcPlan(plan, current, capabilities) {
     }).map((c) => ({ path: c.path, expected: c.newValue, actual: readRulePath(root, c.path) }));
     plan.readbackStatus = errors.length ? 'UNMEASURED' : 'MOCK_READBACK_MEASURED';
     plan.readbackErrors = errors;
+    plan.stages.readback = errors.length ? 'FAIL' : 'PASS';
     plan.status = 'UNMEASURED';
     plan.verification = errors.length ? 'UNMEASURED' : 'MOCK_READBACK_ONLY';
   } catch (e) {
@@ -778,10 +855,18 @@ async function writeDrcPlan(plan, current, capabilities) {
 function sourceClosed(source) {
   if (!Array.isArray(source)) return null;
   if (source.some((v) => String(v).toUpperCase() === 'Z')) return true;
+  if (String(source[0]).toUpperCase() === 'R') return true;
   return null;
 }
+function sourceExplicitlyOpen(source) {
+  return Array.isArray(source) && String(source[0]).toUpperCase() === 'M' && !source.some((v) => String(v).toUpperCase() === 'Z');
+}
 async function createOutline(outline, oldOutline, capabilities) {
-  const result = { writeAttempted: false, writePerformed: false, createdPrimitiveId: null, partialWrite: false, readback: { status: 'UNMEASURED', closed: null, layer: null, bbox: null, maxBBoxErrorMil: null, toleranceMil: num(A.bboxToleranceMil, 0.5) } };
+  const result = {
+    writeAttempted: false, writePerformed: false, createdPrimitiveId: null, partialWrite: false,
+    source: null, apiPath: null, fallbackUsed: false, writeStatus: 'UNMEASURED', readbackStatus: 'UNMEASURED',
+    readback: { status: 'UNMEASURED', closed: null, layer: null, bbox: null, maxBBoxErrorMil: null, toleranceMil: num(A.bboxToleranceMil, 0.5) },
+  };
   if (!capabilities.polylineCreate || !capabilities.polygonCreate || !capabilities.polylineGet || !capabilities.primitiveBBox) {
     result.error = 'Polyline.create/createPolygon/get/getPrimitivesBBox 任一不可用';
     return result;
@@ -789,11 +874,22 @@ async function createOutline(outline, oldOutline, capabilities) {
   let created;
   result.writeAttempted = true;
   try {
-    const polygon = eda.pcb_MathPolygon.createPolygon(polygonSource(outline));
+    const oldSource = polygonSource(outline);
+    result.source = oldSource;
+    result.apiPath = 'eda.pcb_MathPolygon.createPolygon(M/L/Z)->eda.pcb_PrimitivePolyline.create';
+    let polygon = eda.pcb_MathPolygon.createPolygon(oldSource);
+    if (!polygon && (outline.shape === 'rectangle' || outline.shape === 'rounded-rectangle')) {
+      const rSource = rectangleSource(outline);
+      result.source = rSource;
+      result.apiPath = 'eda.pcb_MathPolygon.createPolygon(R)->eda.pcb_PrimitivePolyline.create';
+      result.fallbackUsed = true;
+      polygon = eda.pcb_MathPolygon.createPolygon(rSource);
+    }
     if (!polygon) { result.error = 'createPolygon 返回 undefined'; return result; }
     created = await eda.pcb_PrimitivePolyline.create('', 11, polygon, num(A.lineWidthMil, 6), false);
     result.writePerformed = true; result.partialWrite = true;
     if (!created) { result.error = 'Polyline.create 返回 undefined'; return result; }
+    result.writeStatus = 'PASS';
     result.createdPrimitiveId = created.getState_PrimitiveId ? created.getState_PrimitiveId() : null;
     if (!result.createdPrimitiveId) { result.error = '创建结果缺少 primitiveId'; return result; }
     let read = created;
@@ -805,7 +901,9 @@ async function createOutline(outline, oldOutline, capabilities) {
     if (!read) { result.error = '创建后无法回读板框'; return result; }
     result.readback.layer = read.getState_Layer ? read.getState_Layer() : null;
     const poly = read.getState_Polygon ? read.getState_Polygon() : null;
-    result.readback.closed = poly && poly.getSource ? sourceClosed(poly.getSource()) : null;
+    const readSource = poly && poly.getSource ? poly.getSource() : null;
+    result.readback.closed = poly && poly.getSource ? sourceClosed(readSource) : null;
+    if ((result.readback.layer != null && result.readback.layer !== 11) || (result.readback.closed != null && result.readback.closed !== true) || sourceExplicitlyOpen(readSource)) result.readbackStatus = 'FAIL';
     const box = await eda.pcb_Primitive.getPrimitivesBBox([result.createdPrimitiveId]);
     result.readback.bbox = cleanBBox(box);
     const boxReadable = box && ['minX', 'minY', 'maxX', 'maxY'].every((key) => typeof box[key] === 'number' && Number.isFinite(box[key]));
@@ -814,9 +912,11 @@ async function createOutline(outline, oldOutline, capabilities) {
       Math.abs(box.minX - outline.bbox.minX), Math.abs(box.minY - outline.bbox.minY),
       Math.abs(box.maxX - outline.bbox.maxX), Math.abs(box.maxY - outline.bbox.maxY)), 6);
     if (result.readback.layer !== 11 || result.readback.closed !== true || result.readback.maxBBoxErrorMil > result.readback.toleranceMil) {
+      if (result.readback.maxBBoxErrorMil > result.readback.toleranceMil) result.readbackStatus = 'FAIL';
       result.error = '板框回读未通过：需要 11 层、闭合且 bbox 误差 <= ' + result.readback.toleranceMil + 'mil';
       return result;
     }
+    result.readbackStatus = 'PASS';
     if (oldOutline && oldOutline.primitiveIds.length) {
       const oldIds = oldOutline.primitiveIds.filter((id) => id !== result.createdPrimitiveId);
       const deleted = await deleteOldOutlines(oldIds, oldOutline.primitiveItems || []);
@@ -864,6 +964,7 @@ try {
   const data = {
     pcb: null, dryRun, confirmed, capabilities,
     oldOutline: null, newOutline: null, validation: null, readback: null,
+    outlineStages: { plan: 'UNMEASURED', write: dryRun || !A.outline ? 'NOT_REQUESTED' : 'UNMEASURED', readback: dryRun || !A.outline ? 'NOT_REQUESTED' : 'UNMEASURED' },
     mountingHoles: null, stackupCheck: null, rulePlan: null, drcWrite: null, keepoutPlan: null,
     manual: null, profile: { source: A.profile ? 'provided+code-fallback' : 'code-fallback', fallbacks: profileFallbacks },
     stackupFallbacks,
@@ -876,6 +977,7 @@ try {
   data.newOutline = publicOutline(outline);
   data.validation = outline ? outline.validation : null;
   data.manual = manualPlan(outline, null);
+  data.outlineStages.plan = 'PASS';
 
   const project = await waitProject(30000);
   if (outline && (!project || !capabilities.polylineCreate || !capabilities.polygonCreate || !capabilities.polylineGet || !capabilities.primitiveBBox || !capabilities.primitiveFind)) {
@@ -933,6 +1035,7 @@ try {
       delete data.drcWrite._nextConfiguration;
       data.drcWrite.status = 'PLANNED';
       data.drcWrite.readbackStatus = 'UNMEASURED';
+      data.drcWrite.stages = { plan: 'PASS', write: 'NOT_REQUESTED', readback: 'NOT_REQUESTED' };
       data.drcWrite.message = 'dryRun：plannedWrites/concreteChanges 仅报告将写什么，未调用 DRC 写 API；公式建议本身仍 UNMEASURED';
     }
   }
@@ -946,19 +1049,24 @@ try {
   if (dryRun) {
     data.verification.outline = outline ? 'PLANNED' : 'NOT_REQUESTED';
     data.verification.drcWrite = data.drcWrite ? 'PLANNED' : 'NOT_REQUESTED';
+    data.outlineStages = { plan: 'PASS', write: 'NOT_REQUESTED', readback: 'NOT_REQUESTED' };
     return ok(await snapshot(), data, '板框/叠层/禁布计划完成（dryRun=true，零写调用）');
   }
 
   if (outline) {
     const created = await createOutline(outline, data.oldOutline, capabilities);
     data.readback = created.readback;
-    data.outlineWrite = { attempted: created.writeAttempted, performed: created.writePerformed, partialWrite: created.partialWrite, createdPrimitiveId: created.createdPrimitiveId, deletedOldPrimitiveIds: created.deletedOldPrimitiveIds || [], failedOldPrimitiveIds: created.failedOldPrimitiveIds || [] };
+    data.outlineStages.write = created.writeStatus;
+    data.outlineStages.readback = created.readbackStatus;
+    data.outlineWrite = { attempted: created.writeAttempted, performed: created.writePerformed, partialWrite: created.partialWrite, createdPrimitiveId: created.createdPrimitiveId, deletedOldPrimitiveIds: created.deletedOldPrimitiveIds || [], failedOldPrimitiveIds: created.failedOldPrimitiveIds || [], source: created.source, apiPath: created.apiPath, fallbackUsed: created.fallbackUsed };
     if (created.error) {
       data.manual = manualPlan(outline, data.mountingHoles);
       data.verification.outline = 'UNMEASURED';
       if (created.partialWrite) data.partialFailures = ['outlineWrite'];
       if (created.partialWrite) data.manual.instructions = [created.createdPrimitiveId ? '本次已创建板框图元 ' + created.createdPrimitiveId + '，先检查画布并人工清理或继续，勿盲目重放。' : '创建调用已发起但 primitiveId 未回读，画布可能已有部分写入，必须先检查再重试。', '旧板框替换不完整时保留原图元；failedOldPrimitiveIds 列出未删除项，请在 GUI 核验并保存，不将本次记为 PASS。'].concat(data.manual.instructions);
-      return fail('API_UNAVAILABLE', '板框官方创建/替换/回读失败：' + created.error + '；不得视为成功，手工坐标见 data.manual，旧板框/当前状态 ' + (created.partialWrite ? 'PARTIAL_WRITE_UNMEASURED' : 'UNMEASURED'), await snapshot(), data);
+      const message = '板框官方创建/替换/回读失败：' + created.error + '；不得视为成功，手工坐标见 data.manual，旧板框/当前状态 ' + (created.partialWrite ? 'PARTIAL_WRITE_UNMEASURED' : 'UNMEASURED');
+      if (created.readbackStatus === 'FAIL' || (created.failedOldPrimitiveIds || []).length) return fail('API_UNAVAILABLE', message, await snapshot(), data);
+      return unknown('API_UNAVAILABLE', message + '；创建/回读结果未明确，禁止自动重试', await snapshot(), data);
     }
     if (A.save !== false) {
       if (!capabilities.documentSave) {
@@ -966,7 +1074,7 @@ try {
         data.manual.instructions = ['当前编辑器已创建板框并回读，勿重复手工创建。', '官方 pcb_Document.save 不可用，进程持久化未确认；在 GUI 检查并保存，随后回读确认。'].concat(data.manual.instructions);
         data.outlineWrite.partialWrite = true;
         data.partialFailures = ['outlineWrite'];
-        return fail('API_UNAVAILABLE', '板框已创建并回读，但 pcb_Document.save 不可用；持久化 UNMEASURED', await snapshot(), data);
+        return unknown('API_UNAVAILABLE', '板框已创建并回读，但 pcb_Document.save 不可用；持久化 UNMEASURED，禁止自动重试创建', await snapshot(), data);
       }
       let saved;
       try { saved = await eda.pcb_Document.save(); } catch (e) { saved = false; W.push('保存板框失败：' + msgOf(e)); }
@@ -977,7 +1085,7 @@ try {
         data.manual = manualPlan(outline, data.mountingHoles);
         data.manual.instructions = ['当前编辑器已创建板框并回读，勿重复手工创建。', '保存未明确成功；进程持久化 UNMEASURED，在 GUI 核验并保存，随后回读确认。'].concat(data.manual.instructions);
         data.partialFailures = ['outlineWrite'];
-        return fail('API_UNAVAILABLE', '板框已创建并回读，但保存未明确成功；持久化 UNMEASURED', await snapshot(), data);
+        return unknown('API_UNAVAILABLE', '板框已创建并回读，但保存未明确成功；持久化 UNMEASURED，禁止自动重试创建', await snapshot(), data);
       }
     } else {
       data.outlineWrite.saved = null;
@@ -992,10 +1100,18 @@ try {
     const drcReadbackOk = data.drcWrite.writePerformed === true
       && data.drcWrite.readbackStatus === 'MOCK_READBACK_MEASURED'
       && (!data.drcWrite.readbackErrors || data.drcWrite.readbackErrors.length === 0);
-    if (data.drcWrite.writeAttempted === true && !drcReadbackOk) {
+    // v5.8 8.5 返工：显式请求 DRC 写（stackup+confirmed+dryRun:false）且读写能力齐备，
+    // 但当前配置无已核实字段路径时零 overwrite 且明确失败，不报 ok:true 假成功。
+    // 能力缺失（入口不存在）仍按旧语义 UNMEASURED 不阻塞板框（v5.7 #18）。
+    if (!drcReadbackOk && capabilities.drcRead && capabilities.drcWrite
+      && (data.drcWrite.writeAttempted === true || !(data.drcWrite.concreteChanges || []).length)) {
       data.partialFailures = ['drcWrite'];
       return fail('DRC_WRITE_UNCONFIRMED', 'DRC 写入已尝试但未确认（返回 false/异常/回读不一致）；rulePlan 仅供人工填写。若板框已完成，见 outlineWrite/readback，勿盲目重放', await snapshot(), data);
     }
+  }
+  const expectedIdle = outline ? 'PASS' : 'NOT_REQUESTED';
+  if (data.outlineStages.plan !== 'PASS' || data.outlineStages.write !== expectedIdle || data.outlineStages.readback !== expectedIdle) {
+    return unknown('OUTLINE_UNCONFIRMED', '板框 plan/write/readback 三档未全部符合，禁止把本次调用视为成功或自动重试', await snapshot(), data);
   }
   return ok(await snapshot(), data, '板框设置执行完成；请逐项读取 verification/applicationStatus，禁布与安装孔仍 only-plan');
 } catch (e) {

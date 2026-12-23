@@ -12,7 +12,7 @@
 //   - short：不同网络的走线/过孔在几何上相交；
 //   - overlap / bounds：器件包围盒重叠/越出板框。
 // 几何数据来自 pcb_PrimitiveLine.getAll（可靠）、pcb_PrimitivePolyline.getAll（IPCB_Polygon，坐标按包围盒校准）、
-// pcb_PrimitiveVia.getAll、pcb_PrimitiveComponent.getAll + getAllPinsByPrimitiveId + getState_Pad().bbox。
+// pcb_PrimitiveVia.getAll、pcb_PrimitiveComponent.getAll + getAllPinsByPrimitiveId + padGeometry(scripts/lib/pad_geometry.js)。
 // 注意：这是启发式体检，不能替代官方 DRC（run_drc）。
 const TOOL = 'pcb_review';
 const A = (typeof __CLI__ === 'object' && __CLI__ && __CLI__.args) || {};
@@ -26,15 +26,91 @@ const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
 const round = (v, p) => Math.round(v * 10 ** (p || 2)) / 10 ** (p || 2);
 const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
 const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
+const { padGeometry } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
+  if (typeof require === 'function') return require('../lib/pad_geometry.js');
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/pad_geometry.js', 'lib/pad_geometry.js', '../lib/pad_geometry.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/pad_geometry.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/pad_geometry.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'PAD_GEOMETRY_MODULE_UNAVAILABLE' });
+})();
+const { hashSource, makeEvidence, snapshotEvidence } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_EVIDENCE_STATUS__) return globalThis.__LCEDA_EVIDENCE_STATUS__;
+  if (typeof require === 'function') return require('../lib/evidence_status.js');
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/evidence_status.js', 'lib/evidence_status.js', '../lib/evidence_status.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/evidence_status.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/evidence_status.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'EVIDENCE_STATUS_MODULE_UNAVAILABLE' });
+})();
+
+// v5.8 第10段：新增 5 类检查（39-43）走共享 lib，旧 38 项判定不在此改动。
+const { runReviewChecksV58 } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_REVIEW_CHECKS_V58__) return globalThis.__LCEDA_REVIEW_CHECKS_V58__;
+  if (typeof require === 'function') { try { return require('../lib/review_checks_v58.js'); } catch (e) { /* 继续走宿主搜索 */ } }
+  if (typeof process === 'object' && process && typeof process.getBuiltinModule === 'function') {
+    const mod = process.getBuiltinModule('module'); const fs = process.getBuiltinModule('fs'); const path = process.getBuiltinModule('path');
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const seed of seeds) {
+        let dir = seed;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/review_checks_v58.js', 'lib/review_checks_v58.js', '../lib/review_checks_v58.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir); if (parent === dir) break; dir = parent;
+        }
+      }
+    }
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/review_checks_v58.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'REVIEW_CHECKS_V58_MODULE_UNAVAILABLE' });
+})();
 
 const DEFAULTS = {
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^SGND$', '^VSS', '^0V$'],
     power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
-    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT\\d*$', '^BST\\d*$'],
+    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
-    highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^HSE', '^LSE', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', 'MISO$', '^MOSI', 'MOSI$', '^SCK', 'SCK$', '^SCLK', 'SCLK$', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^SWDIO', 'SWDIO$', '^SWCLK', 'SWCLK$', '^JTAG', '^CAN_?[HL]$', '^RS485'],
+    lowSpeed: ['^SWD', 'SWDIO$', 'SWCLK$', '^JTAG', '^(JTAG_?|J)?(TCK|TMS|TDI|TDO|N?TRST)$'],
+    highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^HSE', '^LSE', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', 'MISO$', '^MOSI', 'MOSI$', '^SCK', 'SCK$', '^SCLK', 'SCLK$', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^CAN_?[HL]$', '^RS485'],
     diffPairs: [['USB_DP', 'USB_DM']],
     analogGround: ['^AGND', '^GNDA', '^ANALOG_?GND', '^GND_?ANALOG'],
     digitalGround: ['^DGND', '^GNDD', '^DIGITAL_?GND', '^GND_?DIG'],
@@ -55,9 +131,9 @@ const DEFAULTS = {
   },
   board: { baseCopperOz: 1 },
   review: {
-    checks: ['acuteAngle', 'rightAngle', 'traceWidth', 'traceClearance', 'ratline', 'decoupling', 'crystal', 'keepout', 'antenna', 'highSpeed', 'diffPair', 'returnVia', 'pour', 'stitching', 'viaOnPad', 'viaSize', 'annularRing', 'copperEdge', 'overlap', 'short', 'bounds', 'spaceUtilization', 'placementAlignment', 'gndPadAccess', 'silkscreen', 'viaBudget', 'groundSlot', 'padExit', 'routeNeatness', 'crosstalk3W', 'analogGround', 'busLength', 'diffPairHighSpeed', 'clockNet', 'capBody', 'parallelSpacing', 'weakJunction', 'danglingStub'],
+    checks: ['acuteAngle', 'rightAngle', 'traceWidth', 'traceClearance', 'ratline', 'decoupling', 'crystal', 'keepout', 'antenna', 'highSpeed', 'diffPair', 'returnVia', 'pour', 'stitching', 'viaOnPad', 'viaSize', 'annularRing', 'copperEdge', 'overlap', 'short', 'bounds', 'spaceUtilization', 'placementAlignment', 'gndPadAccess', 'silkscreen', 'viaBudget', 'groundSlot', 'padExit', 'routeNeatness', 'crosstalk3W', 'analogGround', 'busLength', 'diffPairHighSpeed', 'clockNet', 'capBody', 'parallelSpacing', 'weakJunction', 'danglingStub', 'splitPlaneCrossing', 'acidTrap', 'creepageClearance', 'thermalViaDensity', 'impedanceDiscontinuity'],
     failOn: ['acuteAngle', 'ratline', 'short', 'traceWidth', 'keepout', 'annularRing'],
-    maxFindings: 80, minViaHoleMil: 6, minViaDiameterMil: 12, minAnnularRingMil: 4,
+    maxFindings: 0, minViaHoleMil: 6, minViaDiameterMil: 12, minAnnularRingMil: 4,
     minTraceWidth1ozMil: 4, minTraceWidth2ozMil: 6.3, minClearance1ozMil: 4, minClearance2ozMil: 6.3,
     traceEdgeClearanceMil: 12, allowConnectorOverhangMil: 200,
     highSpeedMaxVias: 2, returnViaMaxDistMil: 80, diffPairMaxSkewMil: 50,
@@ -71,6 +147,12 @@ const DEFAULTS = {
     highSpeedBusMaxDeltaMil: 200, highSpeedDiffPairMaxSkewMil: 20, highSpeedViaLengthMil: 20,
     highSpeedClockMaxLengthMil: 4000, highSpeedClockMaxVias: 2, highSpeedClockSpacingFactor: 3,
     parallelSpacingFactor: 3, parallelSpacingMinMil: 80,
+    // v5.8 8.5 返工：阶段阈值预设开箱可用（profile.review.stages 可逐项覆盖）；
+    // prototype 放宽密度/对齐等启发式阈值，signoff 收紧环宽/对齐；failOn 两档均不放宽。
+    stages: {
+      prototype: { minAnnularRingMil: 4, minBoardDensityRatio: 0.1, maxBoardDensityRatio: 0.65, minPassiveAlignmentRatio: 0.4, diffPairMaxSkewMil: 50, highSpeedDiffPairMaxSkewMil: 20 },
+      signoff: { minAnnularRingMil: 5, minBoardDensityRatio: 0.16, maxBoardDensityRatio: 0.56, minPassiveAlignmentRatio: 0.6, diffPairMaxSkewMil: 30, highSpeedDiffPairMaxSkewMil: 20, silkMinFontSizeMil: 32 },
+    },
   },
 };
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
@@ -85,21 +167,47 @@ function deepMerge(base, over) {
   return out;
 }
 const P = deepMerge(DEFAULTS, A.profile || {});
-const NP = P.netPatterns || {}, RV = P.review || {}, PL = P.placement || {}, RT = P.routing || {}, PO = P.pour || {}, KO = (P.pour && P.pour.keepout) || {}, WIDTH = P.widthMil || {}, VIA = P.via || {};
+const requestedStage = A.stage != null ? A.stage : A.projectStage;
+const baseReview = P.review || {};
+const stageOverrides = requestedStage != null && isObj(baseReview.stages) && isObj(baseReview.stages[requestedStage]) ? baseReview.stages[requestedStage] : {};
+const RV = requestedStage != null ? deepMerge(baseReview, stageOverrides) : baseReview;
+const NP = P.netPatterns || {}, PL = P.placement || {}, RT = P.routing || {}, PO = P.pour || {}, KO = (P.pour && P.pour.keepout) || {}, WIDTH = P.widthMil || {}, VIA = P.via || {};
+const evidenceReasons = [];
+const evidenceMissing = [];
+let sourcePartial = false;
+function markPartial(reason, missing) {
+  sourcePartial = true;
+  if (reason && !evidenceReasons.includes(reason)) evidenceReasons.push(reason);
+  for (const item of (Array.isArray(missing) ? missing : [missing])) {
+    if (item && !evidenceMissing.includes(item)) evidenceMissing.push(item);
+  }
+}
 const matchers = (list) => (Array.isArray(list) ? list : []).map((p) => (p instanceof RegExp ? p : new RegExp(String(p))));
 const matchAny = (list, s) => matchers(list).some((r) => r.test(s || ''));
-function classifyNet(n) {
-  if (!n) return 'signal';
-  if (matchAny(NP.ground, n)) return 'ground';
-  if (matchAny(NP.switching, n)) return 'switching';
-  if (matchAny(NP.highCurrent, n)) return 'highCurrent';
-  if (matchAny(NP.power, n)) return 'power';
-  if (matchAny(NP.analogSensitive, n)) return 'analogSensitive';
-  if (matchAny(NP.highSpeed, n)) return 'highSpeed';
-  return 'signal';
+function classifyNetDetailed(n, argsNetClass, profileNetClass) {
+  const net = String(n || '');
+  for (const [source, map] of [['args.netClass', argsNetClass], ['profile.netClass', profileNetClass]]) {
+    if (!isObj(map)) continue;
+    const entries = [];
+    for (const [key, value] of Object.entries(map)) {
+      if (Array.isArray(value)) for (const token of value) entries.push({ token: String(token), cls: key });
+      else if (typeof value === 'string' && value) entries.push({ token: key, cls: value });
+    }
+    const exact = entries.find((e) => e.token === net);
+    if (exact) return { class: exact.cls, classSource: source, classOverride: { source, match: exact.token, matchType: 'exact' } };
+    for (const e of entries) {
+      try { if (new RegExp(e.token).test(net)) return { class: e.cls, classSource: source, classOverride: { source, match: e.token, matchType: 'regex' } }; } catch (err) { /* ignore invalid override regex */ }
+    }
+  }
+  if (!net) return { class: 'signal', classSource: 'default' };
+  for (const cls of ['ground', 'switching', 'highCurrent', 'power', 'analogSensitive', 'lowSpeed', 'highSpeed']) {
+    if (matchAny(NP[cls], net)) return { class: cls, classSource: 'netPatterns' };
+  }
+  return { class: 'signal', classSource: 'default' };
 }
-const targetWidth = (cls) => num(WIDTH[cls], num(WIDTH.signal, 6));
-const viaClass = (cls) => (cls === 'ground' ? 'power' : (cls === 'highSpeed' || cls === 'analogSensitive') ? 'signal' : cls);
+function classifyNet(n) { return classifyNetDetailed(n, A.netClass, A.profile && A.profile.netClass).class; }
+const targetWidth = (cls) => cls === 'lowSpeed' ? num(WIDTH.signal, 6) : num(WIDTH[cls], num(WIDTH.signal, 6));
+const viaClass = (cls) => (cls === 'ground' ? 'power' : (cls === 'lowSpeed' || cls === 'highSpeed' || cls === 'analogSensitive') ? 'signal' : cls);
 const targetVia = (cls) => VIA[viaClass(cls)] || VIA.signal || { hole: 12, diameter: 20 };
 const LAYER_IDS = { top: 1, bottom: 2 };
 for (let i = 1; i <= 30; i += 1) LAYER_IDS['inner' + i] = 14 + i;
@@ -325,6 +433,14 @@ function normalizeDiffPairs(raw) {
 }
 
 try {
+  if (requestedStage != null) {
+    const supported = requestedStage === 'prototype' || requestedStage === 'signoff';
+    const configured = isObj(baseReview.stages) && Object.prototype.hasOwnProperty.call(baseReview.stages, requestedStage) && isObj(baseReview.stages[requestedStage]);
+    if (!supported || !configured) {
+      const reason = '未知或未配置的审板阶段：' + String(requestedStage) + '；仅接受 prototype/signoff（内置预设或 profile.review.stages 覆盖，见 references/tools-reference.md）';
+      return fail('UNKNOWN_REVIEW_STAGE', reason, null, { stage: requestedStage, thresholds: { stage: requestedStage, status: 'UNMEASURED', overrides: {} }, evidence: makeEvidence({ detail: 'not_in_source', reason, missing: ['review.stages.' + String(requestedStage)] }) });
+    }
+  }
   const project = await waitProject(30000);
   if (!project) return fail('NO_PROJECT', '当前没有打开的工程（open --path 后需等工程加载完成，可直接重试一次）', null);
   const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
@@ -337,18 +453,17 @@ try {
 
   const checks = Array.isArray(A.checks) ? A.checks : (Array.isArray(RV.checks) ? RV.checks : DEFAULTS.review.checks);
   const enabled = (name) => checks.includes(name);
-  const maxTotal = Math.max(1, num(RV.maxFindings, 60));
-  const perCat = Math.max(5, Math.ceil(maxTotal / 4));
+  const configuredMax = num(A.maxFindings, num(RV.maxFindings, 0));
+  const maxTotal = configuredMax > 0 ? Math.floor(configuredMax) : 0;
   const findings = [];
   const catCounts = {};
-  const catStored = {};
   const errorCats = new Set();
   function addFinding(f) {
     const cat = f.category;
     catCounts[cat] = (catCounts[cat] || 0) + 1;
     if (f.severity === 'error') errorCats.add(cat);
-    catStored[cat] = catStored[cat] || 0;
-    if (catStored[cat] < perCat && findings.length < maxTotal) { findings.push(f); catStored[cat] += 1; }
+    if (cat === 'checkError') markPartial('部分检查执行失败', 'checks.' + String(f.check || 'unknown'));
+    if (!maxTotal || findings.length < maxTotal) findings.push(f);
   }
   function tryCheck(name, fn) {
     if (!enabled(name)) return;
@@ -372,30 +487,19 @@ try {
       comps.push(rec);
       const padsRaw = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(() => [])) || [];
       rec.padCount = padsRaw.length;
+      let unreadableCompPads = 0;
       for (const p of padsRaw) {
         const net = (() => { try { return p.getState_Net() || ''; } catch (e) { return ''; } })();
-        const x = num(p.getState_X(), 0), y = num(p.getState_Y(), 0);
-        let padBox = null, layerIds = [];
-        try {
-          const g = p.getState_Pad();
-          if (g) {
-            // getState_Pad() 的几何可能使用器件局部坐标；用焊盘绝对坐标校准一次。
-            if (g.bbox && typeof g.bbox.minX === 'number') {
-              const bcx = (g.bbox.minX + g.bbox.maxX) / 2, bcy = (g.bbox.minY + g.bbox.maxY) / 2;
-              let dx = 0, dy = 0;
-              if (Math.abs(bcx - x) > 1 || Math.abs(bcy - y) > 1) {
-                if (typeof g.x === 'number' && typeof g.y === 'number') { dx = x - g.x; dy = y - g.y; }
-                else { dx = x - bcx; dy = y - bcy; }
-              }
-              padBox = { minX: g.bbox.minX + dx, minY: g.bbox.minY + dy, maxX: g.bbox.maxX + dx, maxY: g.bbox.maxY + dy };
-            } else if (typeof g.width === 'number' && typeof g.height === 'number') {
-              padBox = { minX: x - g.width / 2, minY: y - g.height / 2, maxX: x + g.width / 2, maxY: y + g.height / 2 };
-            }
-            if (Array.isArray(g.layerIds)) layerIds = g.layerIds;
-            else if (Array.isArray(g.layers)) layerIds = g.layers;
-          }
-        } catch (e) { /* 焊盘几何不可用时，viaOnPad 会跳过该焊盘 */ }
+        const pg = padGeometry(p, { fallbackLayer: layer });
+        const x = pg.x != null ? pg.x : num(p.getState_X && p.getState_X(), 0);
+        const y = pg.y != null ? pg.y : num(p.getState_Y && p.getState_Y(), 0);
+        const padBox = pg.valid ? pg.bbox : null;
+        const layerIds = Array.isArray(pg.layerIds) ? pg.layerIds : [];
+        if (!pg.valid) unreadableCompPads += 1;
         pads.push({ comp: designator, compIndex: comps.length - 1, padNumber: (() => { try { return String(p.getState_PadNumber()); } catch (e) { return ''; } })(), net, x, y, box: padBox, layerIds });
+      }
+      if (unreadableCompPads > 0) {
+        W.push('器件 ' + designator + ' 有 ' + unreadableCompPads + '/' + padsRaw.length + ' 个焊盘几何读不到真实尺寸，未使用默认尺寸替代');
       }
     } catch (e) { W.push('读取器件失败：' + msgOf(e)); }
   }
@@ -521,9 +625,11 @@ try {
           if (Math.hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y) < 1e-6) continue;
           segs.push({ net, layer, x1: pts[i].x, y1: pts[i].y, x2: pts[i + 1].x, y2: pts[i + 1].y, width, pid, kind: 'arc' });
         }
-      } catch (e) { /* 单条圆弧读取失败时跳过 */ }
+      } catch (e) { markPartial('部分圆弧几何不可读', 'arc-geometry'); }
     }
-  } catch (e) { /* arc API 可能不可用 */ }
+  } catch (e) {
+    if (eda.pcb_PrimitiveArc && typeof eda.pcb_PrimitiveArc.getAll === 'function') markPartial('圆弧数据读取失败', 'arc-geometry');
+  }
 
   // ---------- 预计算：每网络走线长度 / 过孔点 ----------
   const viaPts = [];
@@ -534,7 +640,7 @@ try {
       const rec = { net, x: num(v.getState_X(), 0), y: num(v.getState_Y(), 0), pid: v.getState_PrimitiveId() };
       viaPts.push(rec);
       if (net) viaCountByNet.set(net, (viaCountByNet.get(net) || 0) + 1);
-    } catch (e) { /* 忽略单条读取失败 */ }
+    } catch (e) { markPartial('部分过孔几何不可读', 'via-geometry'); }
   }
   const lengthByNet = new Map();
   for (const s of segs) {
@@ -640,7 +746,7 @@ try {
           const allValidNeck = !belowFab && (cls === 'power' || cls === 'ground')
             && narrowList.length > 0
             && narrowList.every((s) => isFinePitchNeckDown(net, s, target));
-          const sev = belowFab ? 'error' : (allValidNeck ? 'warning' : (cls !== 'signal' ? 'error' : 'warning'));
+          const sev = belowFab ? 'error' : (allValidNeck ? 'warning' : (cls !== 'signal' && cls !== 'lowSpeed' ? 'error' : 'warning'));
           const finding = {
             category: 'traceWidth', severity: sev,
             net, netClass: cls, minWidthMil: round(info.minWidth), targetWidthMil: round(target), fabMinWidthMil: fabMinWidth, outerOz, segmentCount: info.count,
@@ -1359,7 +1465,7 @@ try {
           if (pClr != null && pClr < fabMinClear - 0.05 && enabled('traceClearance')) {
             addFinding({ category: 'traceClearance', severity: 'warning', subType: 'pour-clearance-rule', net: pNet, layer: pLayer, clearanceMil: round(pClr, 2), minClearanceMil: fabMinClear, message: '层 ' + pLayer + ' 铺铜 ' + (pNet || '(no-net)') + ' 的安全间距设置 ' + round(pClr, 2) + 'mil < ' + fabMinClear + 'mil 工艺下限' });
           }
-        } catch (e) { /* ignore single pour */ }
+        } catch (e) { markPartial('部分铺铜规则数据不可读', 'pour-geometry'); }
       }
       // 若画布返回实际已铺铜多边形（pcb_PrimitivePoured），检查异网焊盘中心是否误落入实心铜内（无退让短路）
       try {
@@ -1392,7 +1498,9 @@ try {
             }
           }
         }
-      } catch (e) { /* pcb_PrimitivePoured 可选 */ }
+      } catch (e) {
+        if (eda.pcb_PrimitivePoured && typeof eda.pcb_PrimitivePoured.getAll === 'function') markPartial('已铺铜区几何读取失败', 'poured-geometry');
+      }
     }
   } catch (e) { addFinding({ category: 'checkError', severity: 'error', check: 'short', message: '短路检查失败：' + msgOf(e) }); }
 
@@ -1422,9 +1530,9 @@ try {
         if (vc > xtalMax) addFinding({ category: 'viaBudget', severity: 'warning', subType: 'crystalVia', net: xn, vias: vc, maxVias: xtalMax, message: '晶振时钟网络 ' + xn + ' 使用了 ' + vc + ' 个过孔（要求 0 过孔顶层最短直连）' });
       }
       const routedSigNets = new Set();
-      for (const s of segs) { const cls = classifyNet(s.net); if (cls === 'signal' || cls === 'highSpeed' || cls === 'analogSensitive') routedSigNets.add(s.net); }
+      for (const s of segs) { const cls = classifyNet(s.net); if (cls === 'signal' || cls === 'lowSpeed' || cls === 'highSpeed' || cls === 'analogSensitive') routedSigNets.add(s.net); }
       for (const [net, vc] of viaCountByNet.entries()) {
-        if (crystalNets.has(net) || classifyNet(net) !== 'signal') continue;
+        if (crystalNets.has(net) || (classifyNet(net) !== 'signal' && classifyNet(net) !== 'lowSpeed')) continue;
         if (vc > sigMax) addFinding({ category: 'viaBudget', severity: 'warning', subType: 'netViaExcess', net, vias: vc, maxVias: sigMax, message: '普通信号网络 ' + net + ' 使用了 ' + vc + ' 个过孔 > 单网预算 ' + sigMax + '，频繁换层会切碎底层地铜并降低可读性' });
       }
       if (routedSigNets.size >= 4 && sigVias.length / routedSigNets.size > num(RV.maxAvgViasPerSignalNet, 1.5)) {
@@ -1592,7 +1700,7 @@ try {
   try {
     if (enabled('parallelSpacing')) {
       const factor = num(RV.parallelSpacingFactor, 3), minPar = num(RV.parallelSpacingMinMil, 80);
-      const sigSegs = segs.filter((s) => classifyNet(s.net) === 'signal' && num(s.width, 0) > 0);
+      const sigSegs = segs.filter((s) => (classifyNet(s.net) === 'signal' || classifyNet(s.net) === 'lowSpeed') && num(s.width, 0) > 0);
       const flaggedPairs = new Set();
       for (const a of sigSegs) {
         const lx = a.x2 - a.x1, ly = a.y2 - a.y1, lenA = Math.hypot(lx, ly);
@@ -1629,8 +1737,16 @@ try {
   // 只有在显式传 A.highSpeed（busGroups / diffPairs / clockNets）且 checks 含新类别时才跑：
   // 旧调用（不传 highSpeed）行为完全不变。
   let highSpeedMetrics = null;
+  let highSpeedEvidence = null;
   try {
     const __hsCfg = (A.highSpeed && typeof A.highSpeed === 'object') ? A.highSpeed : (RV.highSpeed && typeof RV.highSpeed === 'object' ? RV.highSpeed : null);
+    const __hsMissing = [];
+    if (enabled('busLength') && (!__hsCfg || __hsCfg.busGroups == null)) __hsMissing.push('highSpeed.busGroups');
+    if (enabled('diffPairHighSpeed') && (!__hsCfg || __hsCfg.diffPairs == null)) __hsMissing.push('highSpeed.diffPairs');
+    if (enabled('clockNet') && (!__hsCfg || (__hsCfg.clockNets == null && __hsCfg.clocks == null))) __hsMissing.push('highSpeed.clockNets');
+    if (__hsMissing.length) {
+      highSpeedEvidence = makeEvidence({ detail: 'not_in_source', reason: '高速总线检查所需配置未提供，不能把未执行项视为通过', missing: __hsMissing });
+    }
     if (__hsCfg && (enabled('busLength') || enabled('diffPairHighSpeed') || enabled('clockNet'))) {
       const __HS = (function () {
 // lceda-pro skill / highspeed_check.js (v3.7) — 高速总线离线检查（纯函数，不依赖画布）
@@ -2084,9 +2200,7 @@ function runHighSpeedChecks(data) {
               const mx = (a.x1 + a.x2 + b.x1 + b.x2) / 4, my = (a.y1 + a.y2 + b.y1 + b.y2) / 4;
               if (hasLocalBridge(i, 'line', j, a.layer, mx, my)) continue;
               weakCount += 1;
-              if (weakCount <= 30) {
-                addFinding({ category: 'weakJunction', severity: 'warning', subType: 'line-line', net, layer: a.layer, centerlineDistMil: round(d, 2), copperGapMil: round(gap, 2), primitives: [a.pid, b.pid], message: '同网 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 与 ' + b.pid + ' 中心线未对齐（距 ' + round(d, 2) + 'mil，铜隙 ' + round(gap, 2) + 'mil），仅边缘擦边存在细颈弱接头风险' });
-              }
+              addFinding({ category: 'weakJunction', severity: 'warning', subType: 'line-line', net, layer: a.layer, centerlineDistMil: round(d, 2), copperGapMil: round(gap, 2), primitives: [a.pid, b.pid], message: '同网 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 与 ' + b.pid + ' 中心线未对齐（距 ' + round(d, 2) + 'mil，铜隙 ' + round(gap, 2) + 'mil），仅边缘擦边存在细颈弱接头风险' });
             }
             // 线×焊盘
             for (let j = 0; j < nPads.length; j += 1) {
@@ -2096,9 +2210,7 @@ function runHighSpeedChecks(data) {
               if (gap > nearGapMil) continue;
               if (hasLocalBridge(i, 'pad', j, a.layer, p.x, p.y)) continue;
               weakCount += 1;
-              if (weakCount <= 30) {
-                addFinding({ category: 'weakJunction', severity: 'warning', subType: 'line-pad', net, layer: a.layer, pad: p.comp + '.' + p.padNumber, copperGapMil: round(gap, 2), primitives: [a.pid], message: '同网 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 仅擦边接触焊盘 ' + p.comp + '.' + p.padNumber + '，未充分落入焊盘有效区' });
-              }
+              addFinding({ category: 'weakJunction', severity: 'warning', subType: 'line-pad', net, layer: a.layer, pad: p.comp + '.' + p.padNumber, copperGapMil: round(gap, 2), primitives: [a.pid], message: '同网 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 仅擦边接触焊盘 ' + p.comp + '.' + p.padNumber + '，未充分落入焊盘有效区' });
             }
             // 线×过孔
             for (let j = 0; j < nVias.length; j += 1) {
@@ -2109,9 +2221,7 @@ function runHighSpeedChecks(data) {
               if (gap > nearGapMil) continue;
               if (hasLocalBridge(i, 'via', j, a.layer, v.x, v.y)) continue;
               weakCount += 1;
-              if (weakCount <= 30) {
-                addFinding({ category: 'weakJunction', severity: 'warning', subType: 'line-via', net, layer: a.layer, viaId: v.pid, copperGapMil: round(gap, 2), primitives: [a.pid, v.pid], message: '同网 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 仅擦边接触过孔 ' + v.pid + '，未对齐过孔中心' });
-              }
+              addFinding({ category: 'weakJunction', severity: 'warning', subType: 'line-via', net, layer: a.layer, viaId: v.pid, copperGapMil: round(gap, 2), primitives: [a.pid, v.pid], message: '同网 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 仅擦边接触过孔 ' + v.pid + '，未对齐过孔中心' });
             }
           }
         }
@@ -2138,9 +2248,7 @@ function runHighSpeedChecks(data) {
               const d2 = Math.min(Math.hypot(a.x2 - b.x1, a.y2 - b.y1), Math.hypot(a.x2 - b.x2, a.y2 - b.y2));
               if (d1 <= stubTolMil && d2 <= stubTolMil) {
                 dupCount += 1;
-                if (dupCount <= 20) {
-                  addFinding({ category: 'danglingStub', severity: 'warning', subType: 'duplicateOverlap', net, layer: a.layer, primitives: [a.pid, b.pid], message: '同网 ' + net + '（层 ' + a.layer + '）存在完全重合的重复走线段 ' + a.pid + ' / ' + b.pid });
-                }
+                addFinding({ category: 'danglingStub', severity: 'warning', subType: 'duplicateOverlap', net, layer: a.layer, primitives: [a.pid, b.pid], message: '同网 ' + net + '（层 ' + a.layer + '）存在完全重合的重复走线段 ' + a.pid + ' / ' + b.pid });
               }
             }
             // 悬空端点（排除 GND 铺铜回流短枝以外的非端子叶端）
@@ -2154,9 +2262,7 @@ function runHighSpeedChecks(data) {
               }
               if (!touched) {
                 stubCount += 1;
-                if (stubCount <= 30) {
-                  addFinding({ category: 'danglingStub', severity: 'warning', subType: 'danglingEnd', net, layer: a.layer, end: endName, point: { x: round(px, 1), y: round(py, 1) }, primitiveId: a.pid, message: '网络 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 的 ' + endName + ' 端 (' + round(px, 1) + ',' + round(py, 1) + 'mil) 为悬空残尾（未接焊盘/过孔/干线；若是刻意接地铜回流端或测试枝请核实保留）' });
-                }
+                addFinding({ category: 'danglingStub', severity: 'warning', subType: 'danglingEnd', net, layer: a.layer, end: endName, point: { x: round(px, 1), y: round(py, 1) }, primitiveId: a.pid, message: '网络 ' + net + '（层 ' + a.layer + '）走线 ' + a.pid + ' 的 ' + endName + ' 端 (' + round(px, 1) + ',' + round(py, 1) + 'mil) 为悬空残尾（未接焊盘/过孔/干线；若是刻意接地铜回流端或测试枝请核实保留）' });
               }
             }
           }
@@ -2166,15 +2272,72 @@ function runHighSpeedChecks(data) {
     }
   } catch (e) { addFinding({ category: 'checkError', severity: 'error', check: 'weakJunction/danglingStub', message: '同网接头/残尾检查失败：' + msgOf(e) }); }
 
+
+  // ---------- v5.8 第10段新增 #39-43（lib 纯函数，旧 38 项不回归） ----------
+  // 数据缺失类 UNMEASURED（无平面分割/电压/散热数据）不进 findings、不改变 passed，
+  // 单独列入 data.reviewChecksV58.unmeasured；真实检出才进 findings。
+  let reviewChecksV58 = null;
+  try {
+    const v58 = runReviewChecksV58({
+      segments: segs, vias: viaInfo, pads, components: comps,
+      planeSplits: A.planeSplits || RV.planeSplits || [],
+      netVoltages: A.netVoltages || RV.netVoltages || null,
+      referenceLayers: A.referenceLayers || RV.referenceLayers || null,
+      antipads: A.antipads || RV.antipads || [],
+    }, { enabled: checks, classify: classifyNet });
+    const unmeasured = [];
+    for (const f of v58.findings) {
+      if (f.evidence === 'UNMEASURED' && /^(no-split-data|voltage-missing|no-thermal-data)$/.test(f.subType || '')) unmeasured.push(f);
+      else addFinding(f);
+    }
+    reviewChecksV58 = { checkCount: 43, byCheck: v58.byCheck, unmeasured };
+  } catch (e) { addFinding({ category: 'checkError', severity: 'error', check: 'reviewChecksV58', message: 'v5.8 新增检查执行失败：' + msgOf(e) }); }
+
   // ---------- 汇总 ----------
   const failOn = Array.isArray(RV.failOn) ? RV.failOn : DEFAULTS.review.failOn;
   const failedCats = Object.keys(catCounts).filter((c) => (failOn.includes(c) && catCounts[c] > 0) || errorCats.has(c));
   const passed = failedCats.length === 0 && findings.every((f) => f.category !== 'checkError');
   const total = Object.values(catCounts).reduce((a, b) => a + b, 0);
-  const summary = { totalFindings: total, byCategory: catCounts, storedFindings: findings.length, failedCategories: failedCats, errorCategories: Array.from(errorCats), failOn };
+  const droppedFindings = Math.max(0, total - findings.length);
+  const truncated = droppedFindings > 0;
+  if (maxTotal > 0) markPartial(truncated ? '用户显式 maxFindings 限额导致 findings 输出不完整' : '用户显式设置 maxFindings 上限，证据完整性受参数约束', truncated ? 'findings.dropped' : 'findings.maxFindings');
+  if (W.length) markPartial('部分几何或源数据不可读', 'source-data');
+  if (skipped.polysComplex > 0 || skipped.polysNoCal > 0) markPartial('部分折线几何未纳入检查', 'polyline-geometry');
+  const summary = { totalFindings: total, byCategory: catCounts, storedFindings: findings.length, droppedFindings, truncated, findingsComplete: !truncated, failedCategories: failedCats, errorCategories: Array.from(errorCats), failOn };
+  const pourSource = [];
+  for (const pour of pours) {
+    try { pourSource.push({ net: pour.getState_Net() || '', layer: num(pour.getState_Layer(), 0) }); }
+    catch (e) { markPartial('部分铺铜数据不可读', 'pour-geometry'); }
+  }
+  const snapshotSource = {
+    pcbUuid,
+    components: comps,
+    pads,
+    boardBox,
+    activeCopper,
+    outerOz,
+    nets: allNets,
+    pours: pourSource,
+    vias: viaInfo,
+    segments: segs,
+    ratlines: { total: rats.total, length: rats.length, byNet: Array.from(rats.byNet.entries()) },
+    skippedPolylines: skipped,
+  };
+  const snapshotHash = hashSource(snapshotSource);
+  const stale = !!(A.expectedSnapshotHash && A.expectedSnapshotHash !== snapshotHash);
+  const evidenceDetail = stale ? 'stale' : (sourcePartial ? 'partial' : (highSpeedEvidence ? 'not_in_source' : null));
+  if (stale && !evidenceMissing.includes('current-snapshot-match')) evidenceMissing.push('current-snapshot-match');
+  if (highSpeedEvidence) {
+    for (const item of highSpeedEvidence.missing) if (!evidenceMissing.includes(item)) evidenceMissing.push(item);
+  }
+  const evidenceReason = stale ? '预期快照哈希与当前真实读取数据不一致，禁止沿用旧证据'
+    : (evidenceReasons.length ? evidenceReasons.join('；') : (highSpeedEvidence ? highSpeedEvidence.reason : null));
   const data = {
     pcb: { board: board.name, uuid: pcbUuid },
     passed, summary, findings, layoutMetrics, routingMetrics,
+    snapshotHash,
+    evidence: snapshotEvidence({ expectedHash: A.expectedSnapshotHash, actualHash: snapshotHash, detail: evidenceDetail, complete: !sourcePartial, sourcePresent: !highSpeedEvidence, measured: passed, knownFailure: !passed, reason: evidenceReason, missing: evidenceMissing }),
+    thresholds: { stage: requestedStage != null ? requestedStage : null, status: requestedStage != null ? 'APPLIED' : 'DEFAULT', overrides: (requestedStage != null && A.profile && isObj(A.profile.review) && isObj(A.profile.review.stages) && isObj(A.profile.review.stages[requestedStage])) ? A.profile.review.stages[requestedStage] : {}, effectiveOverrides: stageOverrides },
     stats: {
       components: comps.length, pads: pads.length, nets: allNets.length, pours: pours.length, vias: vias.length,
       lines: lines.length, polylines: polylines.length, arcs: arcsCount, segments: segs.length,
@@ -2183,13 +2346,19 @@ function runHighSpeedChecks(data) {
       copperLayers: activeCopper,
     },
     limits: [
-      '本检查是启发式电气/DFM 体检（共 38 项，含圆弧/ARC 折线/焊盘铺铜/弱接头/残尾），不能替代官方 run_drc。',
+      '本检查是启发式电气/DFM 体检（共 43 项，含圆弧/ARC 折线/焊盘铺铜/弱接头/残尾/跨分割参考面/酸角/爬电间隙/散热孔/阻抗突变），不能替代官方 run_drc。',
       '过孔为盲埋孔时短路检查被跳过（仅通孔/缝合孔参与走线-过孔短路判断）；自定义异形焊盘最小铜颈需结合官方 DRC 与人工复核。',
       '折线坐标根据图元包围盒自动校准，若本机多边形坐标语义不同可能影响角度/短路结果；异常时以 run_drc 为准。',
     ],
   };
+  data.netClassOverrides = allNets.map((net) => {
+    const info = classifyNetDetailed(net, A.netClass, A.profile && A.profile.netClass);
+    return info.classOverride ? { net, class: info.class, classSource: info.classSource, classOverride: info.classOverride } : null;
+  }).filter(Boolean);
   data.highSpeedMetrics = highSpeedMetrics;
+  data.highSpeedEvidence = highSpeedEvidence || makeEvidence({ measured: true });
   data.junctionMetrics = junctionMetrics;
+  data.reviewChecksV58 = reviewChecksV58;
   return ok(await snapshot(), data, (passed ? '体检通过' : '体检未通过') + '：发现 ' + total + ' 项（' + Object.keys(catCounts).map((c) => c + '=' + catCounts[c]).join('，') + '）');
 } catch (e) {
   return fail(codeOf(e), msgOf(e) + canvasHint(e), await snapshot());

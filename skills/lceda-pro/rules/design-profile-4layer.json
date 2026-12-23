@@ -62,7 +62,7 @@
       "^BUCK_?SW",
       "^BOOST_?SW",
       "^DCDC_?SW",
-      "^BOOT\\d*$",
+      "^BOOT_?CAP",
       "^BST\\d*$"
     ],
     "analogSensitive": [
@@ -107,12 +107,6 @@
       "^DSI_",
       "^HDMI",
       "^DDR",
-      "^SWDIO",
-      "SWDIO$",
-      "^SWCLK",
-      "SWCLK$",
-      "^JTAG",
-      "^(JTCK|JTMS|JTDI|JTDO|JTRST)$",
       "^CAN_?[HL]$",
       "^CAN[HL]$",
       "^RS485"
@@ -129,6 +123,13 @@
       "^GNDA",
       "^ANALOG_?GND",
       "^GND_?ANALOG"
+    ],
+    "lowSpeed": [
+      "^SWD",
+      "SWDIO$",
+      "SWCLK$",
+      "^JTAG",
+      "^(JTAG_?|J)?(TCK|TMS|TDI|TDO|N?TRST)$"
     ],
     "digitalGround": [
       "^DGND",
@@ -211,6 +212,14 @@
   "placement": {
     "gridMil": 10,
     "componentClearanceMil": 16,
+    "mountingHoleClearanceMil": 20,
+    "standoffClearanceMil": 0,
+    "thermal": {
+      "enabled": false,
+      "weightMil": 0,
+      "minDistanceMil": 80,
+      "patterns": ["BUCK", "LDO", "MOS", "DCDC", "CONVERTER", "REGULATOR"]
+    },
     "icCourtyardExtraMil": 28,
     "gndCorridorExtraMil": 12,
     "edgeClearanceMil": 40,
@@ -608,7 +617,7 @@
       "keepout",
       "annularRing"
     ],
-    "maxFindings": 80,
+    "maxFindings": 0,
     "minViaHoleMil": 6,
     "minViaDiameterMil": 12,
     "minAnnularRingMil": 4,
@@ -647,6 +656,10 @@
     "parallelSpacingFactor": 3,
     "parallelSpacingMinMil": 80,
     "neckDownMinMil": 6,
-    "neckDownMaxLenMil": 60
+    "neckDownMaxLenMil": 60,
+    "stages": {
+      "prototype": { "minAnnularRingMil": 4, "minBoardDensityRatio": 0.1, "maxBoardDensityRatio": 0.65, "minPassiveAlignmentRatio": 0.4, "diffPairMaxSkewMil": 50, "highSpeedDiffPairMaxSkewMil": 20 },
+      "signoff": { "minAnnularRingMil": 5, "minBoardDensityRatio": 0.16, "maxBoardDensityRatio": 0.56, "minPassiveAlignmentRatio": 0.6, "diffPairMaxSkewMil": 30, "highSpeedDiffPairMaxSkewMil": 20, "silkMinFontSizeMil": 32 }
+    }
   }
 }

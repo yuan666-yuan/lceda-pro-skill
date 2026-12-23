@@ -1,0 +1,46 @@
+v5.8 stage 11 bridge-interface offline tests (synthetic records only; no simulator/engine/solver run)
+date: 2026-12-23
+node: v24.22.1
+
+$ node scripts/test/v58_bridge_result.mock.js
+ok - SPICE 完整真实记录（断言过/扫描净/哈希对/模型齐）才 PASS
+ok - 退出码 0 但无数值断言：UNMEASURED，自称 PASS 的记录无效
+ok - 退出码非 0 直接 FAIL，哪怕断言数值正常
+ok - 断言超差 FAIL；相对容差按期望值缩放
+ok - 断言缺容差或缺实测不得 PASS
+ok - 日志命中收敛失败签名：退出码 0 也 FAIL
+ok - 未做签名扫描（无 convergenceScan 也无 logText）上限 UNMEASURED
+ok - convergenceScan 自报与 logText 实扫不一致：记录无效
+ok - deckHash 缺失/格式坏/与 deck 内容不一致（stale）不得 PASS
+ok - modelSources：缺位号声明 / not_in_source 上限 UNMEASURED
+ok - modelSources：manufacturer/estimated 缺 modelRef、重复位号、非法 source 均为格式错误
+ok - 合成示例与缺仿真器版本上限 UNMEASURED
+ok - Gerber LVS 全覆盖无开短路才 PASS
+ok - Gerber LVS 开路/短路非空 FAIL，条目形状受校验
+ok - Gerber LVS 覆盖不全/端点未对上/缺哈希上限 UNMEASURED
+ok - SI/PI/热输入包完整才 ready，且清单本身永远不是 PASS
+ok - 输入包缺 dk / 功耗 not_in_source / 缺判据均不 ready
+ok - SI/PI/热结果：指标在限内 PASS、超限 FAIL、缺限值/假设 UNMEASURED
+ok - 三份 examples 合成记录格式合法但 verdict 上限 UNMEASURED
+ok - 未知 kind 判无效；sha256Hex 格式稳定
+ok - 桥接说明含四条断言门禁与回读字段，且不宣称仿真能力已具备
+ok - 核心包零新增依赖：package.json 无 dependencies 且保持 commonjs
+ALL 22 V5.8 BRIDGE RESULT TESTS PASSED
+exit=0
+
+$ node scripts/test/check_consistency.js
+ok - 版本号一致：tools.json / skill.yaml / SKILL.md 与描述无旧版残留
+ok - 包署名与命名纯净度：不含外部技能名残留（cz_pcb_design）
+ok - 工具清单全对齐：tools.json === skill.yaml === scripts/js/*.js
+ok - SKILL.md 体积精简（≤14KB）、无自相矛盾、引用路径均存在
+ok - 包体精简纯净：无 YYY 遗留、无静态 API 快照目录、无失效 Python 脚本
+ok - 全包 Markdown 相对链接零死链
+ok - 失效脚本引用清零（10 个旧 Python/检查脚本名）
+ok - 大参考文档已拆分：_quick-reference.md 与 guide/cli-for-ai.md 为轻量索引（≤8KB）
+ALL 8 CONSISTENCY CHECKS PASSED
+exit=0
+
+full suite: scripts/test/*.js 37 commands, 34 exit 0; 3 pre-existing baseline failures identical on pristine stage08 zip:
+  v55_wave1.mock.js / v56_upgrades.mock.js (PowerShell syntax check unavailable on Linux)
+  v58_drc_write_map.mock.js (known fixture bug, stage 8.5 rework item 2, out of stage-11 scope)
+PowerShell syntax check: NOT RUN (no Windows/PowerShell in this environment)

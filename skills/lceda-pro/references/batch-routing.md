@@ -6,7 +6,7 @@
 > 手写堆的 A*，每步只允许直行 / ±45°（转角 ≤45°，与 `pcb_route` 默认规则一致）；
 > 网格原点锚定起点、终点 3×3 邻域做 45° 小连接，非对齐坐标也输出严格合法的段。
 > 新增 `heuristicWeight`(默认 1.05)、`viaClearanceStrict`(默认 false)、`stats`。
-> 详细基准与改动见 `VERSION-HISTORY.md`。`pads[].width/height/layerIds` 仍然要带全，
+> 详细基准与改动见 `CHANGES-v5.7.md`。`pads[].width/height/layerIds` 仍然要带全，
 > 没有宽度会退回默认 20mil，密间距焊盘会被过度遮挡。
 
 > v3.6 更新（rip-up & reroute）：`pcb_route_solve` 在按顺序布完之后，只要某普通信号网
@@ -16,7 +16,7 @@
 > 总代价（失败 1e9 + 走线长 + viaPenalty×过孔 + turnPenalty×弯折）严格更优才接受，
 > 否则回滚。最多 `ripUpRounds`（默认 3）轮。**关键网（class≠signal）不触发、不可拆**；
 > `ctx.lines/vias` 的原有铜是固定障碍，永远不拆。`ripUp:false` 时输出与 v3.5 完全一致。
-> 新增离线基准 `scripts/test/route_benchmark.js`（4 块合成板）；详见 `VERSION-HISTORY.md`。
+> 新增离线基准 `scripts/test/route_benchmark.js`（4 块合成板）；详见 `CHANGES-v5.7.md`。
 
 > v3.7 更新（高速总线，opt-in）：`pcb_route_solve` 新增 `busGroups`（`options` 或 input 顶层）：
 > 同组网络整组相邻布、`layer` 同层优先、`pitchMil`、布完 `busReport` 报组内长度差；
@@ -24,7 +24,7 @@
 > `kind:'diffPair'` 差分对同层并尝试 P 路线平移副本（等长/弯折同步）。
 > 关键网（时钟/差分）默认仍 `manualRequired`；只有 `allowBusGroup:true` 且网在 busGroups 中才布。
 > `pcb_review` 新增 `highSpeed` 配置的 `busLength` / `diffPairHighSpeed` / `clockNet` 3 项。
-> 详见下方第 6 节与 `VERSION-HISTORY.md`。
+> 详见下方第 6 节与 `CHANGES-v5.7.md`。
 
 > 强制约束澄清（v3.4 变更，需用户确认）：禁用的是嘉立创官方自动布局/自动布线
 > （`autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`，绝不调用）。
@@ -112,7 +112,7 @@ pcb_route_plan（全板，只读）
 - 与手工版对比时用同一套指标：飞线清零数、过孔数、review 通过项、耗时。
 - v3.6 的 rip-up 只是把「顺序贪心」改成「有限轮数的小范围重排」：它不会凭空创造通道，
   也不保证全局最优（NP-hard）；找不到虚拟试探路径/挡路网、或重布更差时仍回滚到原结果。
-  离线基准见 `VERSION-HISTORY.md`（4 块合成板：simple-signal / dense-mcu /
+  离线基准见 `CHANGES-v5.7.md`（4 块合成板：simple-signal / dense-mcu /
   keepout-antenna / congested-2layer）。
 
 
@@ -166,4 +166,13 @@ pcb_route_plan（全板，只读）
 
 结果进同一 `findings[]`（`category`/`severity`/`message` + 数值字段）与 `summary.byCategory`，
 并另给 `data.highSpeedMetrics`（busGroups / diffPairs / clockNets 的测量数值）；不传 `highSpeed` 时
-新增检查不跑、`highSpeedMetrics=null`，原 31 项结论不变。阈值默认值来源见 `VERSION-HISTORY.md`。
+新增检查不跑、`highSpeedMetrics=null`，原 31 项结论不变。阈值默认值来源见 `CHANGES-v5.7.md`。
+
+## 7. v5.8 密集板多策略与上下文契约
+
+- `options.multiStrategy:true` 启用原始顺序、困难度优先、反向层启发式等候选；`strategyRetries` 默认 3（最小 2）。先比较失败网数，再比较长度/过孔/转弯代价，结果见 `stats.multiStrategy`。默认 false；`negotiation:false` 即使显式传 multiStrategy 也仍走 v5.6 兼容路径。
+- 困难度由端点 pin 数、最近异网焊盘距离、逃逸失败记录计算；关键网、guided 和 busGroup 不因此变成自动布网。
+- `routeContext.expectedCopperNets`（别名 `existingCopperNets`）声明实际既有铜网。`pcb_route_plan` 默认产出该声明（实际读到的 lines/vias 铜网集合）与 `contextComplete`，裁剪上下文时必须保留声明：声明中的电源/地/晶振/时钟铜若在 `lines/vias` 缺失，求解器返回 `CONTEXT_INCOMPLETE`；`contextComplete:false` 缺声明同样拒绝。`options.requireContextComplete:true` 强制要求声明，默认 false。`includeGeometry:false` 时不产出声明且 `contextComplete=false`，直接送求解器会被门禁拒绝。
+- 同网过孔按 `holeToHoleMil` 默认 10mil 做孔边距去重；只能以合法 45°、非零长且满足原 clearance 的改接合并，否则 `VIA_DEDUP_CONFLICT`，不输出断线候选。统计见 `stats.dedup`。
+- `failed[]` 新增 `where` 与 `suggestedFix`；`ripUpNets` 只来自真实 rip-up history，无证据时为人工复核，不伪造挡路网。
+- `route_benchmark.js --v58` 在旧 7 板后追加 `dense-qfp-v58` 合成 2 层 52 普通网板（4mil/104 焊盘，标注合成）；`v58_dense_benchmark.js` 另跑 `dense-realistic-v58` 新档（6mil/276 焊盘/52 网，密度对照实机量级，仍为合成板）。失败网如实输出，不把合成板当实机证据。

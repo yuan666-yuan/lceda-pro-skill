@@ -3,13 +3,13 @@
 # DSH 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
 name: lceda-pro
 author: yuan666-yuan
-version: 5.7.0
+version: 5.8.1
 description: >-
-  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.7.0 全方位增强版）：
+  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.8.1 全方位增强版）：
   禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 sch_probe_parts 批量引脚探测、
   lceda-run 落盘摘要、zones 分区布局、guidedRoutes 关键网骨架引导、autoBatch 自动分批裁剪、
   autoNeckDown 细脚渐缩、fills[] 实心铜皮+散热过孔阵列、onlyMissing 增量补线与 suggestedFix 偏移建议。
-  含 29 个零依赖工具（20 画布/Source API 工具 + 9 离线 Node 工具），38 项审板、多地防旁路保护与四方对账+SHA-256 交付清单。
+  含 32 个零依赖工具（23 画布/Source API 工具 + 9 离线 Node 工具），43 项审板、多地防旁路保护与四方对账+SHA-256 交付清单。
   v5.7 增补：多候选布局精修/IC 旋转/拥塞预估、PathFinder-lite 协商/QFP 成组逃逸/回流孔建议/135° 蛇形、原理图零碰撞门禁/功能框/PinMux 校验、pcb_board_setup 板框与叠层规则计划、sync 差异报告。
 entry: SKILL.md
 toolsFile: tools.json
@@ -249,6 +249,9 @@ tools:
         save: { type: boolean, default: true }
         maxItems: { type: integer, minimum: 1, default: 200 }
         profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        netClass: { type: object, description: "布局分类覆盖，优先profile.netClass" }
+        referenceLayout: { type: [array, object], description: "参考布局坐标/位号映射" }
+        referenceLayoutMode: { type: string, enum: [anchor, fixed], default: anchor }
         candidateIndex: { type: integer, minimum: 0, description: "选择 candidates 中的候选序号；省略选最优" }
 
   - name: pcb_route_plan
@@ -264,6 +267,7 @@ tools:
       properties:
         board: { type: string }
         profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        netClass: { type: object, description: "网名分类覆盖，支持lowSpeed，优先profile.netClass" }
         routeMode: { type: string, enum: [no-ground, signals, all], default: no-ground }
         routingNets: { type: array, items: { type: string } }
         ignoreNets: { type: array, items: { type: string } }
@@ -304,6 +308,7 @@ tools:
       只执行显式 routes/vias：先用 pcb_route_plan 的 routeContext 由 AI 自己决定 45° 路径，
       再 dryRun:true 校验、confirmed:true,dryRun:false 落线。无 routes 返回 MANUAL_ROUTING_REQUIRED；
       默认只接受水平/垂直/45°段与 ≤45° 转角，线宽/过孔按 profile 与工程 DRC 下限抬高。
+      dryRun 分开返回 fab floor 与项目 Safe Spacing 矩阵；矩阵缺失为 UNMEASURED，dryRunGate 不通过。
     inputSchema:
       type: object
       additionalProperties: false
@@ -340,13 +345,16 @@ tools:
               y: { type: number }
               holeMil: { type: number }
               diameterMil: { type: number }
-        dryRun: { type: boolean, default: false, description: "true=只校验，不写回、无需确认" }
+        dryRun: { type: boolean, default: false, description: "true=只校验，不写回、无需确认；须同时看 dryRunGate" }
         confirmed: { type: boolean, default: false, description: "用户已确认手工走线；false 且非 dryRun 时返回 NEED_CONFIRMATION" }
         autoConfirm: { type: boolean, default: false, description: "用户明确授权时方可使用" }
         allowRightAngle: { type: boolean, default: false }
         allowAnyAngle: { type: boolean, default: false }
         save: { type: boolean, default: true }
+        runDrcAfterApply: { type: boolean, default: false, description: "落线后可选官方 DRC，映射 routeIndex/viaIndex 并给 suggestedFix" }
+        teardrops: { type: boolean, default: false, description: "显式生成pad/via泪滴，密脚溢出跳过" }
         profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        netClass: { type: object, description: "网名分类覆盖；lowSpeed按普通信号默认与预算" }
 
   - name: pcb_pour
     script: scripts/js/pcb_pour.js
@@ -360,6 +368,9 @@ tools:
       properties:
         board: { type: string }
         action: { type: string, enum: [all, pour, keepout], default: all }
+        confirmed: { type: boolean, default: false, description: "proposedRegions落盘确认，dryRun先行" }
+        proposedRegions: { type: array, description: "多边形pour/keepout计划，支持polygon.source/points/rect" }
+        includeLegacy: { type: boolean, default: false, description: "proposedRegions存在时是否同时跑旧路径" }
         layers: { type: object, description: "覆盖 profile.pour.layers；完整结构见 tools.json" }
         fillMethod: { type: string, enum: [solid, 45grid, 90grid], default: solid }
         preserveSilos: { type: boolean, default: false }
@@ -385,6 +396,11 @@ tools:
         checks: { type: array, items: { type: string } }
         layers: { type: object, description: "覆盖 profile.pour.layers" }
         profile: { type: object, description: "局部覆盖 rules/design-profile.json" }
+        netClass: { type: object, description: "审板分类覆盖，不改变failOn/ERROR门禁" }
+        stage: { type: string, enum: [prototype, signoff], description: "项目阶段阈值档，缺省不变" }
+        projectStage: { type: string, enum: [prototype, signoff], description: "stage别名" }
+        expectedSnapshotHash: { type: string, description: "旧证据哈希，不匹配则stale/UNMEASURED" }
+        maxFindings: { type: integer, minimum: 0, default: 0, description: "0全量；>0限额但标partial，不改判定" }
 
   - name: pcb_rules
     script: scripts/js/pcb_rules.js
@@ -401,6 +417,7 @@ tools:
         dryRun: { type: boolean, default: false }
         save: { type: boolean, default: true }
         profile: { type: object }
+        netClass: { type: object, description: "分类覆盖，映射lowSpeed并同步SKILL_LOW_SPEED" }
 
   - name: pcb_stitch
     script: scripts/js/pcb_stitch.js
@@ -411,7 +428,7 @@ tools:
       properties:
         board: { type: string }
         net: { type: string }
-        modes: { type: array, items: { type: string, enum: [returnVia, perimeter, grid] } }
+        modes: { type: array, items: { type: string, enum: [gndPadVia, islandRecovery, returnVia, perimeter, grid] } }
         holeMil: { type: number }
         diameterMil: { type: number }
         spacingMil: { type: number }
@@ -420,6 +437,8 @@ tools:
         clearanceMil: { type: number }
         maxVias: { type: number, default: 200 }
         rebuildPour: { type: boolean, default: true }
+        allowViaInPad: { type: boolean, default: false, description: "外部候选失败后才允许盘中孔；标DFM且成本UNMEASURED" }
+        netClass: { type: object, description: "显式网名分类覆盖，优先profile.netClass" }
         dryRun: { type: boolean, default: false }
         save: { type: boolean, default: true }
         profile: { type: object }
@@ -441,7 +460,7 @@ tools:
   - name: pcb_route_solve
     script: scripts/js/pcb_route_solve.js
     runtime: node-offline
-    description: 离线确定性布线求解器（viaClearanceStrict:true、guidedRoutes、autoBatch、busGroups、negotiation、QFP 逃逸、suggestedReturnVias、trapezoid135）
+    description: 离线确定性布线求解器（45°/关键网手工、guidedRoutes、autoBatch、多策略密集重排、上下文完整性、via合法去重；候选须 dryRun+确认）
 
   - name: inspect_to_inventory
     script: scripts/js/inspect_to_inventory.js
@@ -482,6 +501,54 @@ tools:
     script: scripts/js/pcb_junction_audit.js
     runtime: node-offline
     description: 零依赖 Node 同网弱接头（边缘擦边细颈）、悬空残尾、重复回头线与孤立过孔离线审计
+
+  - name: export_netlist
+    script: scripts/js/export_netlist.js
+    runtime: lceda-invoke
+    description: 官方网表导出与落盘校验；API/文件未确认时 UNMEASURED 并给手动路径
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [outputDir]
+      properties:
+        outputDir: { type: string }
+        source: { type: string, enum: [pcb, schematic], default: pcb }
+        fileName: { type: string, default: Netlist }
+        netlistType: { type: string, default: JLCEDA_PRO }
+        board: { type: string }
+
+  - name: export_step
+    script: scripts/js/export_step.js
+    runtime: lceda-invoke
+    description: 官方 STEP 装配模型导出与落盘校验；支持 autoGenerateModels
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [outputDir]
+      properties:
+        outputDir: { type: string }
+        fileName: { type: string, default: Board }
+        autoGenerateModels: { type: boolean, default: true }
+        board: { type: string }
+
+  - name: export_pdf
+    script: scripts/js/export_pdf.js
+    runtime: lceda-invoke
+    description: 官方 PCB 装配 PDF 导出与落盘校验；默认 MULTI_PAGE_PDF
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [outputDir]
+      properties:
+        outputDir: { type: string }
+        source: { type: string, enum: [pcb, schematic], default: pcb }
+        fileName: { type: string, default: Board }
+        outputMethod: { type: string, default: MULTI_PAGE_PDF }
+        showOutlineOnly: { type: boolean, default: false }
+        displayAttributesAsMenu: { type: boolean, default: true }
+        watermark: { type: object }
+        graphPageConfig: { type: array }
+        board: { type: string }
 
 errorContract:
   cliLayer: '顶层 ok=false → 桥接/会话/脚本失败；读 error.code'

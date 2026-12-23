@@ -1,5 +1,5 @@
 // lceda-pro skill / pcb_route_gate.js (v5.3) — RT-13 斜线统计与 3W 平行间距离线质量门禁（零依赖 Node）
-// 移植自 scripts/pcb_route_gate.py 与 scripts/pcb_spacing.py 的核心离线审查能力，无需 Python。
+// 移植自 yyy-skill 走线门禁与 pcb_spacing.py 的核心离线审查能力，无需 Python。
 // 支持输入：
 //   1) pcb_route_solve 输出 JSON（含 routes:[{net,layer,widthMil,points}]）
 //   2) inspect_to_inventory snapshot JSON（unit:"mm", lines:[{net,layer,start_mm,end_mm,width_mm}]）

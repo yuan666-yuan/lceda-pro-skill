@@ -1,14 +1,14 @@
 #!/usr/bin/env node
 // lceda-pro skill / inspect_to_inventory.js (v5.1)
 // 零依赖纯 Node 数据桥接脚本：把 pcb_inspect 或 pcb_route_plan 的 JSON 输出
-// 转换为内嵌 yyy Python 工具链可直接消费的标准输入格式（单位 mil → mm）。
+// 转换为离线审查与清单核对所需的标准输入格式（单位 mil → mm）。
 //
 // 用法：
 //   node scripts/js/inspect_to_inventory.js <input.json> [--format snapshot|place|inventory] [--output out.json] [--edge-band-mm 2.5]
 //
 // 支持格式：
-//   - snapshot  → schema: "easyeda-pcb-snapshot/v1"（适配 pcb_route_gate.py / pcb_spacing.py / pcb_route_audit.py）
-//   - place     → { board, parts, keepouts }（适配 place_check.py / place_opt.py）
+//   - snapshot  → schema: "easyeda-pcb-snapshot/v1"（适配 pcb_route_gate.js）
+//   - place     → { board, parts, keepouts }（适配布局审查与候选比较）
 //   - inventory → { components }（适配清单核对 / silkscreen_values.py 风格）
 'use strict';
 
@@ -146,7 +146,7 @@ function toSnapshot(input) {
   const boardBox = extractBoardBoxMil(data);
   const warnings = [];
   if (!lines.length && data.traces && finiteNum(data.traces.lines, 0) > 0) {
-    warnings.push('输入来源为 pcb_inspect 汇总快照（不含逐段走线坐标）；如需供 pcb_route_gate.py / pcb_spacing.py 检查，请传入 pcb_route_plan 的完整输出 JSON。');
+    warnings.push('输入来源为 pcb_inspect 汇总快照（不含逐段走线坐标）；如需供 pcb_route_gate.js 检查，请传入 pcb_route_plan 的完整输出 JSON。');
   }
 
   return {

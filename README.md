@@ -1,13 +1,13 @@
 # lceda-pro
 
-[![Version](https://img.shields.io/badge/version-5.7.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-5.8.1-blue.svg)](#)
 [![Runtime](https://img.shields.io/badge/runtime-Zero--Dependency%20Node.js-green.svg)](#前置条件)
 [![CLI](https://img.shields.io/badge/transport-Official%20lceda--pro%20CLI-orange.svg)](#核心设计原则与硬约束)
-[![Tools](https://img.shields.io/badge/tools-29-brightgreen.svg)](#)
-[![Review](https://img.shields.io/badge/board%20review-38%20items-brightgreen.svg)](#)
+[![Tools](https://img.shields.io/badge/tools-32-brightgreen.svg)](#)
+[![Review](https://img.shields.io/badge/board%20review-43%20items-brightgreen.svg)](#)
 [![Tests](https://img.shields.io/badge/v5.7%20new%20tests-65%2F65%20passed-brightgreen.svg)](#验证状态)
 
-**嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 29 个零依赖工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、38 项审板、官方 DRC 与生产文件导出全流程。
+**嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 32 个零依赖工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、43 项审板、官方 DRC 与生产文件导出全流程。
 
 这是一套**设计方法**，不是无头执行插件：关键网（电源 / 地 / 大电流 / 开关 / 晶振 / 差分 / 高速 / 模拟）手工或骨架引导，普通信号网由自研确定性求解器生成候选并经硬拦截与人工确认后落盘；**不用官方自动布局 / 自动布线，不用 Freerouting**。所有结论按 **PASS / FAIL / UNMEASURED** 三档证据分级，未实测的不宣称通过。
 
@@ -42,7 +42,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 | **布局** | 力导向 + 模拟退火精修、IC 四向旋转进优化回路、200 mil 拥塞预估、多候选合法化、去耦 / 晶振 / ESD 绑定、功能分区与贴边约束 |
 | **布线** | 自研确定性 A* 求解器、协商拥塞（PathFinder-lite）、rip-up 重布、QFP 分组逃逸、回流孔伴随、总线分组与 135° 梯形蛇形等长、关键网手工 / 骨架引导 |
 | **铜皮与缝合** | 2/4 层铺铜、分级 EMC 禁布区、实心铜皮与散热过孔阵列、单地网精确缝合（防多地混缝） |
-| **审板** | 38 项启发式审板：间距 / 短路 / 弱接头 / 悬空残尾 / 锐角 / 孤立铜区 / 去耦 / 晶振等，叠加官方 DRC 终检 |
+| **审板** | 43 项启发式审板：间距 / 短路 / 弱接头 / 悬空残尾 / 锐角 / 孤立铜区 / 去耦 / 晶振等，叠加官方 DRC 终检 |
 | **高速** | 总线等长、差分对内差、时钟网离线核验；22 组嘉立创叠层预设与阻抗计算（预设值为上游自报，未实测） |
 | **工程计算** | 14 项 IPC 工程计算：线宽 / 载流、过孔载流、单端 / 差分阻抗、电气间距、传播延迟、PDN 目标阻抗等 |
 | **导出与交付** | Gerber / BOM / CPL 生产三件套、BOM/CPL/原生/DNP 四方对账、SHA-256 交付清单 |
@@ -66,7 +66,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 
 ---
 
-## 能力全景与工具清单（共 29 个零依赖工具）
+## 能力全景与工具清单（共 32 个零依赖工具）
 
 ### 1. 画布 / Source API 工具（20 个）
 
@@ -85,7 +85,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 | **布线与铜皮** | `pcb_route` | 手工走线 / 过孔 / 实心铜皮 + 散热过孔阵列；异网间距/短路硬拦截与修复向量 |
 | | `pcb_pour` | 2/4 层铺铜与分级 EMC 禁布区 |
 | | `pcb_stitch` | 单地网 GND 缝合孔（`viaType=0`，防多地混缝） |
-| **审查与制造** | `pcb_review` | **38 项启发式审板**（含弱接头、悬空残尾、高速可选检查） |
+| **审查与制造** | `pcb_review` | **43 项启发式审板**（含弱接头、悬空残尾、高速可选检查） |
 | | `run_drc` | 官方原理图 / PCB DRC 终检 |
 | | `export_gerber` / `export_bom` / `export_pnp` | Gerber、BOM、贴片坐标（CPL）生产三件套 |
 
@@ -110,11 +110,11 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 ```text
 skills/lceda-pro/
 ├── SKILL.md            # 统一入口：硬约束、路由表、闭环纪律
-├── tools.json / skill.yaml  # 机器可读工具清单（29 工具）
+├── tools.json / skill.yaml  # 机器可读工具清单（32 工具）
 ├── rules/              # 2/4 层规则档、设计规范、22 组叠层预设
 ├── scripts/
 │   ├── lceda-run.ps1   # 官方 CLI 运行器
-│   ├── js/             # 29 个零依赖 JS 工具
+│   ├── js/             # 32 个零依赖 JS 工具
 │   └── test/           # 离线测试套件 + 合成基准板
 ├── references/         # 设计规范、验证阶梯、高速/多层规则等
 ├── guide/              # 官方 CLI 使用索引
@@ -147,3 +147,20 @@ lceda-pro mode query
 MIT。包内含 yyy-skill（MIT，Copyright © 2026 shizhiyuan）衍生内容，归属见包内说明。
 
 作者：yuan666-yuan
+
+## v5.8 新增能力
+
+- **耦合差分对布线**：成对走线保持间距与等长，合成板验证间距偏差 0%、skew ≤2.426mil（合成口径，实机阻抗验证 UNMEASURED）。
+- **BGA 逃逸**：≥3 排引脚逃逸，0.8mm pitch 4×4 合成板 16/16 逃出；盘中孔默认关闭并带工艺警告。
+- **River 布线与等长**：显式开启 `equalizeLength` 时合成板散布 92.784mil → 0.000mil，零违规；默认关闭。
+- **Push-and-shove / gloss**：推挤与切角优化，带电气连通性双重校验，防止优化造成断连。
+- **连接契约校验**：原理图生成/同步后逐引脚核对设计意图，同名网络身份与快照新鲜度检查。
+- **证据状态分级**：PASS / FAIL / UNMEASURED 之外细化 partial / unknown / not_in_source / stale，未验证项如实标注，不冒充通过。
+- **审板 43 项**：新增 5 类检查，每类含阳性与阴性用例。
+- **可靠性修复**：焊盘几何适配（官方 API 数组形状）、DRC 矩阵门禁、板框落盘回读、变更超时 unknown 语义、GND 孤岛闭环、安装孔硬禁区门禁。
+
+## 实机验证状态（如实标注）
+
+- STM32 核心板（64 器件 / 276 焊盘 / 64 网络）在嘉立创 EDA V4.1.128 实机运行：飞线 203 → 1，非 GND 网络 63/63 布通，布通率 99.5%。
+- 该次运行官方 DRC **未签收**（74 项安全间距 + 2 项未连接），Gerber/BOM/PnP 导出当时未完成；上述问题已在 v5.8 逐项修复并通过离线验收（47 个测试命令 45 通过，2 项 PowerShell 语法检查待 Windows 实机复验）。
+- v5.8.1 的 STM32 实机重跑闭环（DRC 干净 + 制造文件导出）尚在进行中，相关结论标记为 UNMEASURED，不作已签收宣称。

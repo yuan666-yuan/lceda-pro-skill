@@ -44,5 +44,5 @@
 ## F. v5.4 补充：孔工艺、四方对账与同源冻结
 - [ ] **孔工艺分清**：阻焊盖油、油墨塞孔、树脂填孔（VIPPO/铜盖帽）不是同一工艺，**沉金不能替代盘中孔处理**；仅确实需要盘中孔处标明工艺与坐标清单
 - [ ] **四方集合对账**：运行 `node scripts/js/pcb_delivery_check.js <snap.json> --export-dir <目录> --write-manifest <目录>/delivery-manifest.json`，确认原生应装件、BOM、CPL 与 DNP/手焊集合完全闭环（0 漏件、0 DNP 误入 CPL）
-- [ ] **同网接头与残尾复扫**：`pcb_review`（38 项含 `weakJunction` / `danglingStub`）或 `pcb_junction_audit.js` 已运行并确认无擦边细颈弱接头与多余残尾
+- [ ] **同网接头与残尾复扫**：`pcb_review`（43 项含 `weakJunction` / `danglingStub`）或 `pcb_junction_audit.js` 已运行并确认无擦边细颈弱接头与多余残尾
 - [ ] **同源冻结清单**：导出目录下已生成 `delivery-manifest.json`（逐文件大小与 SHA-256），确认 Gerber/BOM/CPL 来自同一次保存并重读验证后的工程版本

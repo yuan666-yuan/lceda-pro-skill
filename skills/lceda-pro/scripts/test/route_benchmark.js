@@ -5,6 +5,7 @@
 //   node scripts/test/route_benchmark.js --json
 //   node scripts/test/route_benchmark.js --repeat 5
 //   node scripts/test/route_benchmark.js --solver path/to/pcb_route_solve.js
+//   node scripts/test/route_benchmark.js --v58
 //
 // 5 块固定合成板（v3.7 起）：simple-signal（简单信号板）/ dense-mcu（密引脚 MCU 板）/
 // keepout-antenna（带禁布/天线板）/ congested-2layer（双层拥塞板）/
@@ -243,10 +244,215 @@ function buildQfpEscape() {
     nets, {});
 }
 
+// 8) v5.8 密脚 QFP 多策略板（明确为合成板）：四侧各 13 个普通信号网，
+//    padExits 正交逃逸 + 右/下侧逆序连接器造成局部拥挤 + 分区禁布。
+//    expectedCopperNets 声明覆盖上下文中的全部 55 个铜网（52 信号 + GND/3V3/CLK_MCU），
+//    三个关键网均有固定 lines/vias，不参与 nets 请求，只作为完整上下文中的固定铜。
+function buildV58DenseQfp() {
+  const W = 2200, H = 2200, pads = [], nets = [], padExits = [];
+  const pitch = 24, first = 956, exitStub = 30;
+  const criticalNets = ['GND', '3V3', 'CLK_MCU'];
+  const sides = [
+    { key: 'L', connector: 'J58L', axis: 'H', sourceLayer: 1 },
+    { key: 'R', connector: 'J58R', axis: 'H', sourceLayer: 1 },
+    { key: 'T', connector: 'J58T', axis: 'V', sourceLayer: 1 },
+    { key: 'B', connector: 'J58B', axis: 'V', sourceLayer: 1 },
+  ];
+  for (let sideIndex = 0; sideIndex < sides.length; sideIndex++) {
+    const side = sides[sideIndex];
+    for (let i = 0; i < 13; i++) {
+      const index = sideIndex * 13 + i;
+      const net = 'V58_SIG' + String(index).padStart(2, '0');
+      const pin = index + 1;
+      const pos = first + i * pitch;
+      const targetLayer = i % 3 === 1 ? 2 : 1;
+      let source, target, exitX, exitY;
+      if (side.key === 'L') {
+        source = pad('U58', pin, net, 940, pos, 20, 10, 1, [1]);
+        target = pad(side.connector, i + 1, net, 220, 500 + i * 90, 30, 30, targetLayer, [targetLayer]);
+        exitX = source.x - exitStub; exitY = source.y;
+      } else if (side.key === 'R') {
+        source = pad('U58', pin, net, 1260, pos, 20, 10, 1, [1]);
+        target = pad(side.connector, i + 1, net, 1980, 1580 - i * 90, 30, 30, targetLayer, [targetLayer]);
+        exitX = source.x + exitStub; exitY = source.y;
+      } else if (side.key === 'T') {
+        source = pad('U58', pin, net, pos, 940, 10, 20, 1, [1]);
+        target = pad(side.connector, i + 1, net, 500 + i * 90, 220, 30, 30, targetLayer, [targetLayer]);
+        exitX = source.x; exitY = source.y - exitStub;
+      } else {
+        source = pad('U58', pin, net, pos, 1260, 10, 20, 1, [1]);
+        target = pad(side.connector, i + 1, net, 1580 - i * 90, 1980, 30, 30, targetLayer, [targetLayer]);
+        exitX = source.x; exitY = source.y + exitStub;
+      }
+      pads.push(source, target);
+      nets.push({ net, widthMil: 4 });
+      padExits.push({
+        designator: 'U58', padNumber: String(pin), net, layer: side.sourceLayer,
+        axis: side.axis, exitX, exitY, minStubMil: exitStub, escapeLengthMil: exitStub,
+        escapeGroup: 'U58.' + side.key, escapeIndex: i, escapeDirection: 'straight',
+      });
+    }
+  }
+  const keepouts = [
+    { minX: 960, minY: 960, maxX: 1240, maxY: 1240, layers: [1, 2], reason: 'synthetic QFP body' },
+    { minX: 450, minY: 970, maxX: 580, maxY: 1130, layers: [1], reason: 'left local congestion' },
+    { minX: 1500, minY: 1030, maxX: 1620, maxY: 1170, layers: [1], reason: 'right local congestion' },
+    { minX: 970, minY: 450, maxX: 1130, maxY: 580, layers: [1], reason: 'top local congestion' },
+    { minX: 1030, minY: 1500, maxX: 1170, maxY: 1620, layers: [1], reason: 'bottom local congestion' },
+  ];
+  const lines = [
+    { net: 'GND', layer: 2, x1: 1600, y1: 300, x2: 1600, y2: 700, width: 12 },
+    { net: '3V3', layer: 2, x1: 300, y1: 1600, x2: 700, y2: 1600, width: 12 },
+    { net: 'CLK_MCU', layer: 1, x1: 1600, y1: 1500, x2: 1600, y2: 1900, width: 6 },
+  ];
+  const vias = [
+    { net: 'GND', x: 1600, y: 300, hole: 12, diameter: 20 },
+    { net: '3V3', x: 300, y: 1600, hole: 12, diameter: 20 },
+    { net: 'CLK_MCU', x: 1600, y: 1900, hole: 12, diameter: 20 },
+  ];
+  const expectedCopperNets = nets.map((n) => n.net).concat(criticalNets);
+  const bd = board('dense-qfp-v58', 'v5.8 密脚 QFP 多策略合成板',
+    '合成板：52 个普通信号网，四侧密脚 QFP + padExits + 局部拥挤/禁布，multiStrategy 重试',
+    {
+      synthetic: true, syntheticBoardId: 'dense-qfp-v58', contextComplete: true,
+      boardBox: { minX: 0, minY: 0, maxX: W, maxY: H },
+      pads, lines, vias, keepouts, padExits, expectedCopperNets,
+      congestionRegions: keepouts.slice(1),
+    },
+    nets, {
+      layers: [1, 2], gridMil: 10, multiStrategy: true, strategyRetries: 3,
+      requireContextComplete: true, holeToHoleMil: 10,
+    });
+  bd.synthetic = true;
+  bd.benchmarkVersion = 'v5.8';
+  bd.features = ['synthetic', 'dense-qfp', 'padExits', 'local-congestion', 'keepouts'];
+  return bd;
+}
+
+// 9) v5.8 8.5 返工新档（合成板）：6mil 线宽 + 真实密度。
+// 对照实机 STM32CoreBoard 量级（64 器件/276 焊盘/64 网、求解器面对 52 普通信号网）：
+// 本档 52 网、276 焊盘（104 信号端点 + 172 无源/其它网障碍焊盘）、6mil 线宽、2 层。
+// 旧 dense-qfp-v58（4mil/104 焊盘）保留并标注合成，两档数值不可直接互比、均非实机证据。
+function buildV58DenseRealistic() {
+  const base = buildV58DenseQfp();
+  const ctx = JSON.parse(JSON.stringify(base.input.routeContext));
+  const nets = base.input.nets.map((n) => ({ net: n.net, widthMil: 6 }));
+  ctx.syntheticBoardId = 'dense-realistic-v58';
+  // 172 个障碍焊盘：86 组两脚无源器件，确定性网格分布于四边外围区（避开 QFP 本体禁布）。
+  let extra = 0;
+  const spots = [];
+  for (let row = 0; row < 6; row++) {
+    for (let col = 0; col < 15; col++) {
+      spots.push([140 + col * 135, 120 + row * 110]);
+      spots.push([140 + col * 135, 1560 + row * 110]);
+    }
+  }
+  const basePads = ctx.pads.slice();
+  for (const [x, y] of spots) {
+    if (extra >= 86) break;
+    if (x > 820 && x < 1380 && y > 820 && y < 1380) continue;
+    // 障碍焊盘不得压住既有端点/逃逸锚点邻域，否则量到的是夹具重叠而非求解器间距。
+    if (basePads.some((p) => Math.hypot(p.x - x, p.y - y) < 85 || Math.hypot(p.x - (x + 45), p.y - y) < 85)) continue;
+    if (ctx.padExits.some((p) => Math.hypot(p.exitX - x, p.exitY - y) < 70)) continue;
+    const des = 'RP' + (extra + 1);
+    ctx.pads.push(pad(des, 1, 'PASSIVE_' + extra + '_A', x, y, 24, 14, 1, [1]));
+    ctx.pads.push(pad(des, 2, 'PASSIVE_' + extra + '_B', x + 45, y, 24, 14, 1, [1]));
+    extra += 1;
+  }
+  const bd = board('dense-realistic-v58', 'v5.8 密集真实密度合成板（6mil/276焊盘）',
+    '合成板：52 个普通信号网、6mil 线宽、276 焊盘（104 端点+172 障碍）、2 层，密度对照实机量级但非实机板',
+    ctx, nets, {
+      layers: [1, 2], gridMil: 10, multiStrategy: true, strategyRetries: 3,
+      requireContextComplete: true, holeToHoleMil: 10,
+    });
+  bd.synthetic = true;
+  bd.benchmarkVersion = 'v5.8';
+  bd.features = ['synthetic', 'dense-qfp', 'width-6mil', 'pads-276', 'local-congestion', 'keepouts'];
+  return bd;
+}
+
+// 9) v5.8 第 9 段（上）差分耦合板（合成板）：USB 差分对同层恒定中心距 20mil、
+//    两次 45° 对称弯折，allowCoupledDiff 显式开启才出候选。
+function buildV58CoupledDiff() {
+  const W = 2000, H = 1200, pads = [], nets = [];
+  const ends = [
+    ['USB_DP', 100, 490, 1500, 790], ['USB_DM', 100, 510, 1500, 810],
+  ];
+  for (const [net, x1, y1, x2, y2] of ends) {
+    nets.push({ net, widthMil: 6 });
+    pads.push(pad('U1', net, net, x1, y1, 18, 18, 1, [1]));
+    pads.push(pad('J1', net, net, x2, y2, 18, 18, 1, [1]));
+  }
+  const bd = board('coupled-diff-v58', 'v5.8 差分耦合合成板',
+    '合成板：USB_DP/DM 同层耦合，中心距 20mil，两次对称 45° 弯折，allowCoupledDiff:true',
+    { synthetic: true, syntheticBoardId: 'coupled-diff-v58',
+      boardBox: { minX: 0, minY: 0, maxX: W, maxY: H }, pads, lines: [], vias: [], keepouts: [], padExits: [] },
+    nets, { layers: [1, 2], clearanceMil: 6, allowCoupledDiff: true });
+  bd.input.diffPairs = [{
+    id: 'USB', pNet: 'USB_DP', nNet: 'USB_DM', widthMil: 6, pitchMil: 20, layer: 1,
+    pFrom: { x: 100, y: 490 }, nFrom: { x: 100, y: 510 },
+    pTo: { x: 1500, y: 790 }, nTo: { x: 1500, y: 810 },
+    centerWaypoints: [[800, 500], [1100, 800]],
+  }];
+  bd.synthetic = true; bd.benchmarkVersion = 'v5.8';
+  bd.features = ['synthetic', 'coupled-diff'];
+  return bd;
+}
+
+// 10) v5.8 第 9 段（上）BGA 逃逸板（合成板）：8 列 × 5 排 BGA @40mil，
+//     全部向南逃逸（排深 0..4，≥3 排），dog-bone 落孔 + 内层 2/3/4 通道，
+//     盘中孔默认关。solved 口径为 escapeOnly（逃到阵列外，不是整网布通）。
+function buildV58BgaEscape() {
+  const W = 1200, H = 900, pads = [], nets = [], bgaPads = [];
+  for (let row = 0; row < 5; row++) for (let col = 0; col < 8; col++) {
+    const net = 'BGA_' + row + '_' + col;
+    const x = 400 + col * 40, y = 300 + row * 40;
+    nets.push({ net, widthMil: 5 });
+    pads.push(pad('U1', row + '_' + col, net, x, y, 18, 18, 1, [1]));
+    bgaPads.push({ net, x, y, width: 18, height: 18, designator: 'U1', padNumber: row + '_' + col });
+  }
+  const bd = board('bga-escape-v58', 'v5.8 BGA 逃逸合成板',
+    '合成板：8×5 BGA @40mil 向南逃逸，排深 0..4，dog-bone+内层通道，盘中孔默认关，escapeOnly 口径',
+    { synthetic: true, syntheticBoardId: 'bga-escape-v58',
+      boardBox: { minX: 0, minY: 0, maxX: W, maxY: H }, pads, lines: [], vias: [], keepouts: [], padExits: [] },
+    nets, { layers: [1, 2, 3, 4], clearanceMil: 4 });
+  bd.input.bgaEscapes = [{
+    id: 'U1', pads: bgaPads, pitchMil: 40, escapeDirection: 'south',
+    escapeLayers: [2, 3, 4], widthMil: 5, clearanceMil: 4, allowViaInPad: false,
+  }];
+  bd.synthetic = true; bd.benchmarkVersion = 'v5.8';
+  bd.features = ['synthetic', 'bga-escape', 'escapeOnly'];
+  return bd;
+}
+
+// 11) v5.8 第 9 段（下）SDRAM 河道板（合成板）：16 根 DQ 整束同向等距
+//     river routing，组内中心距 24mil，报组内长度散布，allowRiverRouting 显式开启。
+function buildV58RiverSdram() {
+  const W = 2000, H = 900, pads = [], nets = [], riverNets = [];
+  for (let i = 0; i < 16; i++) {
+    const net = 'SD_DQ' + i;
+    const y = 150 + i * 40;
+    nets.push({ net, widthMil: 6 });
+    pads.push(pad('U1', net, net, 150, y, 20, 20, 1, [1]));
+    pads.push(pad('U2', net, net, 1700, y, 20, 20, 1, [1]));
+    riverNets.push({ net, from: { x: 150, y }, to: { x: 1700, y }, widthMil: 6 });
+  }
+  const bd = board('river-sdram-v58', 'v5.8 SDRAM 河道合成板',
+    '合成板：16 DQ river 整束等距 24mil，报组内长度散布，allowRiverRouting:true',
+    { synthetic: true, syntheticBoardId: 'river-sdram-v58',
+      boardBox: { minX: 0, minY: 0, maxX: W, maxY: H }, pads, lines: [], vias: [], keepouts: [], padExits: [] },
+    nets, { layers: [1, 2], clearanceMil: 6, allowRiverRouting: true });
+  bd.input.riverGroups = [{ id: 'SD_DQ', nets: riverNets, pitchMil: 24, widthMil: 6, layer: 1 }];
+  bd.synthetic = true; bd.benchmarkVersion = 'v5.8';
+  bd.features = ['synthetic', 'river-routing'];
+  return bd;
+}
+
 function buildBoards() {
   return [buildSimpleSignal(), buildDenseMcu(), buildKeepoutAntenna(), buildCongestedTwoLayer(), buildSdram4Layer()];
 }
 function buildV57Boards() { return buildBoards().concat([buildNegotiationBottleneck(), buildQfpEscape()]); }
+function buildV58Boards() { return buildV57Boards().concat([buildV58DenseQfp(), buildV58CoupledDiff(), buildV58BgaEscape(), buildV58RiverSdram()]); }
 
 // ---------------------------------------------------------------------------
 // 独立校验器（不调用 solver 内部函数）
@@ -428,6 +634,34 @@ function computeSdramMetrics(result, bd) {
   };
 }
 
+
+// 第 9 段合成板指标：差分间距偏差/skew、BGA 逃逸数/排深、河道长度散布（合成口径）
+function computeStage9Metrics(result, bd) {
+  if (!bd) return null;
+  if (bd.id === 'coupled-diff-v58' && result.coupledDiffReport) {
+    const pair = result.coupledDiffReport.pairs[0] || {};
+    return { kind: 'coupledDiff', synthetic: true, status: pair.status,
+      pitchMil: pair.pitchMil, spacingMinMil: pair.spacing && pair.spacing.minMil,
+      spacingMaxMil: pair.spacing && pair.spacing.maxMil,
+      spacingMaxDeviationPct: pair.spacing && pair.spacing.maxDeviationPct,
+      skewMil: pair.skewMil, maxSkewMil: pair.maxSkewMil, withinSkew: pair.withinSkew };
+  }
+  if (bd.id === 'bga-escape-v58' && result.bgaEscapeReport) {
+    const rep = result.bgaEscapeReport[0] || {};
+    return { kind: 'bgaEscape', synthetic: true, escapeOnly: true,
+      escaped: rep.escaped, total: rep.total, maxRing: rep.maxRing, byRing: rep.byRing,
+      viaInPadAllowed: rep.viaInPad && rep.viaInPad.allowed, viaInPadUsed: rep.viaInPad && rep.viaInPad.used };
+  }
+  if (bd.id === 'river-sdram-v58' && result.riverReport) {
+    const group = result.riverReport.groups[0] || {};
+    const spread = group.lengthSpread || {};
+    return { kind: 'river', synthetic: true, status: group.status, pitchMil: group.pitchMil,
+      lengthDeltaMil: spread.deltaMil, lengthMinMil: spread.minMil,
+      lengthMaxMil: spread.maxMil, lengthStddevMil: spread.stddevMil };
+  }
+  return null;
+}
+
 function measureBoard(bd, optionOverrides) {
   const input = optionOverrides
     ? Object.assign({}, bd.input, { options: Object.assign({}, bd.input.options || {}, optionOverrides) })
@@ -457,13 +691,26 @@ function measureBoard(bd, optionOverrides) {
     suggestedReturnVias: (r.suggestedReturnVias || []).length,
     returnViaMissing: (r.returnViaMissing || []).length,
     sdram: computeSdramMetrics(r, bd),
+    stage9: computeStage9Metrics(r, bd),
     _result: r,
   };
 }
 
+function runV58DenseBenchmark(optionOverrides) {
+  const boardUnderTest = buildV58DenseQfp();
+  const metrics = measureBoard(boardUnderTest, optionOverrides);
+  return { board: boardUnderTest, result: metrics._result, metrics };
+}
+
+function runV58DenseRealisticBenchmark(optionOverrides) {
+  const boardUnderTest = buildV58DenseRealistic();
+  const metrics = measureBoard(boardUnderTest, optionOverrides);
+  return { board: boardUnderTest, result: metrics._result, metrics };
+}
+
 function runSuite(opts) {
   const repeat = (opts && opts.repeat) || 1;
-  const boards = opts && opts.v57 ? buildV57Boards() : buildBoards();
+  const boards = opts && opts.v58 ? buildV58Boards() : (opts && opts.v57 ? buildV57Boards() : buildBoards());
   const out = [];
   for (const bd of boards) {
     let best = null;
@@ -499,11 +746,12 @@ function printTable(rows) {
 }
 
 function parseArgs(argv) {
-  const a = { repeat: 1, json: false, solver: null, gate: false, v57: false };
+  const a = { repeat: 1, json: false, solver: null, gate: false, v57: false, v58: false };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--json') a.json = true;
     else if (argv[i] === '--gate') a.gate = true;
     else if (argv[i] === '--v57') a.v57 = true;
+    else if (argv[i] === '--v58') a.v58 = true;
     else if (argv[i] === '--repeat') a.repeat = Math.max(1, Number(argv[++i]) || 1);
     else if (argv[i] === '--solver') a.solver = argv[++i] || null;
   }
@@ -517,7 +765,7 @@ if (require.main === module) {
     solve = require(sp).solve;
     classifyNet = require(sp).classifyNet || classifyNet;
   }
-  const rows = runSuite({ repeat: args.repeat, v57: args.v57 });
+  const rows = runSuite({ repeat: args.repeat, v57: args.v57, v58: args.v58 });
   if (args.json) console.log(JSON.stringify(rows, null, 2));
   else printTable(rows);
   // v5.3 回归门槛：结构违规与 pad/via clearance 违规必须全为 0；--gate 另要求全板 100% 布通
@@ -530,4 +778,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { buildBoards, buildV57Boards, buildNegotiationBottleneck, buildQfpEscape, validateResult, measureBoard, runSuite, printTable, buildSimpleSignal, buildDenseMcu, buildKeepoutAntenna, buildCongestedTwoLayer, buildSdram4Layer, computeSdramMetrics };
+module.exports = { buildBoards, buildV57Boards, buildV58Boards, buildNegotiationBottleneck, buildQfpEscape, buildV58DenseQfp, buildV58DenseRealistic, buildV58CoupledDiff, buildV58BgaEscape, buildV58RiverSdram, validateResult, measureBoard, runV58DenseBenchmark, runV58DenseRealisticBenchmark, runSuite, printTable, buildSimpleSignal, buildDenseMcu, buildKeepoutAntenna, buildCongestedTwoLayer, buildSdram4Layer, computeSdramMetrics, computeStage9Metrics };

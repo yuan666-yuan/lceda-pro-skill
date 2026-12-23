@@ -21,15 +21,42 @@ const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
 const round = (v, p) => Math.round(v * 10 ** (p || 2)) / 10 ** (p || 2);
 const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
 const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
+const { padGeometry } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
+  if (typeof require === 'function') return require('../lib/pad_geometry.js');
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/pad_geometry.js', 'lib/pad_geometry.js', '../lib/pad_geometry.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/pad_geometry.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/pad_geometry.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'PAD_GEOMETRY_MODULE_UNAVAILABLE' });
+})();
 
 const DEFAULTS = {
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^SGND$', '^CGND$', '^FGND$', '^VSS', '^0V$'],
     power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^\\+?1V8', '^PWR', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
-    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^DCDC_?SW', '^BOOT\\d*$', '^BST\\d*$'],
+    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^DCDC_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
-    highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^HSE', '^LSE', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', 'MISO$', '^MOSI', 'MOSI$', '^SCK', 'SCK$', '^SCLK', 'SCLK$', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^SWDIO', 'SWDIO$', '^SWCLK', 'SWCLK$', '^JTAG', '^CAN_?[HL]$', '^RS485'],
+    lowSpeed: ['^SWD', 'SWDIO$', 'SWCLK$', '^JTAG', '^(JTAG_?|J)?(TCK|TMS|TDI|TDO|N?TRST)$'],
+    highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^HSE', '^LSE', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', 'MISO$', '^MOSI', 'MOSI$', '^SCK', 'SCK$', '^SCLK', 'SCLK$', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^CAN_?[HL]$', '^RS485'],
     diffPairs: [['USB_DP', 'USB_DM']],
     autoDetectDiffPairs: true,
   },
@@ -70,18 +97,30 @@ const matchers = (list) => (Array.isArray(list) ? list : []).map((p) => {
   try { return new RegExp(String(p)); } catch (e) { W.push('忽略无效匹配正则: ' + String(p)); return null; }
 }).filter(Boolean);
 const matchAny = (list, s) => matchers(list).some((r) => r.test(String(s || '')));
-function classifyNet(n) {
-  if (!n) return 'signal';
-  if (matchAny(NP.ground, n)) return 'ground';
-  if (matchAny(NP.switching, n)) return 'switching';
-  if (matchAny(NP.highCurrent, n)) return 'highCurrent';
-  if (matchAny(NP.power, n)) return 'power';
-  if (matchAny(NP.analogSensitive, n)) return 'analogSensitive';
-  if (matchAny(NP.highSpeed, n)) return 'highSpeed';
-  return 'signal';
+function classifyNetDetailed(n, argsNetClass, profileNetClass) {
+  const net = String(n || '');
+  for (const [source, map] of [['args.netClass', argsNetClass], ['profile.netClass', profileNetClass]]) {
+    if (!isObj(map)) continue;
+    const entries = [];
+    for (const [key, value] of Object.entries(map)) {
+      if (Array.isArray(value)) for (const token of value) entries.push({ token: String(token), cls: key });
+      else if (typeof value === 'string' && value) entries.push({ token: key, cls: value });
+    }
+    const exact = entries.find((e) => e.token === net);
+    if (exact) return { class: exact.cls, classSource: source, classOverride: { source, match: exact.token, matchType: 'exact' } };
+    for (const e of entries) {
+      try { if (new RegExp(e.token).test(net)) return { class: e.cls, classSource: source, classOverride: { source, match: e.token, matchType: 'regex' } }; } catch (err) { /* ignore invalid override regex */ }
+    }
+  }
+  if (!net) return { class: 'signal', classSource: 'default' };
+  for (const cls of ['ground', 'switching', 'highCurrent', 'power', 'analogSensitive', 'lowSpeed', 'highSpeed']) {
+    if (matchAny(NP[cls], net)) return { class: cls, classSource: 'netPatterns' };
+  }
+  return { class: 'signal', classSource: 'default' };
 }
-const targetWidth = (cls) => num(WIDTH[cls], num(WIDTH.signal, 6));
-const viaClass = (cls) => (cls === 'ground' ? 'power' : (cls === 'highSpeed' || cls === 'analogSensitive') ? 'signal' : cls);
+function classifyNet(n) { return classifyNetDetailed(n, A.netClass, A.profile && A.profile.netClass).class; }
+const targetWidth = (cls) => cls === 'lowSpeed' ? num(WIDTH.signal, 6) : num(WIDTH[cls], num(WIDTH.signal, 6));
+const viaClass = (cls) => (cls === 'ground' ? 'power' : (cls === 'lowSpeed' || cls === 'highSpeed' || cls === 'analogSensitive') ? 'signal' : cls);
 const targetVia = (cls) => VIA[viaClass(cls)] || VIA.signal || { hole: 12, diameter: 20 };
 function toMil(v, unit) {
   const u = String(unit || 'mm').toLowerCase();
@@ -307,6 +346,8 @@ try {
   const padNetCount = new Map();
   const padRecords = [];
   const padExits = [];
+  let invalidPadCount = 0;
+  const invalidPadsSample = [];
   const minPadExit = num(RT.minPadExitMil, 12);
   for (const c of rawComps) {
     try {
@@ -324,32 +365,42 @@ try {
         if (net) { nets.push(net); padNetCount.set(net, (padNetCount.get(net) || 0) + 1); }
         if (padRecords.length < 10000) {
           try {
-            const px = round(num(p.getState_X(), 0), 3), py = round(num(p.getState_Y(), 0), 3);
-            const pLayer = num(p.getState_Layer(), null);
-            let pw = null, ph = null, layerIds = null;
-            try {
-              const g = p.getState_Pad && p.getState_Pad();
-              if (g) {
-                if (g.bbox && typeof g.bbox.minX === 'number') { pw = round(g.bbox.maxX - g.bbox.minX, 2); ph = round(g.bbox.maxY - g.bbox.minY, 2); }
-                else if (typeof g.width === 'number' && typeof g.height === 'number') { pw = round(g.width, 2); ph = round(g.height, 2); }
-                if (Array.isArray(g.layerIds)) layerIds = g.layerIds;
-                else if (Array.isArray(g.layers)) layerIds = g.layers;
-              }
-            } catch (e) { /* optional pad shape */ }
+            const pg = padGeometry(p);
+            const px = pg.x != null ? round(pg.x, 3) : round(num(p.getState_X(), 0), 3);
+            const py = pg.y != null ? round(pg.y, 3) : round(num(p.getState_Y(), 0), 3);
+            const pLayer = pg.layer != null ? pg.layer : num(p.getState_Layer(), null);
+            const pw = pg.valid ? round(pg.width, 2) : null;
+            const ph = pg.valid ? round(pg.height, 2) : null;
+            const layerIds = pg.layerIds;
+            const padBox = pg.valid
+              ? { minX: round(pg.bbox.minX, 3), minY: round(pg.bbox.minY, 3), maxX: round(pg.bbox.maxX, 3), maxY: round(pg.bbox.maxY, 3) }
+              : null;
             const padNumber = String(p.getState_PadNumber());
-            padRecords.push({ designator, padNumber, net, x: px, y: py, layer: pLayer, width: pw, height: ph, layerIds });
-            const isSingleSmd = (!layerIds || layerIds.length <= 1) && pw != null && ph != null;
+            const geomOk = pg.valid && pw != null && ph != null && Array.isArray(layerIds) && layerIds.length > 0;
+            if (!geomOk) {
+              invalidPadCount += 1;
+              if (invalidPadsSample.length < 20) {
+                invalidPadsSample.push({ designator, padNumber, reason: pg.valid ? 'MISSING_LAYER_IDS' : (pg.reason || 'UNKNOWN') });
+              }
+            }
+            padRecords.push({ designator, padNumber, net, x: px, y: py, layer: pLayer, width: pw, height: ph, layerIds, bbox: padBox });
+            const isSingleSmd = geomOk && !pg.isThroughHole && layerIds.length === 1;
             if (net && isSingleSmd && Math.abs(pw - ph) >= 3 && padExits.length < 4000) {
               const axis = pw >= ph ? 'H' : 'V';
               const sgn = axis === 'H' ? (px >= cx ? 1 : -1) : (py >= cy ? 1 : -1);
               const dist = round(Math.max(Math.max(pw, ph) / 2 + 8, minPadExit), 1);
               padExits.push({
-                designator, padNumber, net, layer: pLayer || (layerIds && layerIds[0]) || 1,
+                designator, padNumber, net, layer: layerIds[0] || pLayer || 1,
                 axis, exitX: round(px + (axis === 'H' ? sgn * dist : 0), 2), exitY: round(py + (axis === 'V' ? sgn * dist : 0), 2),
                 minStubMil: minPadExit,
               });
             }
-          } catch (e) { /* ignore single pad */ }
+          } catch (e) {
+            invalidPadCount += 1;
+            if (invalidPadsSample.length < 20) {
+              invalidPadsSample.push({ designator, padNumber: '', reason: 'PAD_READ_EXCEPTION' });
+            }
+          }
         }
       }
       comps.push({ designator, box, rawPadCount: pads.length, nets: Array.from(new Set(nets)) });
@@ -474,7 +525,24 @@ try {
     projectSource: projectFloors.source,
   };
   // ---------- AI 手工走线用的坐标/障碍背景（只读） ----------
-  const routeGeometry = { coordinates: 'mil', pads: padRecords.slice(), ratlines: before.items.slice(), lines: [], vias: [], polylineCount: 0, truncated: false };
+  const routeContextStatus = invalidPadCount > 0 ? 'INVALID' : 'VALID';
+  const routeGeometry = {
+    coordinates: 'mil',
+    status: routeContextStatus,
+    valid: invalidPadCount === 0,
+    invalidPadCount,
+    pads: padRecords.slice(),
+    ratlines: before.items.slice(),
+    lines: [],
+    vias: [],
+    polylineCount: 0,
+    truncated: false,
+  };
+  if (invalidPadCount > 0) {
+    routeGeometry.invalidReason = 'PAD_GEOMETRY_INCOMPLETE';
+    routeGeometry.invalidPadsSample = invalidPadsSample;
+    W.push('routeContext 标记为 INVALID：' + invalidPadCount + '/' + padRecords.length + ' 个焊盘几何缺失（width/height/bbox/layerIds 为 null），请勿直接送入求解器');
+  }
   if (A.includeGeometry !== false) {
     try {
       const lines = (await eda.pcb_PrimitiveLine.getAll()) || [];
@@ -508,7 +576,7 @@ try {
   }
   const netPlan = [];
   for (const name of netNames) {
-    const cls = classifyNet(name);
+    const classInfo = classifyNetDetailed(name, A.netClass, A.profile && A.profile.netClass), cls = classInfo.class;
     const rat = pendingMap.get(name) || { count: 0, length: 0 };
     const configuredWidthMil = round(targetWidth(cls), 2);
     const wMil = round(Math.max(configuredWidthMil, traceFloorMil), 2);
@@ -520,17 +588,19 @@ try {
     else if (routeMode === 'no-ground' && cls === 'ground') reason = 'ground-left-for-pour';
     else if (routeMode === 'signals' && (cls === 'ground' || cls === 'power' || cls === 'highCurrent' || cls === 'switching')) reason = 'not-a-signal-net';
     else { willRoute = true; reason = 'will-route'; }
-    netPlan.push({
+    const planItem = {
       net: name, class: cls, widthMil: wMil, configuredWidthMil, widthAdjusted: wMil > configuredWidthMil, via: planVia(cls),
       estimatedCurrentA: { outer10C: ipc2152CurrentA(wMil, copperOz.outerOz, 10, false), outer20C: ipc2152CurrentA(wMil, copperOz.outerOz, 20, false), inner10C: ipc2152CurrentA(wMil, copperOz.innerOz || copperOz.outerOz, 10, true) },
       ratlines: rat.count, ratlineLength: round(rat.length, 2), willRoute, reason, pads: padNetCount.get(name) || 0,
-    });
+    };
+    if (classInfo.classOverride) { planItem.classSource = classInfo.classSource; planItem.classOverride = classInfo.classOverride; }
+    netPlan.push(planItem);
   }
   const widthAdjusted = netPlan.filter((n) => n.widthAdjusted).map((n) => n.net);
   if (widthAdjusted.length) W.push('以下网络的计划线宽已按工程 DRC/工艺下限提高到 ' + traceFloorMil + 'mil：' + widthAdjusted.slice(0, 12).join('、') + (widthAdjusted.length > 12 ? ' 等 ' + widthAdjusted.length + ' 个' : ''));
   const byClass = (cls) => netPlan.filter((n) => n.class === cls);
   const powerNets = byClass('power'), groundNets = byClass('ground'), highCurrentNets = byClass('highCurrent');
-  const switchingNets = byClass('switching'), analogSensitiveNets = byClass('analogSensitive'), highSpeedNets = byClass('highSpeed');
+  const switchingNets = byClass('switching'), analogSensitiveNets = byClass('analogSensitive'), highSpeedNets = byClass('highSpeed'), lowSpeedNets = byClass('lowSpeed');
   const powerCandidates = netPlan.filter((n) => n.class === 'signal' && SUSPECT_POWER.test(n.net));
   const willRoute = netPlan.filter((n) => n.willRoute);
 
@@ -651,6 +721,23 @@ try {
   }
   routeGeometry.viaBudget = viaBudget;
   routeGeometry.groundStrategy = groundStrategy;
+  // v5.8 8.5 返工：routeContext 产出 expectedCopperNets 并被 pcb_route_solve 上下文门禁实际消费。
+  // 声明 = 本次实际读到的 lines/vias 铜网集合；裁剪上下文时若删掉声明中的电源/地/时钟铜，
+  // 求解器返回 CONTEXT_INCOMPLETE，避免把被清空的上下文当空板生成假候选。
+  // includeGeometry=false 或几何截断/折线未展开时 contextComplete=false 且不伪造完整声明。
+  if (A.includeGeometry !== false) {
+    const copperNets = new Set();
+    for (const l of routeGeometry.lines) if (l.net) copperNets.add(l.net);
+    for (const v of routeGeometry.vias) if (v.net) copperNets.add(v.net);
+    routeGeometry.expectedCopperNets = Array.from(copperNets).sort();
+    routeGeometry.contextComplete = !routeGeometry.truncated && !routeGeometry.polylineCount;
+    if (!routeGeometry.contextComplete) {
+      W.push('routeContext.contextComplete=false：几何' + (routeGeometry.truncated ? '已截断' : '含未展开折线铜') + '，expectedCopperNets 只覆盖已展开 lines/vias；送求解器前请保留声明，门禁会核对关键铜是否缺失');
+    }
+  } else {
+    routeGeometry.contextComplete = false;
+    W.push('includeGeometry=false：routeContext 未产出 expectedCopperNets 声明，contextComplete=false；直接送 pcb_route_solve 会被上下文门禁拒绝，请先以 includeGeometry=true 重新规划或显式提供声明');
+  }
 
   // ---------- 差分对（显式 profile + 自动发现 + DRC） ----------
   let drcPairs = [];
@@ -728,16 +815,19 @@ try {
     summary: {
       totalNets: netNames.length, totalRatlines: before.total, ratlineLength: before.length,
       ground: groundNets.length, power: powerNets.length, highCurrent: highCurrentNets.length, switching: switchingNets.length,
-      analogSensitive: analogSensitiveNets.length, highSpeed: highSpeedNets.length, signal: byClass('signal').length,
+      analogSensitive: analogSensitiveNets.length, highSpeed: highSpeedNets.length, lowSpeed: lowSpeedNets.length, signal: byClass('signal').length,
       powerCandidates: powerCandidates.length, diffPairsProfile: profilePairs.length, diffPairsAuto: autoPairs.length, diffPairsDrc: drcPairs.length,
       keepoutComponents: keepoutComponents.length, keepoutRegions: regionList.length, willRoute: willRoute.length,
       notRouted: netPlan.filter((n) => !n.willRoute && n.ratlines > 0).length,
+      totalPads: padRecords.length, validPads: padRecords.length - invalidPadCount, invalidPads: invalidPadCount,
+      routeContextStatus,
     },
     requiresConfirmation: true,
     multiGroundAdvisory,
     questions,
     netPlan,
-    powerNets, groundNets, highCurrentNets, switchingNets, analogSensitiveNets, highSpeedNets, powerCandidates,
+    powerNets, groundNets, highCurrentNets, switchingNets, analogSensitiveNets, highSpeedNets, lowSpeedNets, powerCandidates,
+    netClassOverrides: netPlan.filter((n) => n.classOverride).map((n) => ({ net: n.net, class: n.class, classSource: n.classSource, classOverride: n.classOverride })),
     diffPairs: { profile: profilePairs, auto: autoPairs, drc: drcPairs, missingInDrc: allMissingDiff },
     keepoutComponents,
     keepoutRegions: regionList,

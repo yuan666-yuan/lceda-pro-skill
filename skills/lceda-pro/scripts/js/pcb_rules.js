@@ -19,8 +19,9 @@ const DEFAULTS = {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^VSS', '^0V$'],
     power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
-    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT\\d*$', '^BST\\d*$'],
+    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
+    lowSpeed: ['^SWD', 'SWDIO$', 'SWCLK$', '^JTAG', '^(JTAG_?|J)?(TCK|TMS|TDI|TDO|N?TRST)$'],
     highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', '^MOSI', '^SCK', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^CAN_?[HL]$', '^RS485'],
   },
 };
@@ -34,16 +35,28 @@ function deepMerge(b, o) {
 const P = deepMerge(DEFAULTS, A.profile || {});
 const NP = P.netPatterns || {};
 const matchAny = (list, s) => (Array.isArray(list) ? list : []).some((p) => { try { return (p instanceof RegExp ? p : new RegExp(String(p))).test(String(s || '')); } catch (e) { return false; } });
-function classifyNet(n) {
-  if (!n) return 'signal';
-  if (matchAny(NP.ground, n)) return 'ground';
-  if (matchAny(NP.switching, n)) return 'switching';
-  if (matchAny(NP.highCurrent, n)) return 'highCurrent';
-  if (matchAny(NP.power, n)) return 'power';
-  if (matchAny(NP.analogSensitive, n)) return 'analogSensitive';
-  if (matchAny(NP.highSpeed, n)) return 'highSpeed';
-  return 'signal';
+function classifyNetDetailed(n, argsNetClass, profileNetClass) {
+  const net = String(n || '');
+  for (const [source, map] of [['args.netClass', argsNetClass], ['profile.netClass', profileNetClass]]) {
+    if (!isObj(map)) continue;
+    const entries = [];
+    for (const [key, value] of Object.entries(map)) {
+      if (Array.isArray(value)) for (const token of value) entries.push({ token: String(token), cls: key });
+      else if (typeof value === 'string' && value) entries.push({ token: key, cls: value });
+    }
+    const exact = entries.find((e) => e.token === net);
+    if (exact) return { class: exact.cls, classSource: source, classOverride: { source, match: exact.token, matchType: 'exact' } };
+    for (const e of entries) {
+      try { if (new RegExp(e.token).test(net)) return { class: e.cls, classSource: source, classOverride: { source, match: e.token, matchType: 'regex' } }; } catch (err) { /* ignore invalid override regex */ }
+    }
+  }
+  if (!net) return { class: 'signal', classSource: 'default' };
+  for (const cls of ['ground', 'switching', 'highCurrent', 'power', 'analogSensitive', 'lowSpeed', 'highSpeed']) {
+    if (matchAny(NP[cls], net)) return { class: cls, classSource: 'netPatterns' };
+  }
+  return { class: 'signal', classSource: 'default' };
 }
+function classifyNet(n) { return classifyNetDetailed(n, A.netClass, A.profile && A.profile.netClass).class; }
 async function snapshot() {
   try {
     const p = await eda.dmt_Project.getCurrentProjectInfo();
@@ -88,6 +101,7 @@ try {
     power: classPrefix + 'POWER',
     analogSensitive: classPrefix + 'ANALOG',
     highSpeed: classPrefix + 'HIGH_SPEED',
+    lowSpeed: classPrefix + 'LOW_SPEED',
   };
 
   // 按分类汇总目标网络类（可通过 A.netClasses 覆盖/追加）
@@ -179,6 +193,10 @@ try {
     netClasses: { created: createdClasses, updated: updatedClasses, skipped: skippedClasses, failed: failedClasses },
     equalLengthGroups: { created: createdGroups, updated: updatedGroups, skipped: skippedGroups, failed: failedGroups },
     ruleConfigSnapshot,
+    netClassOverrides: allNets.map((net) => {
+      const info = classifyNetDetailed(net, A.netClass, A.profile && A.profile.netClass);
+      return info.classOverride ? { net, class: info.class, classSource: info.classSource, classOverride: info.classOverride } : null;
+    }).filter(Boolean),
   }, 'DRC 规则同步完成：新建网络类 ' + createdClasses.length + '，追加 ' + updatedClasses.length + '，等长组新建 ' + createdGroups.length);
 } catch (e) {
   return fail(codeOf(e), msgOf(e), await snapshot());

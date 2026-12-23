@@ -49,6 +49,96 @@ async function waitProject(timeoutMs) {
   try { return await eda.dmt_Project.getCurrentProjectInfo(); } catch (e) { return null; }
 }
 
+function optionalState(component, method) {
+  try { return component && typeof component[method] === 'function' ? component[method]() : undefined; }
+  catch (e) { return undefined; }
+}
+function isDnp(value) {
+  if (value === false || value === 0) return true;
+  return typeof value === 'string' && /^(false|no|0)$/i.test(value.trim());
+}
+function groupAnalysisItems(items) {
+  const groups = new Map();
+  for (const item of items) {
+    const key = [item.lcscStatus, item.lcsc, item.libraryType, item.jlcLibraryCategory].join('|');
+    if (!groups.has(key)) groups.set(key, {
+      lcsc: item.lcsc,
+      lcscStatus: item.lcscStatus,
+      libraryType: item.libraryType,
+      jlcLibraryCategory: item.jlcLibraryCategory,
+      count: 0,
+      designators: [],
+    });
+    const group = groups.get(key);
+    group.count += 1;
+    group.designators.push(item.designator);
+  }
+  return Array.from(groups.values());
+}
+async function analyzeLoadedSchematicComponents() {
+  const empty = {
+    status: 'UNMEASURED',
+    scope: 'LOADED_SCHEMATIC_PAGES',
+    components: [],
+    groups: { included: [], dnp: [] },
+    invalidLcsc: [],
+    missingLcsc: [],
+    commercial: { stock: 'UNMEASURED', price: 'UNMEASURED' },
+  };
+  try {
+    if (!eda.sch_PrimitiveComponent || typeof eda.sch_PrimitiveComponent.getAll !== 'function') {
+      return Object.assign(empty, { error: 'eda.sch_PrimitiveComponent.getAll 不可用' });
+    }
+    // allSchematicPages=true 仍只读取已加载图页；不打开图页、不修改工程。
+    const components = (await eda.sch_PrimitiveComponent.getAll('part', true)) || [];
+    const items = components.map((component, index) => {
+      const other = optionalState(component, 'getState_OtherProperty') || {};
+      const supplierValue = optionalState(component, 'getState_SupplierId');
+      const supplierFallback = other.supplierId != null ? other.supplierId : other['Supplier Part'];
+      const rawLcsc = supplierValue == null || String(supplierValue).trim() === '' ? supplierFallback : supplierValue;
+      const lcscText = rawLcsc == null ? '' : String(rawLcsc).trim();
+      const lcscStatus = !lcscText ? 'UNMEASURED' : (/^C\d+$/.test(lcscText) ? 'VALID' : 'INVALID');
+      const rawLibraryType = other.libraryType != null ? other.libraryType
+        : (other.jlcLibraryCategory != null ? other.jlcLibraryCategory
+          : (component.libraryType != null ? component.libraryType : component.jlcLibraryCategory));
+      const libraryType = rawLibraryType == null || String(rawLibraryType).trim() === '' ? 'UNMEASURED' : String(rawLibraryType);
+      const jlcLibraryCategory = libraryType === 'standard' ? 'STANDARD' : (libraryType === 'extend' ? 'EXTEND' : 'UNMEASURED');
+      const addIntoBom = optionalState(component, 'getState_AddIntoBom');
+      return {
+        primitiveId: String(optionalState(component, 'getState_PrimitiveId') || ('loaded-' + (index + 1))),
+        designator: String(optionalState(component, 'getState_Designator') || 'UNMEASURED'),
+        lcsc: lcscText || 'UNMEASURED',
+        lcscStatus,
+        addIntoBom: addIntoBom == null ? 'UNMEASURED' : addIntoBom,
+        dnp: isDnp(addIntoBom),
+        libraryType,
+        jlcLibraryCategory,
+      };
+    });
+    const dnp = items.filter((item) => item.dnp);
+    const included = items.filter((item) => !item.dnp);
+    return {
+      status: 'MEASURED',
+      scope: 'LOADED_SCHEMATIC_PAGES',
+      summary: {
+        total: items.length,
+        included: included.length,
+        dnp: dnp.length,
+        invalidLcsc: items.filter((item) => item.lcscStatus === 'INVALID').length,
+        missingLcsc: items.filter((item) => item.lcscStatus === 'UNMEASURED').length,
+        libraryTypeUnmeasured: items.filter((item) => item.libraryType === 'UNMEASURED').length,
+      },
+      components: items,
+      groups: { included: groupAnalysisItems(included), dnp: groupAnalysisItems(dnp) },
+      invalidLcsc: items.filter((item) => item.lcscStatus === 'INVALID'),
+      missingLcsc: items.filter((item) => item.lcscStatus === 'UNMEASURED'),
+      commercial: { stock: 'UNMEASURED', price: 'UNMEASURED' },
+    };
+  } catch (e) {
+    return Object.assign(empty, { error: msgOf(e) });
+  }
+}
+
 try {
   if (!A.outputDir || typeof A.outputDir !== 'string') return fail('INVALID_ARGS', '缺少必填参数 outputDir（绝对输出目录）', null);
   const dir = normalizeDir(A.outputDir);
@@ -108,7 +198,8 @@ try {
   if (exists === false) W.push('落盘后存在性校验为 false：请人工确认 ' + fullPath);
   if (fileType === 'csv') W.push('csv 内容为带 BOM(FF FE) 的 UTF-16LE 制表符分隔文本，按 UTF-16LE + Tab 解析');
 
-  return ok(await snapshot(), { source, fileType, file: { name: outName, size: bom.size }, savedPath: fullPath, exists, dirReady }, 'BOM 已导出：' + fullPath);
+  const analysis = await analyzeLoadedSchematicComponents();
+  return ok(await snapshot(), { source, fileType, file: { name: outName, size: bom.size }, savedPath: fullPath, exists, dirReady, analysis }, 'BOM 已导出：' + fullPath);
 } catch (e) {
   return fail(codeOf(e), msgOf(e), await snapshot());
 }

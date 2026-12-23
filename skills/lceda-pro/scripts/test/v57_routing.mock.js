@@ -1,7 +1,7 @@
 // v57_routing.mock.js — v5.7 布线（PathFinder-lite 协商 / QFP 成组逃逸 / 回流孔建议 / 135° 梯形蛇形）离线回归
 // 运行：node scripts/test/v57_routing.mock.js
 // 全部为离线 mock / 纯函数测试：不启动嘉立创画布、不调用官方自动布线、不写任何 PCB。
-// 「v5.6 逐字段一致」对照的是 ..\..\..\..\v56-baseline\lceda-pro 的对应 solver（同 workspace 下的只读基线）。
+// 「v5.6 逐字段一致」对照的是 scripts/test/fixtures/v56_pcb_route_solve.js（从只读基线原样复制并内嵌于本包）。
 'use strict';
 const assert = require('assert');
 const fs = require('fs');
@@ -11,8 +11,7 @@ const bench = require('./route_benchmark.js');
 
 const ROOT = path.resolve(__dirname, '..', '..');
 const JS_DIR = path.join(ROOT, 'scripts', 'js');
-const V56_SOLVER = path.resolve(ROOT, '..', '..', 'v56-baseline', 'lceda-pro', 'scripts', 'js', 'pcb_route_solve.js');
-const V56_PLAN = path.resolve(ROOT, '..', '..', 'v56-baseline', 'lceda-pro', 'scripts', 'js', 'pcb_route_plan.js');
+const V56_SOLVER = path.join(__dirname, 'fixtures', 'v56_pcb_route_solve.js');
 
 let passed = 0, failed = 0;
 const tests = [];

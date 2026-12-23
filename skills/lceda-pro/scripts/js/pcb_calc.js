@@ -1,7 +1,7 @@
 // lceda-pro skill / pcb_calc.js (v4.0) — 离线 PCB 工程计算器（纯函数，不依赖画布/EDA）
 //
 // 来源与许可：从 yyy-skill（MIT, Copyright (c) 2026 shizhiyuan）的
-// scripts/pcb_calc.py 移植并改写为 Node.js（输出/参数做了 JS 化）；见 THIRD-PARTY-NOTICES.md。
+// 工程计算器移植并改写为 Node.js（输出/参数做了 JS 化）；见 THIRD-PARTY-NOTICES.md。
 // 公式是 IPC-2221 / IPC-2141 / 常用近似式，只能作为设计初筛；最终以板厂叠层/阻抗报告、
 // 器件手册和实测为准。
 //

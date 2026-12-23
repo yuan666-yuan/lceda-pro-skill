@@ -8,13 +8,13 @@
 
 | 做不到 | 影响 | 怎么办 |
 | --- | --- | --- |
-| **SPICE 仿真** | CLI 没有直接执行 SPICE 的命令 | 在编辑器里手动跑，或用外部仿真器。报告里写「未仿真」 |
-| **PCB 电磁 / 热仿真** | 嘉立创EDA 不提供 | 导出设计（STEP / Gerber / 叠层）后用外部工具，如 KiPI |
+| **SPICE 仿真** | 本包无内建仿真器，桥接接口已定义但未真跑（UNMEASURED） | 按 [external-bridges.md](external-bridges.md) 导出 deck 喂外部 ngspice，断言门禁判定；没跑就写「未仿真」 |
+| **PCB 电磁 / 热仿真** | 嘉立创EDA 不提供，本包只有打包/回读接口（UNMEASURED） | 按 [external-bridges.md](external-bridges.md) 打包叠层+Gerber+功耗表喂 KiPI/OpenEMS 类外部求解器 |
 | **3D 光追渲染图** | 只能在客户端界面手动打开预览 | 需要图就让用户自己在界面里出 |
 | **纯 GUI 步骤** | 导入 `.eext` 扩展、部分交互式确认框 | 停下，把步骤交给用户 |
 | **浏览器 / 在线版** | 没有桌面 CLI 会话 | 只能用桌面客户端 |
 
-演示视频里的电路仿真和 PCB 仿真通常是**手动操作 + KiPI**，不是 CLI 自动产出的。
+演示视频里的电路仿真和 PCB 仿真通常是**手动操作 + KiPI**，不是 CLI 自动产出的。本包的外部桥接说明（[external-bridges.md](external-bridges.md)）只定义对接与判定格式，未真跑前一律 UNMEASURED。
 不要因为看到视频就以为这条链能全自动。
 
 ---
@@ -50,7 +50,7 @@ DRC 只看几何规则。以下它**看不到**：
 - 晶振/开关电源回路面积过大
 - 差分对内等长、对间间距
 
-这些要靠[PCB 规则表](block-rules.md)人工核，或在 EDA 里实测。
+这些要靠 PCB 规则表人工核，或在 EDA 里实测。
 
 ### 2.4 截图不能作为证据
 

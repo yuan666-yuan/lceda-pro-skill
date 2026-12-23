@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const calc = require('./pcb_calc.js');
+const { runDeliverySoftGates } = require('../lib/delivery_soft_gates.js');
 
 const MIL_PER_MM = 1 / 0.0254;
 const round = (v, p) => Math.round(v * 10 ** (p || 2)) / 10 ** (p || 2);
@@ -289,6 +290,26 @@ function runDeliveryCheck(input, opts) {
     unexecuted.push('bomCplReconciliation（未提供原生器件清单或 BOM/CPL CSV，跳过四方对账）');
   }
 
+
+  // 7) v5.8 第10段可选软门禁：BOM 阶梯价/SMT 换料费、USB 首烧预警、接口线序清单。
+  // 软门禁只提示（warning/info），不改变 ok 判定；价格/清单数据缺失标 UNMEASURED。
+  // 显式 softGates:false 可关闭；默认开启但 findings 仅在有相关输入或显式开启时并入，
+  // 避免无数据时给旧工作流刷 UNMEASURED 警告（softGates 字段始终给出状态）。
+  const softInput = Object.assign({}, input, o);
+  const softGates = (o.softGates === false || (input && input.softGates === false))
+    ? { status: 'DISABLED', findings: [] }
+    : runDeliverySoftGates({
+        bomLines: softInput.bomLines, boardQty: softInput.boardQty,
+        smtChangeFeePerPart: softInput.smtChangeFeePerPart,
+        components: Array.isArray(softInput.components) ? softInput.components : g.nativeComps.map((d) => ({ designator: d })),
+        nets: softInput.nets || softInput.netNames,
+        interfaces: softInput.interfaces,
+      });
+  const softRelevant = o.softGates === true || (input && input.softGates === true)
+    || softInput.bomLines || softInput.interfaces
+    || (Array.isArray(softInput.components) && softInput.components.some((c) => c && (c.library || c.value || c.mpn)));
+  if (softRelevant && softGates.findings) for (const f of softGates.findings) findings.push(f);
+
   const errorCount = findings.filter((f) => f.severity === 'error').length;
   return {
     ok: errorCount === 0,
@@ -303,13 +324,14 @@ function runDeliveryCheck(input, opts) {
     teardropReport,
     deliverables,
     reconciliation,
+    softGates,
     manifest,
     findings,
   };
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { runDeliveryCheck, extractGeometry, extractDesignatorsFromCsv, sha256File };
+  module.exports = { runDeliveryCheck, extractGeometry, extractDesignatorsFromCsv, sha256File, runDeliverySoftGates };
 }
 
 if (require.main === module) {

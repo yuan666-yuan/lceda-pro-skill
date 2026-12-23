@@ -46,21 +46,43 @@
 
 const CRITICAL_PATTERNS = [
   ['ground', [/^GND/i, /^AGND$/i, /^DGND$/i, /^PGND$/i, /^GNDA$/i, /^GNDD$/i, /^SGND$/i, /^CGND$/i, /^FGND$/i, /^VSS/i, /^0V$/i]],
-  ['switching', [/^SW\d*$/i, /^LX\d*$/i, /^PH\d*$/i, /^PHASE/i, /^BUCK_?SW/i, /^BOOST_?SW/i, /^DCDC_?SW/i, /^BOOT\d*$/i, /^BST\d*$/i]],
+  ['switching', [/^SW\d*$/i, /^LX\d*$/i, /^PH\d*$/i, /^PHASE/i, /^BUCK_?SW/i, /^BOOST_?SW/i, /^DCDC_?SW/i, /^BOOT_?CAP/i, /^BST\d*$/i]],
   ['highCurrent', [/^MOTOR/i, /^VCHG/i, /^BAT_?P/i, /^VDRV/i, /^COIL/i, /^HEATER/i]],
   ['power', [/^VCC/i, /^VDD/i, /^VBAT/i, /^VIN/i, /^VBUS/i, /^VSYS/i, /^VOUT/i, /^VCORE/i, /^\+?3V3/i, /^\+?5V/i, /^\+?12V/i, /^\+?24V/i, /^\+?1V8/i, /^PWR/i, /^AVDD/i, /^DVDD/i, /^VREF/i]],
   ['analogSensitive', [/^FB\d*$/i, /^VFB/i, /^VSENSE/i, /^COMP\d*$/i, /^ADC/i, /^AIN/i, /^MIC/i, /^AUDIO/i, /^NTC/i, /^IREF/i]],
   ['crystal', [/^XTAL/i, /^OSC/i, /^HSE/i, /^LSE/i, /^XIN$/i, /^XOUT$/i]],
   ['diffPair', [/^(USB_?D[PN]|D[+-]|HDMI.*[PN]|ETH.*[PN]|CAN_?[HL]|RS485_?[AB])$/i, /(_DP|_DM|_P|_N)$/i]],
-  ['highSpeed', [/^CLK/i, /CLK$/i, /^USB/i, /^MISO/i, /MISO$/i, /^MOSI/i, /MOSI$/i, /^SCK/i, /SCK$/i, /^SCLK/i, /SCLK$/i, /^QSPI/i, /^SDIO/i, /^ETH_/i, /^MIPI/i, /^HDMI/i, /^DDR/i, /^SWDIO/i, /SWDIO$/i, /^SWCLK/i, /SWCLK$/i, /^JTAG/i, /^CAN/i, /^RS485/i]],
+  ['lowSpeed', [/^SWD/i, /SWDIO$/i, /SWCLK$/i, /^JTAG/i, /^(JTAG_?|J)?(TCK|TMS|TDI|TDO|N?TRST)$/i]],
+  ['highSpeed', [/^CLK/i, /CLK$/i, /^USB/i, /^MISO/i, /MISO$/i, /^MOSI/i, /MOSI$/i, /^SCK/i, /SCK$/i, /^SCLK/i, /SCLK$/i, /^QSPI/i, /^SDIO/i, /^ETH_/i, /^MIPI/i, /^HDMI/i, /^DDR/i, /^CAN/i, /^RS485/i]],
 ];
 
-function classifyNet(net) {
+function classifyNetDetailed(net, argsNetClass, profileNetClass) {
   const n = String(net || '');
-  for (const [cls, pats] of CRITICAL_PATTERNS) {
-    if (pats.some((p) => p.test(n))) return cls;
+  // 两种零依赖映射均可用：{NET:'class', '^PREFIX':'class'} 或 {class:['NET','^PREFIX']}。
+  // args 整体优先于 profile；同一来源内精确网名优先于正则。
+  for (const [source, map] of [['args.netClass', argsNetClass], ['profile.netClass', profileNetClass]]) {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) continue;
+    const entries = [];
+    for (const [key, value] of Object.entries(map)) {
+      if (Array.isArray(value)) for (const token of value) entries.push({ token: String(token), cls: key });
+      else if (typeof value === 'string' && value) entries.push({ token: key, cls: value });
+    }
+    const exact = entries.find((e) => e.token === n);
+    if (exact) return { class: exact.cls, classSource: source, classOverride: { source, match: exact.token, matchType: 'exact' } };
+    for (const e of entries) {
+      try { if (new RegExp(e.token).test(n)) return { class: e.cls, classSource: source, classOverride: { source, match: e.token, matchType: 'regex' } }; } catch (err) { /* 无效覆盖正则忽略，沿用内置分类 */ }
+    }
   }
-  return 'signal';
+  for (const [cls, pats] of CRITICAL_PATTERNS) {
+    if (pats.some((p) => p.test(n))) return { class: cls, classSource: 'netPatterns' };
+  }
+  return { class: 'signal', classSource: 'default' };
+}
+function classifyNet(net, argsNetClass, profileNetClass) { return classifyNetDetailed(net, argsNetClass, profileNetClass).class; }
+const isOrdinaryClass = (cls) => cls === 'signal' || cls === 'lowSpeed';
+function addClassOverrideEvidence(item, info) {
+  if (info && info.classOverride) { item.classSource = info.classSource; item.classOverride = info.classOverride; }
+  return item;
 }
 
 const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
@@ -123,6 +145,19 @@ function polylineLength(pts) {
   return s;
 }
 
+function routeEndpoint(p, fallbackLayer) {
+  if (!p || typeof p.x !== 'number' || typeof p.y !== 'number') return null;
+  const out = { x: p.x, y: p.y, layer: p.layer != null ? Number(p.layer) : fallbackLayer };
+  if (p.designator != null) out.designator = p.designator;
+  if (p.padNumber != null) out.padNumber = p.padNumber;
+  return out;
+}
+
+function whereBetween(a, b, fallbackLayer) {
+  const from = routeEndpoint(a, fallbackLayer), to = routeEndpoint(b, fallbackLayer);
+  return { from, to, layer: from && from.layer != null ? from.layer : (to && to.layer != null ? to.layer : fallbackLayer) };
+}
+
 // 给定格点 node 与实际终点 goal，生成候选的 45° 小连接（≤2 段，自带 45° 转弯）
 // 返回「不含 node」的点数组列表。所有候选仅由水平/垂直/45° 方向组成。
 function connectorShapes(nx0, ny0, gx, gy) {
@@ -152,8 +187,370 @@ function connectorShapes(nx0, ny0, gx, gy) {
   return out;
 }
 
-// ---------- 主求解 ----------
+// ---------- v5.8：上下文门禁、多策略外层 ----------
+function copperDeclaration(ctx) {
+  const raw = ctx.expectedCopperNets !== undefined ? ctx.expectedCopperNets : ctx.existingCopperNets;
+  if (!Array.isArray(raw)) return null;
+  const out = [], seen = new Set();
+  for (const item of raw) {
+    const net = String(item && typeof item === 'object' ? (item.net || item.netName || '') : (item || ''));
+    if (net && !seen.has(net)) { seen.add(net); out.push(net); }
+  }
+  return out;
+}
+
+function contextIncompleteError(input) {
+  const inp = input || {};
+  const ctx = inp.routeContext || inp.context || inp || {};
+  const opts = inp.options || {};
+  const declared = copperDeclaration(ctx);
+  const required = opts.requireContextComplete === true;
+  const explicitlyIncomplete = ctx.contextComplete === false;
+  if (!required && !explicitlyIncomplete && !declared) return null;
+  if (!declared) {
+    return {
+      ok: false, tool: 'pcb_route_solve', code: 'CONTEXT_INCOMPLETE',
+      message: 'routeContext 标记不完整或 requireContextComplete=true，但缺少 expectedCopperNets/existingCopperNets 声明；不得把未知铜上下文当作空上下文。',
+      missingNets: [], routes: [], vias: [], solved: [], manualRequired: [], failed: [], warnings: [],
+    };
+  }
+  const present = new Set();
+  for (const list of [ctx.lines, ctx.vias]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const net = String(item && (item.net || item.netName) || '');
+      if (net) present.add(net);
+    }
+  }
+  const isPowerOrClock = (net) => {
+    const cls = classifyNet(net, input.netClass, input.profile && input.profile.netClass);
+    return cls === 'power' || cls === 'ground' || cls === 'crystal' || /CLK/i.test(net);
+  };
+  const missingNets = declared.filter((net) => isPowerOrClock(net) && !present.has(net));
+  if (!missingNets.length) return null;
+  return {
+    ok: false, tool: 'pcb_route_solve', code: 'CONTEXT_INCOMPLETE',
+    message: 'routeContext 声明不完整：电源/时钟铜未出现在 lines/vias 中；已拒绝在未知障碍上生成候选。',
+    missingNets, routes: [], vias: [], solved: [], manualRequired: [], failed: [], warnings: [],
+  };
+}
+
+function strategyDifficulty(input) {
+  const inp = input || {};
+  const ctx = inp.routeContext || inp.context || inp || {};
+  const pads = Array.isArray(ctx.pads) ? ctx.pads : [];
+  let reqs = [];
+  if (Array.isArray(inp.nets) && inp.nets.length) reqs = inp.nets.map((n) => (typeof n === 'string' ? { net: n } : n));
+  else if (Array.isArray(inp.netNames)) reqs = inp.netNames.map((net) => ({ net }));
+  else if (Array.isArray(inp.routingNets)) reqs = inp.routingNets.map((net) => ({ net }));
+  if (Array.isArray(inp.guidedRoutes)) reqs = reqs.concat(inp.guidedRoutes);
+  const busNets = new Set();
+  const groups = Array.isArray(inp.busGroups) ? inp.busGroups : (inp.options && Array.isArray(inp.options.busGroups) ? inp.options.busGroups : []);
+  for (const g of groups) for (const n of (g.nets || g.netNames || [])) busNets.add(String(n));
+  const rows = [];
+  for (let originalIndex = 0; originalIndex < reqs.length; originalIndex++) {
+    const req = reqs[originalIndex] || {}, net = String(req.net || '');
+    if (!net || !isOrdinaryClass(classifyNet(net, inp.netClass, inp.profile && inp.profile.netClass)) || busNets.has(net)) continue;
+    if ((Array.isArray(req.waypoints) && req.waypoints.length) || req._guided) continue;
+    const terminals = [];
+    if (req.from && req.to) terminals.push(req.from, req.to);
+    else for (const p of pads) if (p && p.net === net) terminals.push(p);
+    let pinCrowding = 0, escapeDifficulty = 0, nearestPadMil = Infinity;
+    for (const t of terminals) {
+      let nearest = Infinity;
+      for (const p of pads) {
+        if (!p || p === t || p.net === net || typeof p.x !== 'number' || typeof p.y !== 'number') continue;
+        const d = Math.hypot(num(t.x, 0) - p.x, num(t.y, 0) - p.y);
+        if (d > 1e-6 && d < nearest) nearest = d;
+      }
+      if (nearest === Infinity) nearest = 1000;
+      nearestPadMil = Math.min(nearestPadMil, nearest);
+      pinCrowding += 100 / Math.max(10, nearest);
+      escapeDifficulty += Math.max(0, 160 - nearest) / 40;
+    }
+    const failedEscape = Array.isArray(ctx.escapeFailed) && ctx.escapeFailed.some((f) => f && (String(f.net || '') === net || (Array.isArray(f.nets) && f.nets.map(String).includes(net))));
+    if (failedEscape) escapeDifficulty += 100;
+    const score = round3(pinCrowding + escapeDifficulty + Math.max(0, terminals.length - 2) * 0.25);
+    rows.push({
+      net, originalIndex, pinCount: terminals.length,
+      nearestPadMil: nearestPadMil === Infinity ? null : round3(nearestPadMil),
+      pinCrowding: round3(pinCrowding), escapeDifficulty: round3(escapeDifficulty), score,
+    });
+  }
+  const difficultyOrder = rows.slice().sort((a, b) => (b.score - a.score) || (a.originalIndex - b.originalIndex) || a.net.localeCompare(b.net)).map((r) => r.net);
+  return { difficulty: rows, difficultyOrder };
+}
+
+function solveMultiStrategy(input) {
+  const inp = input || {};
+  const originalOpts = inp.options || {};
+  const strategyRetries = Math.max(2, Math.floor(num(originalOpts.strategyRetries, 3)));
+  const difficultyInfo = strategyDifficulty(inp);
+  const originalOrder = difficultyInfo.difficulty.slice().sort((a, b) => a.originalIndex - b.originalIndex).map((r) => r.net);
+  const variants = [
+    { name: 'original-priority', order: originalOrder },
+    { name: 'difficulty-first', order: difficultyInfo.difficultyOrder },
+    { name: 'reverse-layer-heuristic', order: difficultyInfo.difficultyOrder.slice().reverse(), reverseLayers: true, heuristicWeight: 1.1 },
+  ];
+  while (variants.length < strategyRetries) {
+    const n = variants.length - 2;
+    variants.push({ name: 'heuristic-variant-' + n, order: n % 2 ? originalOrder : difficultyInfo.difficultyOrder, heuristicWeight: round2(1.05 + n * 0.1) });
+  }
+  const attempts = [];
+  let best = null, bestCost = Infinity;
+  for (let i = 0; i < strategyRetries; i++) {
+    const variant = variants[i];
+    const options = Object.assign({}, originalOpts, {
+      multiStrategy: false, autoBatch: false, _strategyOrder: variant.order,
+    });
+    if (variant.reverseLayers && Array.isArray(options.layers)) options.layers = options.layers.slice().reverse();
+    if (variant.heuristicWeight != null) options.heuristicWeight = variant.heuristicWeight;
+    const candidate = solveCore(Object.assign({}, inp, {
+      _multiStrategyAttempt: true, _contextValidated: true, options,
+    }));
+    const order = candidate.stats && candidate.stats.routeOrder ? candidate.stats.routeOrder.slice() : [];
+    if (candidate.stats) delete candidate.stats.routeOrder;
+    const viaPenalty = num(options.viaPenaltyMil, 180), turnPenalty = num(options.turnPenaltyMil, 25);
+    let cost = 0;
+    for (const s of candidate.solved || []) cost += num(s.lengthMil, 0) + num(s.viaCount, 0) * viaPenalty + num(s.turns, 0) * turnPenalty;
+    cost = round3(cost);
+    const failedCount = (candidate.failed || []).length;
+    attempts.push({
+      strategy: variant.name, failed: failedCount, cost, order,
+      heuristicWeight: num(options.heuristicWeight, 1.25),
+      layers: Array.isArray(options.layers) ? options.layers.slice() : [1, 2],
+    });
+    if (!best || failedCount < best.failed.length || (failedCount === best.failed.length && cost < bestCost - 1e-6)) {
+      best = candidate; bestCost = cost;
+    }
+  }
+  const selected = attempts.filter((a) => a.failed === best.failed.length && a.cost === bestCost)[0];
+  if (inp.options && inp.options.autoBatch === true) best.warnings.push('multiStrategy 需要全局难度顺序，本次各策略使用未分批全局求解。');
+  best.stats.elapsedMs = 0; // 多策略结果严格可重放；不将墙钟噪声带入确定性输出。
+  best.stats.multiStrategy = {
+    enabled: true, strategyRetries, selectedStrategy: selected.strategy,
+    selectedFailed: selected.failed, selectedCost: selected.cost,
+    difficulty: difficultyInfo.difficulty, difficultyOrder: difficultyInfo.difficultyOrder,
+    order: selected.order, attempts,
+  };
+  return best;
+}
+
+
+// ---------- v5.8 第 9 段（上/下）钩子：差分耦合 / BGA 逃逸 / river / gloss ----------
+// 实现在 scripts/lib/route_coupled_escape.js 与 route_river_gloss.js（离线纯函数）；
+// 本钩子只做门禁、网消费与结果合并，不改既有求解路径：无第 9 段字段时 solve()
+// 行为与基线逐字一致。门禁：allowCoupledDiff / allowRiverRouting 默认关（关键网
+// 默认手工），盘中孔默认关；候选仍须 pcb_route dryRun:true + 人工确认才落线。
+function stage9Request(inp) {
+  const opts = inp.options || {};
+  const diffPairs = Array.isArray(inp.diffPairs) ? inp.diffPairs
+    : (Array.isArray(opts.diffPairs) ? opts.diffPairs : []);
+  const bgaEscapes = Array.isArray(inp.bgaEscapes) ? inp.bgaEscapes
+    : (inp.bgaEscape ? [inp.bgaEscape]
+      : (Array.isArray(opts.bgaEscapes) ? opts.bgaEscapes : (opts.bgaEscape ? [opts.bgaEscape] : [])));
+  const riverGroups = Array.isArray(inp.riverGroups) ? inp.riverGroups
+    : (Array.isArray(opts.riverGroups) ? opts.riverGroups : []);
+  const gloss = opts.gloss === true || opts.pushAndShove === true;
+  if (!diffPairs.length && !bgaEscapes.length && !riverGroups.length && !gloss) return null;
+  return { diffPairs, bgaEscapes, riverGroups, gloss };
+}
+
+function solveStage9(inp, req) {
+  const opts = inp.options || {};
+  const ctx = inp.routeContext || inp.context || inp || {};
+  const clearanceMil = num(opts.clearanceMil, 6);
+  const CE = require('../lib/route_coupled_escape.js');
+  const RG = require('../lib/route_river_gloss.js');
+  const warnings = [], manualRequired = [], failed = [];
+  const stageRoutes = [], stageVias = [], stageSolved = [];
+  const reports = {};
+  const consumed = new Set();
+  const solvedEntry = (net, routes, vias, extra) => {
+    let length = 0, turns = 0;
+    for (const r of routes) { length += polylineLength(r.points); turns += Math.max(0, r.points.length - 2); }
+    return Object.assign({
+      net, class: classifyNet(net, inp.netClass, inp.profile && inp.profile.netClass),
+      lengthMil: round2(length), viaCount: vias.length, turns, segments: routes.length, expansions: 0,
+    }, extra || {});
+  };
+
+  // 差分耦合：allowCoupledDiff 默认关，关时整对进 manualRequired，不出候选
+  if (req.diffPairs.length) {
+    reports.coupledDiff = { allowCoupledDiff: opts.allowCoupledDiff === true, pairs: [] };
+    for (const pair of req.diffPairs) {
+      const pNet = String(pair.pNet || (pair.nets && pair.nets[0]) || '');
+      const nNet = String(pair.nNet || (pair.nets && pair.nets[1]) || '');
+      consumed.add(pNet); consumed.add(nNet);
+      if (opts.allowCoupledDiff !== true) {
+        for (const net of [pNet, nNet]) {
+          manualRequired.push({ net, class: 'diffPair',
+            reason: '差分对是关键网，默认手工；显式 options.allowCoupledDiff:true 后才由自研耦合求解器出候选（仍须 dryRun+人工确认）' });
+        }
+        reports.coupledDiff.pairs.push({ id: pair.id || (pNet + '/' + nNet), pNet, nNet, status: 'manualRequired', evidence: 'UNMEASURED' });
+        continue;
+      }
+      const res = CE.coupledDiffPair(pair, ctx, {
+        clearanceMil, boardMarginMil: num(opts.boardMarginMil, 0),
+        defaultWidthMil: num(opts.defaultWidthMil, 6), routes: stageRoutes,
+      });
+      if (res.ok) {
+        stageRoutes.push(...res.routes);
+        stageSolved.push(solvedEntry(pNet, [res.routes[0]], [], { coupledDiff: res.id }));
+        stageSolved.push(solvedEntry(nNet, [res.routes[1]], [], { coupledDiff: res.id }));
+        reports.coupledDiff.pairs.push(Object.assign({ status: 'candidate' }, res.report));
+      } else {
+        failed.push({ net: pNet, code: res.code, reason: res.reason, coupledDiff: res.id, pairNet: nNet });
+        failed.push({ net: nNet, code: res.code, reason: res.reason, coupledDiff: res.id, pairNet: pNet });
+        reports.coupledDiff.pairs.push({ id: res.id, pNet, nNet, status: 'failed', code: res.code, evidence: 'UNMEASURED' });
+      }
+    }
+  }
+
+  // BGA 逃逸：显式给 bgaEscapes 即 opt-in 出逃逸候选；盘中孔默认关（模块内门禁+警告）
+  if (req.bgaEscapes.length) {
+    reports.bgaEscape = [];
+    for (const spec of req.bgaEscapes) {
+      for (const pad of spec.pads || []) if (pad && pad.net) consumed.add(String(pad.net));
+      const res = CE.bgaEscape(spec, ctx, {
+        clearanceMil: num(spec.clearanceMil, Math.min(clearanceMil, 4)),
+        defaultWidthMil: num(opts.defaultWidthMil, 5),
+        viaHoleMil: num(opts.viaHoleMil, 8), viaDiameterMil: num(opts.viaDiameterMil, 18),
+      });
+      warnings.push(...res.warnings);
+      stageRoutes.push(...res.routes);
+      stageVias.push(...res.vias);
+      for (const item of res.report.perPad || []) {
+        if (!item.ok) continue;
+        const ownRoutes = res.routes.filter((r) => r.net === item.net);
+        const ownVias = res.vias.filter((v) => v.net === item.net);
+        stageSolved.push(solvedEntry(item.net, ownRoutes, ownVias,
+          { bgaEscape: res.id, escapeOnly: true, ring: item.ring, strategy: item.strategy }));
+      }
+      for (const f of res.failed) failed.push({ net: f.net || '', code: f.code, reason: f.reason, bgaEscape: res.id });
+      reports.bgaEscape.push(res.report);
+    }
+    if (reports.bgaEscape.length) {
+      warnings.push('BGA 逃逸候选只到阵列外逃逸点（escapeOnly），不是整网布通；逃逸点之后的走线仍须另行布线并经 pcb_route dryRun + 人工确认。');
+    }
+  }
+
+  // River：allowRiverRouting 默认关（高速总线是关键网），关时整组 manualRequired
+  if (req.riverGroups.length) {
+    reports.river = { allowRiverRouting: opts.allowRiverRouting === true, groups: [] };
+    for (const group of req.riverGroups) {
+      const names = (group.nets || group.netNames || []).map((n) => String(typeof n === 'object' ? n.net : n));
+      for (const net of names) consumed.add(net);
+      if (opts.allowRiverRouting !== true) {
+        for (const net of names) {
+          manualRequired.push({ net, class: classifyNet(net, inp.netClass, inp.profile && inp.profile.netClass),
+            reason: 'river 河道组默认手工；显式 options.allowRiverRouting:true 后才由自研河道求解器出候选（仍须 dryRun+人工确认）' });
+        }
+        reports.river.groups.push({ id: group.id || 'river', status: 'manualRequired', nets: names, evidence: 'UNMEASURED' });
+        continue;
+      }
+      const res = RG.riverRoute(group, ctx, {
+        clearanceMil, boardMarginMil: num(opts.boardMarginMil, 0),
+        defaultWidthMil: num(opts.defaultWidthMil, 6), routes: stageRoutes,
+      });
+      if (res.ok) {
+        stageRoutes.push(...res.routes);
+        for (const route of res.routes) stageSolved.push(solvedEntry(route.net, [route], [], { riverGroup: res.id }));
+        reports.river.groups.push(Object.assign({ status: 'candidate' }, res.report));
+      } else {
+        for (const net of names) failed.push({ net, code: res.code, reason: res.reason, riverGroup: res.id });
+        reports.river.groups.push({ id: res.id, status: 'failed', code: res.code, nets: names, evidence: 'UNMEASURED' });
+      }
+    }
+  }
+
+  // 其余网走既有求解器（剥掉第 9 段字段与 gloss 开关，避免分批/多策略重复处理）
+  const coreOpts = Object.assign({}, opts);
+  delete coreOpts.diffPairs; delete coreOpts.bgaEscapes; delete coreOpts.bgaEscape;
+  delete coreOpts.riverGroups; delete coreOpts.gloss; delete coreOpts.pushAndShove;
+  const remainingNets = (Array.isArray(inp.nets) ? inp.nets : [])
+    .filter((n) => !consumed.has(String(typeof n === 'string' ? n : (n && n.net) || '')));
+  const remainingNames = (Array.isArray(inp.netNames) ? inp.netNames : [])
+    .filter((n) => !consumed.has(String(n)));
+  const hasCoreWork = remainingNets.length || remainingNames.length ||
+    (Array.isArray(inp.guidedRoutes) && inp.guidedRoutes.length);
+  let base;
+  if (hasCoreWork) {
+    base = solve(Object.assign({}, inp, {
+      _stage9Handled: true, _contextValidated: true,
+      nets: remainingNets, netNames: remainingNames, options: coreOpts,
+    }));
+  } else {
+    base = {
+      ok: true, tool: 'pcb_route_solve', routes: [], vias: [], solved: [],
+      manualRequired: [], failed: [], warnings: [], stats: { elapsedMs: 0 }, busReport: null,
+    };
+  }
+
+  let routes = (base.routes || []).concat(stageRoutes);
+  const vias = (base.vias || []).concat(stageVias);
+  if (req.gloss) {
+    const glossed = RG.glossRoutes(routes, ctx, {
+      clearanceMil, pushAndShove: opts.pushAndShove === true,
+      maxShoveMil: num(opts.maxShoveMil, 25),
+    });
+    routes = glossed.routes;
+    reports.gloss = glossed.report;
+    // 收光改了候选长度：同步 solved 长度口径（端点/连通性不变，见 gloss 报告）
+    const byNet = new Map();
+    for (const r of routes) {
+      if (!byNet.has(r.net)) byNet.set(r.net, []);
+      byNet.get(r.net).push(r);
+    }
+    for (const item of (base.solved || []).concat(stageSolved)) {
+      const own = byNet.get(item.net);
+      if (own) item.lengthMil = round2(own.reduce((s, r) => s + polylineLength(r.points), 0));
+    }
+  }
+
+  const out = Object.assign({}, base, {
+    routes, vias,
+    solved: (base.solved || []).concat(stageSolved),
+    manualRequired: (base.manualRequired || []).concat(manualRequired),
+    failed: (base.failed || []).concat(failed),
+    warnings: (base.warnings || []).concat(warnings),
+  });
+  out.ok = out.failed.length === 0 && out.manualRequired.length === 0;
+  out.message = '候选 routes/vias 已生成（含第 9 段耦合/BGA/river/gloss 候选，见对应报告）；落线前必须 pcb_route dryRun:true 校验并人工确认，禁止直接 confirmed 落线。';
+  out.stats = Object.assign({}, base.stats || {}, {
+    stage9: {
+      coupledPairs: reports.coupledDiff ? reports.coupledDiff.pairs.length : 0,
+      bgaEscapes: reports.bgaEscape ? reports.bgaEscape.length : 0,
+      riverGroups: reports.river ? reports.river.groups.length : 0,
+      gloss: !!reports.gloss,
+    },
+  });
+  if (reports.coupledDiff) out.coupledDiffReport = reports.coupledDiff;
+  if (reports.bgaEscape) out.bgaEscapeReport = reports.bgaEscape;
+  if (reports.river) out.riverReport = reports.river;
+  if (reports.gloss) out.glossReport = reports.gloss;
+  return out;
+}
+
 function solve(input) {
+  const inp = input || {};
+  if (!inp._inBatch && !inp._contextValidated) {
+    const contextError = contextIncompleteError(inp);
+    if (contextError) return contextError;
+  }
+  const opts = inp.options || {};
+  if (!inp._stage9Handled && !inp._inBatch && !inp._multiStrategyAttempt) {
+    const stage9 = stage9Request(inp);
+    if (stage9) return solveStage9(inp, stage9);
+  }
+  const profileNegotiation = inp.profile && inp.profile.routing ? inp.profile.routing.negotiation : undefined;
+  const negotiation = opts.negotiation !== undefined ? opts.negotiation : profileNegotiation;
+  if (opts.multiStrategy === true && negotiation !== false && !inp._multiStrategyAttempt) return solveMultiStrategy(inp);
+  return solveCore(inp);
+}
+
+// ---------- 主求解 ----------
+function solveCore(input) {
   const inp0 = input || {};
   if (inp0.options && inp0.options.autoBatch === true && !inp0._inBatch) {
     return solveBatched(inp0);
@@ -162,6 +559,14 @@ function solve(input) {
   const warnings = [];
   const routes = [], vias = [], solved = [], manualRequired = [], failed = [];
   const inp = input || {};
+  const classInfoOf = (net) => classifyNetDetailed(net, inp.netClass, inp.profile && inp.profile.netClass);
+  const classOf = (net) => classInfoOf(net).class;
+  const netClassOverrides = [];
+  const rememberClassOverride = (net, info) => {
+    if (info && info.classOverride && !netClassOverrides.some((x) => x.net === net)) {
+      netClassOverrides.push({ net, class: info.class, classSource: info.classSource, classOverride: info.classOverride });
+    }
+  };
   const ctx = inp.routeContext || inp.context || inp || {};
   // v5.7：可选 input.profile.routing 作为布线默认值来源（profile 先给默认，显式 options 覆盖）。
   // 只取 v5.7 新增的协商/回流孔/蛇形字段；旧字段仍走内置默认，不改变 legacy 语义。
@@ -187,6 +592,7 @@ function solve(input) {
     ripUp: true, ripUpDetourRatio: 1.8, ripUpRounds: 6, ripUpMaxBlockers: 4,
     allowBusGroup: false, busViaLengthMil: 20, busMaxDeltaMil: 200, diffPairMaxSkewMil: 20, busPitchMil: 30, busSerpentine: true,
     negotiation: true, negotiationHistoryIncrement: 1, historyWeight: 0.35, presentPenaltyMil: 40,
+    multiStrategy: false, strategyRetries: 3, holeToHoleMil: 10,
     returnViaMaxDistMil: 80, returnViaMinSignalVias: 2, returnViaSuggestions: true,
     serpentineStyle: 'trapezoid135',
   }, profileRouting, inp.options || {});
@@ -834,11 +1240,12 @@ function solve(input) {
       earlyFails.push({ net, code: 'escapeFailed', reason: 'QFP/SOIC 成组逃逸失败：' + String(escapeFailure.reason || 'no-legal-escape'), escape: escapeFailure });
       continue;
     }
-    const cls = classifyNet(net);
+    const classInfo = classInfoOf(net), cls = classInfo.class;
+    rememberClassOverride(net, classInfo);
     const hasWaypoints = Array.isArray(req.waypoints) && req.waypoints.length > 0;
     const isGuided = !!(req._guided || hasWaypoints);
-    if (cls !== 'signal' && !opts.allowCritical && !isGuided && !(allowBusGroup && busGroupOf.has(net))) {
-      manualRequired.push({ net, class: cls, reason: '关键网（' + cls + '）默认不由求解器布线，请 AI/人工手工画或提供 waypoints 骨架引导后走 pcb_route（v3.7：显式 allowBusGroup:true 且列入 busGroups 也可由算法布候选）' });
+    if (!isOrdinaryClass(cls) && !opts.allowCritical && !isGuided && !(allowBusGroup && busGroupOf.has(net))) {
+      manualRequired.push(addClassOverrideEvidence({ net, class: cls, reason: '关键网（' + cls + '）默认不由求解器布线，请 AI/人工手工画或提供 waypoints 骨架引导后走 pcb_route（v3.7：显式 allowBusGroup:true 且列入 busGroups 也可由算法布候选）' }, classInfo));
       continue;
     }
     const meta = { req, net, cls, isGuided };
@@ -874,6 +1281,19 @@ function solve(input) {
     for (const m of reordered) signalReqs.push(m);
   }
 
+  // v5.8：只重排普通非引导信号；关键网、人工骨架和总线组保持原位，绝不参与策略 rip-up 重排。
+  if (!legacyV56 && Array.isArray(opts._strategyOrder)) {
+    const rank = new Map(opts._strategyOrder.map((n, i) => [String(n), i]));
+    const sortable = (m) => m && isOrdinaryClass(m.cls) && !m.isGuided && !busGroupOf.has(m.net);
+    const sorted = signalReqs.filter(sortable).sort((a, b) => {
+      const ar = rank.has(a.net) ? rank.get(a.net) : 1000000;
+      const br = rank.has(b.net) ? rank.get(b.net) : 1000000;
+      return ar - br;
+    });
+    let cursor = 0;
+    for (let i = 0; i < signalReqs.length; i++) if (sortable(signalReqs[i])) signalReqs[i] = sorted[cursor++];
+  }
+
   // ctx 自带铜（lines/vias）是固定障碍，rip-up 永远不会拆它们
   const baseExistLines = existLines.slice();
   const baseExistVias = existVias.slice();
@@ -902,7 +1322,7 @@ function solve(input) {
   function routeSignalNet(req, allowedMask) {
     const net = String(req.net || '');
     const widthMil = num(req.widthMil, defaultWidthMil);
-    const cls = classifyNet(net);
+    const classInfo = classInfoOf(net), cls = classInfo.class;
 
     // v5.5：骨架引导路由（Guided Waypoints）——按人工/AI 给定的途经点链逐段 45° 零违规寻路
     const hasWaypoints = Array.isArray(req.waypoints) && req.waypoints.length > 0;
@@ -976,11 +1396,12 @@ function solve(input) {
     let netOk = true, netLength = 0, netVias = 0, netTurns = 0;
     const netRoutes = [], netViaList = [];
     let netExpansions = 0;
-    let failItem = null;
+    let failItem = null, failWhere = null;
 
     const edgeEndpoints = [];
     for (let ei = 0; ei < edges.length; ei++) {
       let [a, b] = edges[ei];
+      failWhere = whereBetween(a, b, layers[0]);
       // 若前一段骨架引导的终点因避障微移，当前段起点继承该真实落点保证连通
       if (isGuided && edgeEndpoints.length > 0 && a.isWaypoint) {
         const prevEnd = edgeEndpoints[edgeEndpoints.length - 1];
@@ -1167,8 +1588,8 @@ function solve(input) {
       for (const er of expanded) netRoutes.push(er);
     }
 
-    if (!netOk) return { ok: false, net, cls, widthMil, isGuided, failedItem: failItem };
-    const solvedItem = { net, class: cls, lengthMil: round2(netLength), viaCount: netVias, turns: netTurns, segments: netRoutes.length, expansions: netExpansions };
+    if (!netOk) return { ok: false, net, cls, widthMil, isGuided, failedItem: failItem, failWhere };
+    const solvedItem = addClassOverrideEvidence({ net, class: cls, lengthMil: round2(netLength), viaCount: netVias, turns: netTurns, segments: netRoutes.length, expansions: netExpansions }, classInfo);
     if (isGuided) solvedItem.guided = true;
     if (netNeckDowns > 0) solvedItem.neckDowns = netNeckDowns;
     return {
@@ -1226,7 +1647,7 @@ function solve(input) {
     const out = [];
     for (const n of order) {
       const rec = recs.get(n);
-      if (!rec || rec.cls !== 'signal' || rec.isGuided) continue; // 关键网与骨架引导网不参与 rip-up
+      if (!rec || !isOrdinaryClass(rec.cls) || rec.isGuided) continue; // 关键网与骨架引导网不参与 rip-up
       if (!rec.ok) out.push({ net: n, kind: 'failed', ratio: Infinity });
       else if (rec.manhattan > 0 && rec.solvedItem.lengthMil > ripUpDetourRatio * rec.manhattan + 1e-6) {
         out.push({ net: n, kind: 'detour', ratio: rec.solvedItem.lengthMil / rec.manhattan });
@@ -1319,7 +1740,7 @@ function solve(input) {
     for (const n of order) {
       if (n === tnet) continue;
       const rec = recs.get(n);
-      if (!rec || !rec.ok || rec.cls !== 'signal' || rec.isGuided) continue; // 关键网/骨架引导网/失败网都不是可拆对象
+      if (!rec || !rec.ok || !isOrdinaryClass(rec.cls) || rec.isGuided) continue; // 关键网/骨架引导网/失败网都不是可拆对象
       const hits = conflictScore(ghost, rec);
       if (hits > 0) scored.push({ net: n, hits });
     }
@@ -1410,14 +1831,14 @@ function solve(input) {
       const beforeCost = stateCost();
       const snapOrder = order.slice();
       const snapRecs = new Map(recs);
-      const nonSigOrder = order.filter((n) => { const m = metaByNet.get(n); return !m || m.cls !== 'signal' || m.isGuided; });
+      const nonSigOrder = order.filter((n) => { const m = metaByNet.get(n); return !m || !isOrdinaryClass(m.cls) || m.isGuided; });
       const newOrder = nonSigOrder.concat(sortedSigOrder);
       order = [];
       recs.clear();
       rebuildExistWith([]);
       for (const n of newOrder) {
         const m = metaByNet.get(n);
-        const r = (m && (m.cls !== 'signal' || m.isGuided) && snapRecs.has(n)) ? snapRecs.get(n) : routeMeta(m);
+        const r = (m && (!isOrdinaryClass(m.cls) || m.isGuided) && snapRecs.has(n)) ? snapRecs.get(n) : routeMeta(m);
         recs.set(n, r);
         order.push(n);
         if (r.ok) addRecordCopperToExist(r);
@@ -1474,9 +1895,9 @@ function solve(input) {
       return info.map((x) => x.n);
     }
 
-    const initFailedSignals = order.filter((n) => { const r = recs.get(n); return r && !r.ok && r.cls === 'signal' && !r.isGuided; });
+    const initFailedSignals = order.filter((n) => { const r = recs.get(n); return r && !r.ok && isOrdinaryClass(r.cls) && !r.isGuided; });
     if (initFailedSignals.length >= 2 && !busGroupDefs.length) {
-      const sigOrder = order.filter((n) => { const m = metaByNet.get(n); return m && m.cls === 'signal' && !m.isGuided; });
+      const sigOrder = order.filter((n) => { const m = metaByNet.get(n); return m && isOrdinaryClass(m.cls) && !m.isGuided; });
       tryReorderPass('__reorder_peel__', computePeelOrder(sigOrder));
     }
 
@@ -1542,9 +1963,9 @@ function solve(input) {
     }
 
     // 若常规 rip-up 后仍有未布通普通信号网，兜底再试一次最短曼哈顿重排
-    const stillFailedSignal = order.some((n) => { const r = recs.get(n); return r && !r.ok && r.cls === 'signal'; });
+    const stillFailedSignal = order.some((n) => { const r = recs.get(n); return r && !r.ok && isOrdinaryClass(r.cls); });
     if (stillFailedSignal && !busGroupDefs.length) {
-      const sigOrder = order.filter((n) => { const m = metaByNet.get(n); return m && m.cls === 'signal'; });
+      const sigOrder = order.filter((n) => { const m = metaByNet.get(n); return m && isOrdinaryClass(m.cls); });
       const netSpan = (n) => {
         const meta = metaByNet.get(n);
         if (!meta) return 0;
@@ -1959,6 +2380,99 @@ function solve(input) {
     };
   }
 
+  // v5.8：同网近距孔合并到既有/先出现的孔，并把两端铜以合法 45° 连接改接到保留孔。
+  // 改接无法满足角度、零长或原 clearance 时整网转为失败，绝不留下断线候选。
+  let viaDedupStats = null;
+  if (!legacyV56) {
+    const holeToHoleMil = Math.max(0, num(opts.holeToHoleMil, 10));
+    viaDedupStats = { holeToHoleMil, removed: 0, failed: 0 };
+    const canonicalByNet = new Map();
+    for (const v of baseExistVias) {
+      const net = String(v.net || '');
+      if (!net) continue;
+      if (!canonicalByNet.has(net)) canonicalByNet.set(net, []);
+      canonicalByNet.get(net).push(v);
+    }
+    const holeOf = (v) => Math.max(0, num(v.holeMil, num(v.hole, viaHoleMil)));
+    const closeVias = (a, b) => Math.hypot(a.x - b.x, a.y - b.y) - (holeOf(a) + holeOf(b)) / 2 < holeToHoleMil - 1e-6;
+    const samePoint = (p, v) => Math.abs(p[0] - v.x) <= 1e-6 && Math.abs(p[1] - v.y) <= 1e-6;
+
+    for (const n of order) {
+      const rec = recs.get(n);
+      if (!rec || !rec.ok || !rec.netViaList.length) continue;
+      const accepted = (canonicalByNet.get(n) || []).slice();
+      const trialRoutes = rec.netRoutes.map((r) => Object.assign({}, r, { points: r.points.map((p) => p.slice()) }));
+      const kept = [];
+      let removedHere = 0, mergeError = null;
+
+      function mergeEndpoint(route, atStart, duplicate, keep) {
+        const original = route.points;
+        const shapes = connectorShapes(duplicate.x, duplicate.y, keep.x, keep.y);
+        for (const shape of shapes) {
+          const connector = [[duplicate.x, duplicate.y]].concat(shape);
+          let clear = true;
+          const li = layerIdx.get(Number(route.layer));
+          if (li == null) return null;
+          for (let i = 1; i < connector.length; i++) {
+            if (!segmentClear(li, connector[i - 1][0], connector[i - 1][1], connector[i][0], connector[i][1])) { clear = false; break; }
+          }
+          if (!clear) continue;
+          const joined = atStart
+            ? shape.slice().reverse().concat(original.slice(1))
+            : original.slice(0, -1).concat(shape);
+          const points = simplifyCollinear(joined);
+          if (points.length < 2) continue;
+          const dirs = [];
+          let valid = true;
+          for (let i = 1; i < points.length; i++) {
+            const d = dirIndex(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+            if (d < 0 || Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]) <= 1e-7) { valid = false; break; }
+            dirs.push(d);
+          }
+          if (!valid) continue;
+          for (let i = 1; i < dirs.length; i++) if (turnSteps(dirs[i - 1], dirs[i]) > 1) { valid = false; break; }
+          if (valid) return points;
+        }
+        return null;
+      }
+
+      for (const duplicate of rec.netViaList) {
+        const keep = accepted.find((v) => closeVias(v, duplicate));
+        if (!keep) { kept.push(duplicate); accepted.push(duplicate); continue; }
+        ox = duplicate.x; oy = duplicate.y;
+        buildBlocked(n, rec.widthMil, []);
+        for (const route of trialRoutes) {
+          for (const atStart of [true, false]) {
+            const endpoint = atStart ? route.points[0] : route.points[route.points.length - 1];
+            if (!samePoint(endpoint, duplicate)) continue;
+            const merged = mergeEndpoint(route, atStart, duplicate, keep);
+            if (!merged) { mergeError = '无法在 ' + holeToHoleMil + 'mil Hole-to-Hole 阈值内合法改接过孔'; break; }
+            route.points = merged;
+          }
+          if (mergeError) break;
+        }
+        if (mergeError) break;
+        removedHere++;
+      }
+      if (mergeError) {
+        rec.ok = false;
+        rec.failedItem = { net: n, code: 'VIA_DEDUP_CONFLICT', reason: mergeError + '；已撤销该网候选，未输出断线或降间距结果' };
+        viaDedupStats.failed++;
+        continue;
+      }
+      rec.netRoutes = trialRoutes;
+      rec.netViaList = kept;
+      rec.solvedItem.viaCount = kept.length;
+      let length = 0, turns = 0;
+      for (const r of rec.netRoutes) { length += polylineLength(r.points); turns += Math.max(0, r.points.length - 2); }
+      rec.solvedItem.lengthMil = round2(length);
+      rec.solvedItem.turns = turns;
+      rec.solvedItem.segments = rec.netRoutes.length;
+      viaDedupStats.removed += removedHere;
+      canonicalByNet.set(n, accepted);
+    }
+  }
+
   // ---- 把状态物化回 v3.5 的返回数组（形状不变） ----
   routes.length = 0; vias.length = 0; solved.length = 0; failed.length = 0;
   for (const f of earlyFails) failed.push(f);
@@ -1972,6 +2486,38 @@ function solve(input) {
     } else failed.push(rec.failedItem);
   }
 
+  // v5.8：失败必须能定位到真实边，并只引用幽灵路径实际找到的挡路网；无证据时不伪造 blocker。
+  if (!legacyV56) {
+    for (const item of failed) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = recs.get(item.net);
+      if (!item.where) {
+        if (rec && rec.failWhere) item.where = rec.failWhere;
+        else {
+          const req = netReqs.find((r) => String(r.net || '') === String(item.net || '')) || {};
+          let a = req.from || null, b = req.to || null;
+          if ((!a || !b) && Array.isArray(req.waypoints) && req.waypoints.length >= 2) {
+            a = a || req.waypoints[0]; b = b || req.waypoints[req.waypoints.length - 1];
+          }
+          if (!a || !b) {
+            const ts = pads.filter((p) => p.net === item.net);
+            a = a || ts[0] || null; b = b || ts[1] || null;
+          }
+          item.where = whereBetween(a, b, layers[0]);
+        }
+      }
+      const withBlockers = ripHistory.filter((h) => h.trigger === item.net && Array.isArray(h.blockers) && h.blockers.length);
+      const ripUpNets = withBlockers.length ? withBlockers[withBlockers.length - 1].blockers.slice() : [];
+      item.suggestedFix = {
+        action: ripUpNets.length ? 'ripUpAndReroute' : 'manualReview',
+        ripUpNets,
+        manualAction: ripUpNets.length
+          ? '优先拆除并顺序重布建议网；仍失败则人工调整瓶颈层/逃逸通道，禁止降低 clearance。'
+          : '未找到可证实的挡路普通网；请人工检查端点、逃逸、板框/禁布和关键铜，或显式调整 guided waypoints。',
+      };
+    }
+  }
+
   // v5.7：只输出伴随回流地孔建议，不把它们混入 vias，也不触碰画布。
   let suggestedReturnVias = null, returnViaMissing = null;
   if (!legacyV56 && opts.returnViaSuggestions !== false && opts.returnVia !== false && opts.suggestReturnVias !== false) {
@@ -1983,7 +2529,7 @@ function solve(input) {
     const returnDiameter = Math.max(returnHole + 2, num(opts.returnViaDiameterMil, viaDiameterMil));
     const returnRadius = returnDiameter / 2;
     const holeToHole = Math.max(0, num(opts.returnViaHoleToHoleMil, 10));
-    const grounds = Array.from(new Set(pads.filter((p) => classifyNet(p.net) === 'ground').map((p) => String(p.net))));
+    const grounds = Array.from(new Set(pads.filter((p) => classOf(p.net) === 'ground').map((p) => String(p.net))));
     const explicitGround = opts.returnViaGroundNet || ctx.returnViaGroundNet || ctx.groundNet || null;
     const groundNet = explicitGround ? String(explicitGround) : (grounds.includes('GND') ? 'GND' : (grounds.length === 1 ? grounds[0] : null));
     const allViasForClearance = baseExistVias.concat(vias);
@@ -2030,7 +2576,7 @@ function solve(input) {
     const eligibleVias = vias.filter((v) => {
       const rec = recs.get(v.net);
       if (!rec || !rec.ok) return false;
-      if (rec.isGuided || busGroupOf.has(v.net) || rec.cls !== 'signal') return true;
+      if (rec.isGuided || busGroupOf.has(v.net) || !isOrdinaryClass(rec.cls)) return true;
       return rec.solvedItem.viaCount >= minNormalVias;
     });
     for (const sv of eligibleVias) {
@@ -2081,6 +2627,7 @@ function solve(input) {
     solved: solved.length, guidedSolved: solved.filter((s) => s.guided).length, failed: failed.length, manualRequired: manualRequired.length,
     heuristicWeight: w,
   };
+  if (viaDedupStats) stats.dedup = viaDedupStats;
   if (negotiationOn) {
     const last = negotiationRoundStats[negotiationRoundStats.length - 1];
     stats.negotiation = {
@@ -2094,6 +2641,7 @@ function solve(input) {
     };
   }
   if (suggestedReturnVias) stats.returnVia = { suggested: suggestedReturnVias.length, missing: returnViaMissing.length, maxDistMil: Math.max(grid, num(opts.returnViaMaxDistMil, 80)) };
+  if (opts._multiStrategyAttempt || inp._multiStrategyAttempt) stats.routeOrder = order.slice();
 
   const out = {
     ok: failed.length === 0 && manualRequired.length === 0,
@@ -2102,6 +2650,7 @@ function solve(input) {
     routes, vias, solved, manualRequired, failed, warnings, stats,
     busReport,
   };
+  if (netClassOverrides.length) out.netClassOverrides = netClassOverrides;
   if (suggestedReturnVias) { out.suggestedReturnVias = suggestedReturnVias; out.returnViaMissing = returnViaMissing; }
   return out;
 }
@@ -2209,6 +2758,7 @@ function solveBatched(input) {
       nets: b.nets,
       busGroups: b.busGroups,
       profile: inp.profile,
+      netClass: inp.netClass,
       options: Object.assign({}, opts, { autoBatch: false }),
     });
 
@@ -2277,12 +2827,14 @@ function solveBatched(input) {
     stats,
     busReport,
   };
+  const batchClassOverrides = allSolved.concat(allManual).filter((x) => x.classOverride).map((x) => ({ net: x.net, class: x.class, classSource: x.classSource, classOverride: x.classOverride }));
+  if (batchClassOverrides.length) out.netClassOverrides = batchClassOverrides;
   if (hasReturnViaSuggestions) { out.suggestedReturnVias = allSuggestedReturnVias; out.returnViaMissing = allReturnViaMissing; }
   return out;
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { solve, solveBatched, classifyNet, dirIndex, turnSteps, connectorShapes, simplifyCollinear };
+  module.exports = { solve, solveBatched, classifyNet, classifyNetDetailed, dirIndex, turnSteps, connectorShapes, simplifyCollinear };
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) {
   const fs = require('fs');

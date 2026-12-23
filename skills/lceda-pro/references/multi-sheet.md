@@ -40,4 +40,4 @@
 
 ## 离线初筛
 
-在技能根目录运行 `python scripts/sch_pages.py "工程.epro2"`，也可读单个 .epru。多流归档先定位目标流。输出按 SCH 分列图页、分部、同名网络、未匹配页及 UID 冲突。references_to_review 同时列出正常的多分部对象和待查标记。cross_page_names 依据 NET 和 Global Net Name 属性生成，不解析全部导线、层次与电气关系。页序缺失或重复时用项目树核实。封装标识差异须核对库版本与实例覆盖。该脚本不写工程，不能替代原生网表、BOM、ERC 或实际转板预览。
+当前包未提供自动多图页归档分析命令，可按以下口径人工整理 .epro2 或单个 .epru 的导出数据。多流归档先定位目标流。按 SCH 分列图页、分部、同名网络、未匹配页及 UID 冲突。references_to_review 同时列出正常的多分部对象和待查标记。cross_page_names 依据 NET 和 Global Net Name 属性生成，不解析全部导线、层次与电气关系。页序缺失或重复时用项目树核实。封装标识差异须核对库版本与实例覆盖。离线核查不写工程，不能替代原生网表、BOM、ERC 或实际转板预览。

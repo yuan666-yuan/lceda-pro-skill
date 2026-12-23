@@ -1,10 +1,10 @@
 # 电源、功率回路与回流
 
-双面旁路按电容两端查有效去回通路和铜颈。记录所有跨地器件、装配选项和重铺后的汇合点。 见[六层三相与八层 RK3566 复测](axdr-rk3566-cases.md)。
+双面旁路按电容两端查有效去回通路和铜颈。记录所有跨地器件、装配选项和重铺后的汇合点。 见六层三相与八层 RK3566 复测。
 
-根据[功率电感与禁止区域](pour-keepouts.md)分开审核电感全铜层禁走线与安装面禁铺。按 [Board3 规则](board3-routing.md)核对整面供电、异网开槽、孔列与回流。
+根据功率电感与禁止区域分开审核电感全铜层禁走线与安装面禁铺。按 Board3 规则核对整面供电、异网开槽、孔列与回流。
 
-有电流检测时按 [PL-16 开尔文取样](kelvin-sensing.md) 逐路记录主电流、取样端、滤波与实际参考，重铺后查有无同网搭接改变取点。可用 `pcb_kelvin.py` 初筛。
+有电流检测时按 [PL-16 开尔文取样](kelvin-sensing.md) 逐路记录主电流、取样端、滤波与实际参考，重铺后查有无同网搭接改变取点，并按该节口径人工初筛。
 
 布线里真正决定成败的不是"线走得漂不漂亮"，而是这三件事：**供电够不够低阻、功率环路够不够小、回流有没有路走**。信号完整性问题，八成最后都追到这三条上。
 
@@ -19,13 +19,13 @@ Z_target = ΔV_allowed / ΔI_transient
 例：3.3 V ±5%、负载瞬变 2 A → ΔV = 165 mV → Z_target = 82.5 mΩ。
 
 ```bash
-python scripts/pcb_calc.py pdn --voltage 3.3 --tol 5 --di 2
+node scripts/js/pcb_calc.js pdn --voltage 3.3 --tol 5 --di 2
 ```
 
 这个阻抗是**整个 PDN 的上限**，不是单个电容的 ESR。频率越高越难满足，因为：
 
 - 电容超过自谐振频率后呈感性，阻抗随频率上升；
-- 过孔和引线电感在百 MHz 以上主导（Ø0.3 × 1.6 mm 过孔 ≈ 0.66 nH，`pcb_calc.py viaind`）；
+- 过孔和引线电感在百 MHz 以上主导（Ø0.3 × 1.6 mm 过孔 ≈ 0.66 nH，`pcb_calc.js viaind`）；
 - 平面本身在 GHz 会出现谐振。
 
 ### 三层去耦
@@ -64,7 +64,7 @@ python scripts/pcb_calc.py pdn --voltage 3.3 --tol 5 --di 2
 4. 例外：如果信号过孔穿过一个**完整不间断**的地平面（如 L1→L3，L2 是完整地），该平面本身提供回流，可不加缝合孔。
 
 ```bash
-python scripts/pcb_calc.py viaind --length 1.6 --drill 0.3
+node scripts/js/pcb_calc.js viaind --length 1.6 --drill 0.3
 ```
 
 ### 跨分割的四种情况
@@ -95,11 +95,11 @@ python scripts/pcb_calc.py viaind --length 1.6 --drill 0.3
 
 ### 板边与平面边缘
 
-- 电源平面相对地平面内缩 **20H**（H 为介质厚度），抑制边缘辐射：`pcb_calc.py inset --h 0.2` → 4 mm。面积紧张可退到 3H~5H，但必须在地平面边缘补缝合过孔。
+- 电源平面相对地平面内缩 **20H**（H 为介质厚度），抑制边缘辐射：`pcb_calc.js inset --h 0.2` → 4 mm。面积紧张可退到 3H~5H，但必须在地平面边缘补缝合过孔。
 - 板边一圈打缝合过孔，间距 3~5 mm；有 EMC 要求时按 λ/20 加密（1 GHz / FR4 → 7 mm）。
 - 板边铜到板边 ≥ 0.5 mm，避免铣边露铜。
 
-复核供电路径时按 [铜区与网络色](copper-style.md) 分层核实局部铜岛、固定填充、禁铜、交叠顺序和真实回流。
+复核供电路径时按铜区与网络色分层核实局部铜岛、固定填充、禁铜、交叠顺序和真实回流。
 
 ## 四、功率回路：面积决定辐射
 
@@ -135,19 +135,19 @@ python scripts/pcb_calc.py viaind --length 1.6 --drill 0.3
 5. 从技能根目录执行下列命令。示例电流仅演示用法。每次 path 只估算指定层的一段走线及输入的串联环节，混合路径逐段运行。孔壁镀铜另按实际工艺输入。线宽模型用于初筛，整面铜的实际扩流、温升与端到端压降须独立核验。
 
 ```text
-python scripts/pcb_calc.py width --layer outer --current 3 --rise 10
-python scripts/pcb_calc.py current --layer inner --width 1 --rise 10
-python scripts/pcb_calc.py path --layer inner --current 0.3 --width 1 --rise 10
-python scripts/pcb_calc.py table --rise 10
+node scripts/js/pcb_calc.js width --layer outer --current 3 --rise 10
+node scripts/js/pcb_calc.js current --layer inner --width 1 --rise 10
+node scripts/js/pcb_calc.js path --layer inner --current 0.3 --width 1 --rise 10
+node scripts/js/pcb_calc.js table --rise 10
 ```
 
 width、current、path 根据 --layer 选择默认值，显式 --oz 优先。table 省略 --oz 时分别使用外层 1 oz 和内层 0.5 oz，指定 --oz 时按同一铜厚比较两层。tiers 仅给外层参考。阻抗计算使用已确认的介质与成品铜厚，不能单凭盎司数确定阻抗。
 
 ### 大电流路径
 
-- 线宽按 `pcb_calc.py width` 算，逐段检查**颈缩**：焊盘出口、过孔、连接器引脚、保险丝、0 Ω 电阻、测试点。
+- 线宽按 `pcb_calc.js width` 算，逐段检查**颈缩**：焊盘出口、过孔、连接器引脚、保险丝、0 Ω 电阻、测试点。
 - 大电流优先用顶层或底层。内层按实际铜厚、散热条件及温升预算单独核算。
-- 过孔并联用 `pcb_calc.py via` 初筛，再按 [八板实例 A](epro2-layout-cases.md) 核实有效转接孔、孔壁铜厚、入口铜颈、压降和温升。
+- 过孔并联用 `pcb_calc.js via` 初筛，再按八板实例 A 核实有效转接孔、孔壁铜厚、入口铜颈、压降和温升。
 - 大电流用**铺铜**而非单线加宽；铺铜必须保证连通，不被过孔/焊盘割断。
 - 需要更大载流时可开窗加锡（注意工艺与平整度），或改用铜排/汇流条。
 - 连接器与线材的额定电流必须匹配，避免使 PCB 撑住了、连接器先烧。
@@ -179,7 +179,7 @@ width、current、path 根据 --layer 选择默认值，显式 --oz 优先。tab
 下例仅演示已指定 2 oz 厚铜的项目。常规打样按前述分层默认值计算。
 
 ```bash
-python scripts/pcb_calc.py path --current 5 --width 3.0 --oz 2 --vias 6 --connector 5
+node scripts/js/pcb_calc.js path --current 5 --width 3.0 --oz 2 --vias 6 --connector 5
 ```
 
 ```
@@ -230,5 +230,5 @@ python scripts/pcb_calc.py path --current 5 --width 3.0 --oz 2 --vias 6 --connec
 ## 电机驱动板的载流复核
 
 - 输入端子、保险、反接保护、储能、两半桥、输出与采样电阻逐段量最窄铜颈、焊盘出口、过孔并联、接插件及回流。先试摆输出端子与半桥，再检查栅极和源极返回、母线旁路与 Kelvin 取样，不用远距离宽线掩盖布局失配。
-- 本地 `pcb_calc.py` 中 `width` 的 `--margin` 放大目标电流，`current` 文本长期建议按估算上限的 0.6，`path` 默认铜降额 0.7。选定同一个折减系数 k，按 `width --margin 1/k` 的实际数值、上限乘 k 和 `path --derate k` 交叉复核，避免重复降额。器件和过孔按各自条件校核。
+- 本地 `pcb_calc.js` 中 `width` 的 `--margin` 放大目标电流，`current` 文本长期建议按估算上限的 0.6，`path` 默认铜降额 0.7。选定同一个折减系数 k，按 `width --margin 1/k` 的实际数值、上限乘 k 和 `path --derate k` 交叉复核，避免重复降额。器件和过孔按各自条件校核。
 - 本次模型示例取 1 oz 外层、10 °C 温升、k 为 0.6。2.60 mm 和 3.00 mm 长期建议约 2.86 A、3.17 A。2.60 mm 独立路径不足 3 A，存在并联铜时仍需核实分流和瓶颈。结果属于估算，需实测温升。

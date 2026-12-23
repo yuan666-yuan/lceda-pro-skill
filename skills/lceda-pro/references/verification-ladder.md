@@ -22,8 +22,8 @@
 | L1 离线几何门禁 | 已知规则的启发式检查 | `pcb_review`（38 类）、`pcb_route_gate`、`pcb_junction_audit`、`highspeed_check`、`pcb_calc`、`spec_draft_validate`、`pcb_delivery_check` | 真实铜形、SI/PI 仿真、安规认证；每个检查都有 its own 覆盖范围 |
 | L2 官方原生检查 | 官方 DRC/ERC + 实际网表 | `run_drc`（必须真跑）、`sch_from_spec` 网表逐脚核对 | 布局美学、载流、对外接口的 EMC、实物 |
 | L3 制造包与对账 | 导出的文件与应装/采购/坐标集合一致，可追溯 | `export_gerber/bom/pnp` → `pcb_delivery_check --export-dir ... --write-manifest ...` | **Gerber 铜形与网表一致**（那是 L4） |
-| L4 实铜 LVS（上游 W2） | 从 Gerber/钻孔重建铜岛/孔壁，对照端点验短路/断路/偏移 | **V5.5 没有实铜几何/LVS 引擎 → 写 UNMEASURED**；要另用有几何后端的工具 | 也不能替代原生 DRC 或上电 |
-| L5 数值仿真（上游 W4） | 有指标的 SPICE 验收（数值阈值 + 逐项结果） | **V5.5 没有内建 SPICE**；`pcb_calc`/`highspeed_check` 是公式/规则估算 → 只能写「估算，不是仿真」 | 仿真通过 ≠ 实板通过；缺后端要 UNMEASURED |
+| L4 实铜 LVS（上游 W2） | 从 Gerber/钻孔重建铜岛/孔壁，对照端点验短路/断路/偏移 | **本包没有实铜几何/LVS 引擎 → 写 UNMEASURED**；v5.8 第 11 段已定义 Gerber 对接与连通性回读格式（[external-bridges.md](external-bridges.md) §2），未真跑前仍 UNMEASURED | 也不能替代原生 DRC 或上电 |
+| L5 数值仿真（上游 W4） | 有指标的 SPICE 验收（数值阈值 + 逐项结果） | **本包没有内建 SPICE**；v5.8 第 11 段已定义 ngspice 桥接与断言门禁（[external-bridges.md](external-bridges.md) §1），未真跑前仍 UNMEASURED；`pcb_calc`/`highspeed_check` 是公式/规则估算 → 只能写「估算，不是仿真」 | 仿真通过 ≠ 实板通过；缺后端要 UNMEASURED |
 | L6 实板 | 上电、TDR、功能、温升、EMC/安规 | 本轮通常未做 → 未执行 | 前面所有级别都不能自动升级为实板通过 |
 
 **核心红线**：`pcb_review.passed`（业务 ok）≠ 官方 DRC 通过；`run_drc` = 0 ≠ 走线工整/阻抗正确/EMC 通过；导出了 Gerber/BOM/CPL ≠ 制造包正确。每条结论只写它真正证明的层级。

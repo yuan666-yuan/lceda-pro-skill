@@ -312,7 +312,7 @@ async function testRouteClearExistingV51() {
   assert.strictEqual(eda.calls.lineDelete.length, 0, 'dryRun 不应真正删除');
 
   const commit = await runTool('pcb_route.js', eda, {
-    dryRun: false, confirmed: true, clearExisting: true,
+    dryRun: false, confirmed: true, confirmUnalignedDrc: true, clearExisting: true, // 8.5 UNALIGNED 显式确认
     routes: [{ net: 'SIG', layer: 1, widthMil: 6, points: [[100, 100], [400, 100]] }],
     vias: [{ net: 'SIG', x: 400, y: 100, holeMil: 12, diameterMil: 20 }],
   });

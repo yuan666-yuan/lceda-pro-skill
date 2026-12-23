@@ -17,8 +17,69 @@ const msgOf = (e) => String((e && (e.message || (e.error && e.error.message))) |
 const codeOf = (e) => (e && (e.code || (e.error && e.error.code))) || 'EXECUTION_ERROR';
 const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
 const round = (v, p) => Math.round(v * 10 ** (p || 2)) / 10 ** (p || 2);
-const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
-const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
+let writeAttempted = false;
+let writeUncertain = false;
+const { resolveMutationOutcome } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_MUTATION_OUTCOME__) return globalThis.__LCEDA_MUTATION_OUTCOME__;
+  if (typeof require === 'function') {
+    try { return require('../lib/mutation_outcome.js'); } catch (e) { /* Node 沙箱回退；invoke 由运行器注入 */ }
+  }
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/mutation_outcome.js', 'lib/mutation_outcome.js', '../lib/mutation_outcome.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/mutation_outcome.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/mutation_outcome.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'MUTATION_OUTCOME_MODULE_UNAVAILABLE' });
+})();
+const outcomeFields = (data) => {
+  if (data && data.outcome) return { outcome: data.outcome, retryAllowed: data.retryAllowed === true, nextAction: data.nextAction || null };
+  const adjudicated = resolveMutationOutcome({ writeAttempted, readbackStatus: 'UNMEASURED' });
+  return { outcome: adjudicated.outcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction };
+};
+const fail = (code, message, project, data) => { const fields = outcomeFields(data); return Object.assign({ ok: false, tool: TOOL, code, message, project: project || null, data: Object.assign({}, data || {}, fields), warnings: W, elapsedMs: now() - T0 }, fields); };
+const ok = (project, data, message) => { const fields = outcomeFields(data); return Object.assign({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: Object.assign({}, data || {}, fields), warnings: W, elapsedMs: now() - T0 }, fields); };
+const { padGeometry } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
+  if (typeof require === 'function') return require('../lib/pad_geometry.js');
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/pad_geometry.js', 'lib/pad_geometry.js', '../lib/pad_geometry.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/pad_geometry.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/pad_geometry.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'PAD_GEOMETRY_MODULE_UNAVAILABLE' });
+})();
 
 const DEFAULTS = {
   pour: {
@@ -48,25 +109,8 @@ const matchers = (list) => (Array.isArray(list) ? list : []).map((p) => (p insta
 const matchAny = (list, s) => matchers(list).some((r) => r.test(s || ''));
 
 function padBoxOf(pad) {
-  try {
-    const x = num(pad.getState_X(), 0), y = num(pad.getState_Y(), 0);
-    const g = pad.getState_Pad ? pad.getState_Pad() : null;
-    if (g) {
-      if (g.bbox && typeof g.bbox.minX === 'number') {
-        const bcx = (g.bbox.minX + g.bbox.maxX) / 2, bcy = (g.bbox.minY + g.bbox.maxY) / 2;
-        let dx = 0, dy = 0;
-        if (Math.abs(bcx - x) > 1 || Math.abs(bcy - y) > 1) {
-          if (typeof g.x === 'number' && typeof g.y === 'number') { dx = x - g.x; dy = y - g.y; }
-          else { dx = x - bcx; dy = y - bcy; }
-        }
-        return { minX: g.bbox.minX + dx, minY: g.bbox.minY + dy, maxX: g.bbox.maxX + dx, maxY: g.bbox.maxY + dy };
-      }
-      if (typeof g.width === 'number' && typeof g.height === 'number') {
-        return { minX: x - g.width / 2, minY: y - g.height / 2, maxX: x + g.width / 2, maxY: y + g.height / 2 };
-      }
-    }
-    return { minX: x, minY: y, maxX: x, maxY: y };
-  } catch (e) { return null; }
+  const pg = padGeometry(pad);
+  return pg.valid ? pg.bbox : null;
 }
 
 // 把禁布矩形收缩到「本体」范围，让器件自己的焊盘留在禁布区外，避免路由器连不上焊盘。
@@ -123,6 +167,154 @@ function layerNameOf(id) {
   if (id >= 15 && id <= 44) return 'INNER_' + (id - 14);
   return String(id);
 }
+
+// proposedRegions 同时接受 points/rect 与 pcb_board_setup 的 polygon.source。
+// 所有相交判断都在 mil 坐标系中完成；先 bbox 快筛，再做精确边相交/包含判断。
+function pointOf(value) {
+  const x = Array.isArray(value) ? value[0] : (isObj(value) ? value.x : null);
+  const y = Array.isArray(value) ? value[1] : (isObj(value) ? value.y : null);
+  return typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y) ? { x, y } : null;
+}
+function bboxOfPoints(points) {
+  return {
+    minX: Math.min.apply(null, points.map((p) => p.x)), maxX: Math.max.apply(null, points.map((p) => p.x)),
+    minY: Math.min.apply(null, points.map((p) => p.y)), maxY: Math.max.apply(null, points.map((p) => p.y)),
+  };
+}
+function polygonArea(points) {
+  let twice = 0;
+  for (let i = 0; i < points.length; i += 1) {
+    const a = points[i], b = points[(i + 1) % points.length];
+    twice += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(twice) / 2;
+}
+function orient(a, b, c) { return (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x); }
+function onSegment(a, b, p) {
+  const eps = 1e-7;
+  return Math.abs(orient(a, b, p)) <= eps && p.x >= Math.min(a.x, b.x) - eps && p.x <= Math.max(a.x, b.x) + eps
+    && p.y >= Math.min(a.y, b.y) - eps && p.y <= Math.max(a.y, b.y) + eps;
+}
+function segmentsIntersect(a, b, c, d) {
+  const o1 = orient(a, b, c), o2 = orient(a, b, d), o3 = orient(c, d, a), o4 = orient(c, d, b);
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) return true;
+  return onSegment(a, b, c) || onSegment(a, b, d) || onSegment(c, d, a) || onSegment(c, d, b);
+}
+function pointInPolygon(point, points) {
+  let inside = false;
+  for (let i = 0, j = points.length - 1; i < points.length; j = i, i += 1) {
+    const a = points[i], b = points[j];
+    if (onSegment(a, b, point)) return true;
+    if (((a.y > point.y) !== (b.y > point.y)) && point.x < (b.x - a.x) * (point.y - a.y) / (b.y - a.y) + a.x) inside = !inside;
+  }
+  return inside;
+}
+function boxesOverlap(a, b) {
+  const eps = 1e-7;
+  return !!a && !!b && a.minX <= b.maxX + eps && a.maxX + eps >= b.minX && a.minY <= b.maxY + eps && a.maxY + eps >= b.minY;
+}
+function polygonsOverlap(a, b) {
+  if (!boxesOverlap(bboxOfPoints(a), bboxOfPoints(b))) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const a1 = a[i], a2 = a[(i + 1) % a.length];
+    for (let j = 0; j < b.length; j += 1) if (segmentsIntersect(a1, a2, b[j], b[(j + 1) % b.length])) return true;
+  }
+  return pointInPolygon(a[0], b) || pointInPolygon(b[0], a);
+}
+function validateSimplePolygon(input) {
+  if (!Array.isArray(input) || input.length < 3) return { error: '顶点数必须不少于 3' };
+  const points = input.slice();
+  if (points.length > 1 && points[0].x === points[points.length - 1].x && points[0].y === points[points.length - 1].y) points.pop();
+  if (points.length < 3) return { error: '去除闭合重复顶点后不足 3 个顶点' };
+  for (let i = 0; i < points.length; i += 1) {
+    if (points[i].x === points[(i + 1) % points.length].x && points[i].y === points[(i + 1) % points.length].y) return { error: '存在重复相邻顶点/零长度边' };
+    for (let j = i + 1; j < points.length; j += 1) {
+      if (j === i + 1 || (i === 0 && j === points.length - 1)) continue;
+      if (segmentsIntersect(points[i], points[(i + 1) % points.length], points[j], points[(j + 1) % points.length])) return { error: '多边形自交或非相邻边接触' };
+    }
+  }
+  const area = polygonArea(points);
+  if (!(area > 1e-9)) return { error: '多边形面积必须大于 0' };
+  return { points, area, bbox: bboxOfPoints(points) };
+}
+function pointsFromSource(source) {
+  if (!Array.isArray(source) || !source.length) return null;
+  const command = String(source[0] || '').toUpperCase();
+  if (command === 'R') {
+    if (source.length < 5 || !source.slice(1, 5).every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+    const left = source[1], top = source[2], width = source[3], height = source[4];
+    if (!(width > 0 && height > 0)) return null;
+    return [{ x: left, y: top - height }, { x: left + width, y: top - height }, { x: left + width, y: top }, { x: left, y: top }];
+  }
+  const points = [];
+  for (let i = 0; i < source.length;) {
+    const op = String(source[i] || '').toUpperCase();
+    if (op === 'Z') { i += 1; continue; }
+    if (op !== 'M' && op !== 'L') return null;
+    if (op === 'M' && points.length) return null;
+    if (i + 2 >= source.length) return null;
+    const p = pointOf([source[i + 1], source[i + 2]]);
+    if (!p) return null;
+    points.push(p);
+    i += 3;
+  }
+  return points.length >= 3 ? points : null;
+}
+function pointsToSource(points) {
+  const source = ['M', points[0].x, points[0].y];
+  for (let i = 1; i < points.length; i += 1) source.push('L', points[i].x, points[i].y);
+  source.push('Z');
+  return source;
+}
+function rectPoints(rect) {
+  if (Array.isArray(rect) && rect.length === 4 && rect.every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    return [{ x: rect[0], y: rect[1] }, { x: rect[2], y: rect[1] }, { x: rect[2], y: rect[3] }, { x: rect[0], y: rect[3] }];
+  }
+  if (!isObj(rect)) return null;
+  let left, bottom, right, top;
+  if ([rect.minX, rect.minY, rect.maxX, rect.maxY].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    left = rect.minX; bottom = rect.minY; right = rect.maxX; top = rect.maxY;
+  } else if ([rect.left, rect.bottom, rect.right, rect.top].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    left = rect.left; bottom = rect.bottom; right = rect.right; top = rect.top;
+  } else if ([rect.x1, rect.y1, rect.x2, rect.y2].every((v) => typeof v === 'number' && Number.isFinite(v))) {
+    left = rect.x1; bottom = rect.y1; right = rect.x2; top = rect.y2;
+  } else {
+    const width = rect.width != null ? rect.width : rect.w, height = rect.height != null ? rect.height : rect.h;
+    if (![rect.x, rect.y, width, height].every((v) => typeof v === 'number' && Number.isFinite(v))) return null;
+    left = rect.x; bottom = rect.y; right = rect.x + width; top = rect.y + height;
+  }
+  return [{ x: left, y: bottom }, { x: right, y: bottom }, { x: right, y: top }, { x: left, y: top }];
+}
+function proposedGeometry(raw) {
+  let points = null, source = null;
+  if (raw.points != null) {
+    const values = Array.isArray(raw.points) && raw.points.every((v) => typeof v === 'number') && raw.points.length >= 6 && raw.points.length % 2 === 0
+      ? Array.from({ length: raw.points.length / 2 }, (_, i) => [raw.points[i * 2], raw.points[i * 2 + 1]]) : raw.points;
+    if (!Array.isArray(values)) return { error: 'points 必须是顶点数组' };
+    points = values.map(pointOf);
+    if (points.some((p) => !p)) return { error: '顶点必须是有限数字 [x,y] 或 {x,y}' };
+  } else if (raw.rect != null) {
+    points = rectPoints(raw.rect);
+    if (!points) return { error: 'rect 必须是 [left,bottom,right,top] 或有限数字矩形对象' };
+  } else {
+    const polygon = raw.polygon != null ? raw.polygon : raw;
+    try { source = Array.isArray(polygon) ? polygon : (polygon.source || (typeof polygon.getSource === 'function' ? polygon.getSource() : null)); } catch (e) { return { error: '读取 polygon.source 失败：' + msgOf(e) }; }
+    points = pointsFromSource(source);
+    if (!points) return { error: 'polygon.source 仅支持单个 M/L/Z 闭合轮廓或 R 矩形，且坐标必须为有限数字' };
+  }
+  const valid = validateSimplePolygon(points);
+  if (valid.error) return valid;
+  return { points: valid.points, area: valid.area, bbox: valid.bbox, source: source || pointsToSource(valid.points) };
+}
+function existingPolygonOf(object) {
+  try {
+    if (typeof object.getState_Polygon !== 'function') return null;
+    const polygon = object.getState_Polygon();
+    const source = Array.isArray(polygon) ? polygon : (polygon && (polygon.source || (typeof polygon.getSource === 'function' ? polygon.getSource() : null)));
+    const points = pointsFromSource(source);
+    return points && !validateSimplePolygon(points).error ? points : null;
+  } catch (e) { return null; }
+}
 function canvasHint(e) {
   return /没有相关订阅|扩展 API 不可用|extensionApi/i.test(msgOf(e)) ? '；提示：PCB 编辑器未加载（客户端 pro-pcb 模块版本不匹配或不是离线/半离线模式时会出现）。' : '';
 }
@@ -171,6 +363,11 @@ try {
   const action = A.action || 'all';
   if (!['all', 'pour', 'keepout', 'rebuild'].includes(action)) return fail('INVALID_PARAM', 'action 只能是 all / pour / keepout / rebuild，收到 ' + action, await snapshot());
   const dryRun = A.dryRun === true;
+  const hasProposedRegions = Array.isArray(A.proposedRegions);
+  if (hasProposedRegions && !dryRun && A.confirmed !== true) {
+    return fail('CONFIRMATION_REQUIRED', 'proposedRegions 非 dryRun 必须 confirmed:true；先以 dryRun 核对面积、层与重叠警告，未调用任何创建/删除 API', await snapshot());
+  }
+  const skipLegacyForProposed = hasProposedRegions && A.includeLegacy !== true;
   const fillMethod = A.fillMethod || PO.fillMethod || 'solid';
   if (!['solid', '45grid', '90grid'].includes(fillMethod)) return fail('INVALID_PARAM', 'fillMethod 只能是 solid / 45grid / 90grid', await snapshot());
   const preserveSilos = A.preserveSilos === true ? true : (A.preserveSilos === false ? false : PO.preserveSilos === true);
@@ -263,7 +460,7 @@ try {
 
   const poursCreated = [], poursExisting = [], poursSkipped = [];
   const poursRequested = [];
-  if (action === 'all' || action === 'pour') {
+  if (!skipLegacyForProposed && (action === 'all' || action === 'pour')) {
     const layersCfg = (A.layers && typeof A.layers === 'object') ? A.layers : (PO.layers || {});
     const singleMap = isObj(PO.singleNetPerPlane) ? PO.singleNetPerPlane : {};
     let allExistingPours = [];
@@ -293,16 +490,18 @@ try {
         if (found) { poursExisting.push({ net, layer: layerName, layerId, id: found.getState_PrimitiveId() }); continue; }
         if (dryRun) { poursCreated.push({ net, layer: layerName, layerId, dryRun: true }); continue; }
         try {
+          writeAttempted = true;
           const created = await eda.pcb_PrimitivePour.create(net, layerId, layerPoly, fillMethod, preserveSilos, 'POUR_' + net + '_' + layerName, priority, lineWidth, false);
           poursCreated.push({ net, layer: layerName, layerId, id: created && created.getState_PrimitiveId ? created.getState_PrimitiveId() : null });
-        } catch (e) { poursSkipped.push({ net, layer: layerName, layerId, error: msgOf(e) }); W.push('创建覆铜失败 ' + net + '@' + layerName + '：' + msgOf(e)); }
+          if (!created) { writeUncertain = true; W.push('创建覆铜返回空 ' + net + '@' + layerName + '：变更结果 unknown，禁止盲目重试'); }
+        } catch (e) { writeUncertain = true; poursSkipped.push({ net, layer: layerName, layerId, error: msgOf(e) }); W.push('创建覆铜失败 ' + net + '@' + layerName + '：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
       }
     }
   }
 
   // ---------- 分级禁铺区（天线全层净空 / 晶振保内层地 / 电感避涡流 / 安装孔退铜） ----------
   const keepoutsCreated = [], keepoutsExisting = [], keepoutsSkipped = [], keepoutsRemoved = [];
-  if (action === 'all' || action === 'keepout') {
+  if (!skipLegacyForProposed && (action === 'all' || action === 'keepout')) {
     const legacyLayers = (Array.isArray(KO.layers) ? KO.layers : ['top', 'bottom']).map((n) => ({ name: String(n), id: layerIdOf(n) })).filter((l) => l.id != null);
     const legacyMargin = num(KO.marginMil, 20);
     const legacyRules = Array.isArray(KO.ruleTypes) && KO.ruleTypes.length ? KO.ruleTypes : [5, 7];
@@ -330,9 +529,10 @@ try {
     }
     if (!dryRun && staleIds.length && typeof eda.pcb_PrimitiveRegion.delete === 'function') {
       try {
+        writeAttempted = true;
         await eda.pcb_PrimitiveRegion.delete(staleIds.map((x) => x.id));
         for (const s of staleIds) keepoutsRemoved.push(s);
-      } catch (e) { W.push('清理旧 Skill 禁布区失败：' + msgOf(e)); }
+      } catch (e) { writeUncertain = true; W.push('清理旧 Skill 禁布区失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
     } else if (dryRun && staleIds.length) {
       for (const s of staleIds) keepoutsRemoved.push(Object.assign({ dryRun: true }, s));
     }
@@ -375,6 +575,9 @@ try {
       let padBoxes = [];
       if (pol.excludePads) {
         padBoxes = rawPads.map(padBoxOf).filter(Boolean);
+        if (rawPads.length > padBoxes.length) {
+          W.push('禁布器件 ' + designator + ' 有 ' + (rawPads.length - padBoxes.length) + '/' + rawPads.length + ' 个焊盘几何读不到真实尺寸，未使用默认尺寸替代');
+        }
       }
       let kb = keepoutBoxFor(box, padBoxes, pol.margin, pol.excludePads);
       if (kb.skip) {
@@ -398,15 +601,116 @@ try {
           && Math.abs((u.box.maxX - u.box.minX) - w) <= 1.5 && Math.abs((u.box.maxY - u.box.minY) - h) <= 1.5);
         if (existingKey.has(key) || (!refreshSkill && hitUnnamed)) { keepoutsExisting.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name }); continue; }
         if (refreshSkill && hitUnnamed && !dryRun && typeof eda.pcb_PrimitiveRegion.delete === 'function') {
-          try { await eda.pcb_PrimitiveRegion.delete([hitUnnamed.id]); keepoutsRemoved.push({ id: hitUnnamed.id, name: '(unnamed-match:' + name + ')', layer: L.id }); } catch (e) { /* ignore */ }
+          try { writeAttempted = true; await eda.pcb_PrimitiveRegion.delete([hitUnnamed.id]); keepoutsRemoved.push({ id: hitUnnamed.id, name: '(unnamed-match:' + name + ')', layer: L.id }); } catch (e) { writeUncertain = true; W.push('清理匹配禁布区失败 ' + name + '：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
         }
         if (dryRun) { keepoutsCreated.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, ruleTypes: rTypes, dryRun: true, excludePads: kb.excludePads, padCount: padBoxes.length }); continue; }
         try {
           const poly = eda.pcb_MathPolygon.createPolygon(['R', left, top, w, h, 0, 0]);
+          writeAttempted = true;
           const reg = await eda.pcb_PrimitiveRegion.create(L.id, poly, rTypes, name, 0, false);
           keepoutsCreated.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, ruleTypes: rTypes, id: reg && reg.getState_PrimitiveId ? reg.getState_PrimitiveId() : null, excludePads: kb.excludePads, padCount: padBoxes.length, fallback: kb.fallback || null });
           existingKey.add(key);
-        } catch (e) { keepoutsSkipped.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, error: msgOf(e) }); W.push('创建禁铺区失败 ' + name + '：' + msgOf(e)); }
+          if (!reg) { writeUncertain = true; W.push('创建禁铺区返回空 ' + name + '：变更结果 unknown，禁止盲目重试'); }
+        } catch (e) { writeUncertain = true; keepoutsSkipped.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, error: msgOf(e) }); W.push('创建禁铺区失败 ' + name + '：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
+      }
+    }
+  }
+
+  // ---------- v5.8 proposedRegions：多边形铺铜/定向禁布 ----------
+  const proposedResult = { confirmed: A.confirmed === true, planned: [], created: [], skipped: [], overlapWarnings: [], overlapUnmeasured: [] };
+  if (hasProposedRegions) {
+    const existingPourObjects = (await eda.pcb_PrimitivePour.getAll().catch(() => [])) || [];
+    const existingRegionObjects = (await eda.pcb_PrimitiveRegion.getAll().catch(() => [])) || [];
+    const existingGeometry = [];
+    for (const [kind, list] of [['pour', existingPourObjects], ['region', existingRegionObjects]]) {
+      for (const obj of list) {
+        const layer = num(obj.getState_Layer && obj.getState_Layer(), null);
+        const id = obj.getState_PrimitiveId && obj.getState_PrimitiveId();
+        let points = existingPolygonOf(obj);
+        if (!points) {
+          const box = await eda.pcb_Primitive.getPrimitivesBBox([id]).catch(() => null);
+          if (box) points = rectPoints(box);
+        }
+        if (points) existingGeometry.push({ kind, id, layer, points });
+        else proposedResult.overlapUnmeasured.push({ kind, id, layer, reason: 'EXISTING_POLYGON_UNREADABLE' });
+      }
+    }
+    const normalized = [];
+    for (let ri = 0; ri < A.proposedRegions.length; ri += 1) {
+      const raw = A.proposedRegions[ri] || {};
+      const id = String(raw.id || raw.regionName || raw.name || ('REGION_' + (ri + 1)));
+      const geometry = proposedGeometry(raw);
+      if (geometry.error) {
+        normalized.push({ id, error: geometry.error });
+        continue;
+      }
+      const rawRules = Array.isArray(raw.ruleTypes) ? raw.ruleTypes : [];
+      const type = String(raw.ruleType || raw.type || (rawRules.length ? 'keepout' : (raw.net ? 'pour' : 'keepout'))).toLowerCase();
+      if (type !== 'pour' && type !== 'keepout') {
+        normalized.push({ id, error: 'ruleType 只能是 pour 或 keepout' });
+        continue;
+      }
+      const layerInputs = Array.isArray(raw.layers) ? raw.layers : [raw.layerId != null ? raw.layerId : raw.layer];
+      const layerIds = layerInputs.map(layerIdOf);
+      if (!layerIds.length || layerIds.some((id) => id == null || (activeLayers.length && !activeLayers.includes(id)))) {
+        normalized.push({ id, error: 'layer/layers 包含未启用或非法铜层：' + layerInputs.join(',') });
+        continue;
+      }
+      if (type === 'pour' && (!raw.net || (allNets.length && !allNets.includes(raw.net)))) {
+        normalized.push({ id, error: 'pour 必须指定当前 PCB 已存在的 net' });
+        continue;
+      }
+      for (const layerId of layerIds) {
+        const warnings = [];
+        for (const other of existingGeometry) {
+          if (other.layer != null && other.layer !== layerId) continue;
+          if (polygonsOverlap(geometry.points, other.points)) {
+            const hit = { regionId: id, withId: other.id || null, withType: other.kind, layerId };
+            warnings.push(hit);
+            proposedResult.overlapWarnings.push(hit);
+          }
+        }
+        normalized.push({
+          id, type, net: type === 'pour' ? String(raw.net) : null, layerId, points: geometry.points, source: geometry.source,
+          areaMil2: round(geometry.area, 3), overlapWarnings: warnings,
+          ruleTypes: type === 'keepout' ? (rawRules.length ? rawRules : [5]) : [],
+          lineWidthMil: num(raw.lineWidthMil != null ? raw.lineWidthMil : raw.lineWidth, lineWidth),
+          priority: num(raw.priority, priority), primitiveLock: raw.primitiveLock === true,
+        });
+      }
+    }
+    const invalid = normalized.filter((x) => x.error);
+    if (invalid.length) {
+      proposedResult.skipped = invalid;
+      return fail('INVALID_PROPOSED_REGION', 'proposedRegions 含非法顶点/层/网络或自交多边形，未执行任何创建：' + invalid.map((x) => x.id + '(' + x.error + ')').join('；'), await snapshot(), { regions: proposedResult });
+    }
+    proposedResult.planned = normalized.map((x) => Object.assign({ dryRun: true }, x));
+    if (!dryRun) {
+      for (const item of normalized) {
+        try {
+          const poly = eda.pcb_MathPolygon.createPolygon(item.source);
+          if (!poly) throw new Error('createPolygon 返回空');
+          writeAttempted = true;
+          let created = null;
+          if (item.type === 'pour') {
+            created = await eda.pcb_PrimitivePour.create(item.net, item.layerId, poly, fillMethod, preserveSilos, item.id, item.priority, item.lineWidthMil, item.primitiveLock);
+            const primitiveId = created && created.getState_PrimitiveId ? created.getState_PrimitiveId() : null;
+            const rec = Object.assign({}, item, { primitiveId, dryRun: false });
+            proposedResult.created.push(rec);
+            poursCreated.push({ net: item.net, layer: layerNameOf(item.layerId).toLowerCase(), layerId: item.layerId, id: primitiveId });
+          } else {
+            created = await eda.pcb_PrimitiveRegion.create(item.layerId, poly, item.ruleTypes, item.id, item.priority, item.primitiveLock);
+            const primitiveId = created && created.getState_PrimitiveId ? created.getState_PrimitiveId() : null;
+            const rec = Object.assign({}, item, { primitiveId, dryRun: false });
+            proposedResult.created.push(rec);
+            keepoutsCreated.push({ designator: null, category: 'proposedRegion', layer: layerNameOf(item.layerId).toLowerCase(), layerId: item.layerId, name: item.id, ruleTypes: item.ruleTypes, id: primitiveId });
+          }
+          if (!created) { writeUncertain = true; W.push('proposedRegion 创建返回空 ' + item.id + '：变更结果 unknown，禁止盲目重试'); }
+        } catch (e) {
+          writeUncertain = true;
+          proposedResult.skipped.push({ id: item.id, layerId: item.layerId, error: msgOf(e) });
+          W.push('proposedRegion 创建失败 ' + item.id + '：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试');
+        }
       }
     }
   }
@@ -416,24 +720,76 @@ try {
   const shouldRebuild = !dryRun && (action === 'rebuild' || A.rebuild === true || (A.rebuild !== false && action !== 'keepout' && (poursCreated.length || keepoutsCreated.length || keepoutsRemoved.length)));
   if (shouldRebuild) {
     try {
+      writeAttempted = true;
       const res = await eda.pcb_PrimitivePour.rebuildAllCopperRegions();
       rebuilt = { count: Array.isArray(res) ? res.length : 0 };
     } catch (e) {
-      W.push('重建覆铜失败（覆铜边框已创建，请在 EDA 中手动重建或再次调用）：' + msgOf(e) + canvasHint(e));
+      writeUncertain = true;
+      W.push('重建覆铜失败（覆铜边框可能已创建，禁止盲目重试，请先只读回读）：' + msgOf(e) + canvasHint(e));
       rebuilt = { error: msgOf(e) };
     }
   }
-  if (!dryRun && (poursCreated.length || keepoutsCreated.length || keepoutsRemoved.length || action === 'rebuild' || A.rebuild === true) && A.save !== false) {
-    try { saved = await eda.pcb_Document.save(); } catch (e) { W.push('保存 PCB 失败：' + msgOf(e)); }
+
+  // 创建/删除后必须通过官方 getAll 回读本批 primitiveId；缺失、空 ID 或回读异常均不得视为成功。
+  const readback = { required: !dryRun && (poursCreated.length > 0 || keepoutsCreated.length > 0 || keepoutsRemoved.length > 0), passed: true, pours: null, keepouts: null, removed: null };
+  if (readback.required) {
+    const expectedPourIds = poursCreated.map((x) => x.id).filter(Boolean);
+    const expectedKeepoutIds = keepoutsCreated.map((x) => x.id).filter(Boolean);
+    const expectedRemovedIds = keepoutsRemoved.map((x) => x.id).filter(Boolean);
+    readback.pours = { expected: poursCreated.length, confirmed: 0, missing: poursCreated.filter((x) => !x.id).map((x) => ({ net: x.net, layer: x.layer, reason: 'missing-primitive-id' })) };
+    readback.keepouts = { expected: keepoutsCreated.length, confirmed: 0, missing: keepoutsCreated.filter((x) => !x.id).map((x) => ({ name: x.name, layer: x.layer, reason: 'missing-primitive-id' })) };
+    readback.removed = { expected: keepoutsRemoved.length, confirmed: keepoutsRemoved.length - expectedRemovedIds.length, stillPresent: [], missingPrimitiveIds: keepoutsRemoved.length - expectedRemovedIds.length };
+    if (expectedPourIds.length !== poursCreated.length || expectedKeepoutIds.length !== keepoutsCreated.length || expectedRemovedIds.length !== keepoutsRemoved.length) readback.passed = false;
+    if (poursCreated.length) {
+      try {
+        const all = (await eda.pcb_PrimitivePour.getAll()) || [];
+        const ids = new Set(all.map((x) => { try { return x.getState_PrimitiveId && x.getState_PrimitiveId(); } catch (e) { return null; } }).filter(Boolean));
+        for (const x of poursCreated) {
+          if (x.id && ids.has(x.id)) readback.pours.confirmed += 1;
+          else if (x.id) readback.pours.missing.push({ id: x.id, net: x.net, layer: x.layer });
+        }
+      } catch (e) {
+        readback.pours.error = msgOf(e);
+        W.push('覆铜创建后官方 getAll 回读失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试');
+      }
+      if (readback.pours.confirmed !== poursCreated.length) readback.passed = false;
+    }
+    if (keepoutsCreated.length || keepoutsRemoved.length) {
+      try {
+        const all = (await eda.pcb_PrimitiveRegion.getAll()) || [];
+        const ids = new Set(all.map((x) => { try { return x.getState_PrimitiveId && x.getState_PrimitiveId(); } catch (e) { return null; } }).filter(Boolean));
+        for (const x of keepoutsCreated) {
+          if (x.id && ids.has(x.id)) readback.keepouts.confirmed += 1;
+          else if (x.id) readback.keepouts.missing.push({ id: x.id, name: x.name, layer: x.layer });
+        }
+        for (const x of keepoutsRemoved) {
+          if (!x.id) continue;
+          if (ids.has(x.id)) readback.removed.stillPresent.push({ id: x.id, name: x.name, layer: x.layer });
+          else readback.removed.confirmed += 1;
+        }
+      } catch (e) {
+        readback.keepouts.error = msgOf(e);
+        readback.removed.error = msgOf(e);
+        W.push('禁铺区创建/删除后官方 getAll 回读失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试');
+      }
+      if (readback.keepouts.confirmed !== keepoutsCreated.length || readback.removed.confirmed !== keepoutsRemoved.length || readback.removed.stillPresent.length) readback.passed = false;
+    }
   }
+  if (!dryRun && (poursCreated.length || keepoutsCreated.length || keepoutsRemoved.length || action === 'rebuild' || A.rebuild === true) && A.save !== false) {
+    try { writeAttempted = true; saved = await eda.pcb_Document.save(); } catch (e) { writeUncertain = true; W.push('保存 PCB 失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
+  }
+  const saveRequired = !dryRun && A.save !== false && (poursCreated.length || keepoutsCreated.length || keepoutsRemoved.length || action === 'rebuild' || A.rebuild === true);
+  const adjudicated = resolveMutationOutcome({ writeAttempted: !dryRun, writeConfirmed: !writeUncertain, readbackStatus: (dryRun || (!writeUncertain && readback.passed && (!saveRequired || saved === true))) ? 'PASS' : 'UNMEASURED' });
+  const mutationOutcome = adjudicated.outcome;
 
   return ok(await snapshot(), {
+    outcome: mutationOutcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction,
     pcb: { board: board.name, uuid: pcbUuid },
     action, dryRun, fillMethod, preserveSilos, pourPriority: priority, lineWidthMil: lineWidth,
     outline: { source: outlineFrom, insetMil: num(A.insetMil, num(PO.insetMil, 0)), innerPlaneInsetMil: num(PO.innerPlaneInsetMil, 20), boardBox: boardBox ? { minX: round(boardBox.minX), minY: round(boardBox.minY), maxX: round(boardBox.maxX), maxY: round(boardBox.maxY) } : null },
     pours: { requested: poursRequested, created: poursCreated, existing: poursExisting, skipped: poursSkipped },
     keepouts: { componentPatterns: KO.componentPatterns, categories: isObj(KO.categories) ? Object.keys(KO.categories) : [], ruleTypes: (KO.ruleTypes || [5, 7]), marginMil: num(KO.marginMil, 20), excludePads: KO.excludePads !== false, removed: keepoutsRemoved, created: keepoutsCreated, existing: keepoutsExisting, skipped: keepoutsSkipped },
-    rebuilt, saved,
+    rebuilt, saved, readback, regions: proposedResult,
     notes: [
       '铺铜网络必须已在 PCB 网络表中存在（先 sync_to_pcb）；内电层按 singleNetPerPlane 自动匹配首个存在的主电源轨。',
       '分级禁布策略：天线全层净空；晶振禁无关走线并保留底层/Inner1 完整参考地；功率电感同层禁线禁铜；安装孔退让螺丝帽。',

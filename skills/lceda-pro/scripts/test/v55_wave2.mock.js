@@ -135,7 +135,7 @@ async function run() {
     });
     const rOk = await pcbRoute(edaOk, {
       args: {
-        confirmed: true,
+        confirmed: true, confirmUnalignedDrc: true, // 8.5 UNALIGNED 显式确认
         minClearanceMil: 6,
         fills: [
           {
@@ -312,7 +312,7 @@ async function run() {
     });
     const rInc = await pcbRoute(edaInc, {
       args: {
-        confirmed: true,
+        confirmed: true, confirmUnalignedDrc: true, // 8.5 UNALIGNED 显式确认
         onlyMissing: true,
         routes: [
           { net: 'SIG1', layer: 1, widthMil: 6, points: [[100, 100], [200, 100]] }, // 已无飞线 → 整网跳过

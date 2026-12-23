@@ -51,7 +51,7 @@ function runningEditorPaths() {
   return out;
 }
 
-// doctor 的严格接入判据（来自 JLC_CLI_SKILL scripts/check.ps1 的验收口径）：
+// doctor 的严格接入判据（来自 JLC_CLI_SKILL 环境检查脚本的验收口径）：
 // 退出码 0、信封 ok===true、value.connected===true、value.versionMatch===true，且 resultChannel 未明确为 false。
 function evaluateDoctor(exitCode, rawOrObj) {
   const reasons = [];

@@ -289,21 +289,85 @@ if ($profilePath) {
   Write-Host "[lceda] profile = $profilePath" -ForegroundColor DarkGray
 }
 
-# Windows 命令行参数转义 + 32KB 上限保护：
-# 当序列化参数超过 10000 字符（或显式使用 -ArgsFile 且含大型 routes）时，
-# 自动将参数内嵌到临时 --code-file 包装脚本中执行，彻底规避 Windows CreateProcess 32KB 上限与 $ 转义问题。
+# Windows 命令行参数转义 + 32KB 上限保护 + 共享 lib 模块注入：
+# 1) 按脚本引用注入 scripts/lib/pad_geometry.js / route_drc.js / gnd_island.js / evidence_status.js / mutation_outcome.js，保持单源实现；
+# 1) 按脚本引用注入 scripts/lib/pad_geometry.js / route_drc.js / gnd_island.js / evidence_status.js / review_checks_v58.js / sch_multipage.js / sch_contract.js / sch_geometry_check.js，保持单源实现；
+# 2) 当序列化参数超过 10000 字符时，同时将参数内嵌到临时 --code-file 包装脚本中执行，规避 Windows CreateProcess 32KB 上限与 $ 转义问题。
 $wrapperPath = $null
 $invokeScriptPath = $scriptPath
 $invokeArgsPart = ' --args ' + (ConvertTo-WinArg $argsJson)
-if ($argsJson.Length -gt 10000) {
+$padGeomLibPath = Join-Path $PSScriptRoot 'lib\pad_geometry.js'
+$routeDrcLibPath = Join-Path $PSScriptRoot 'lib\route_drc.js'
+$gndIslandLibPath = Join-Path $PSScriptRoot 'lib\gnd_island.js'
+$evidenceStatusLibPath = Join-Path $PSScriptRoot 'lib\evidence_status.js'
+$mutationOutcomeLibPath = Join-Path $PSScriptRoot 'lib\mutation_outcome.js'
+$ReviewChecksV58LibPath = Join-Path $PSScriptRoot 'lib\review_checks_v58.js'
+$SchMultipageLibPath = Join-Path $PSScriptRoot 'lib\sch_multipage.js'
+$SchContractLibPath = Join-Path $PSScriptRoot 'lib\sch_contract.js'
+$SchGeometryCheckLibPath = Join-Path $PSScriptRoot 'lib\sch_geometry_check.js'
+$origBody = [IO.File]::ReadAllText($scriptPath, [Text.Encoding]::UTF8)
+$needsPadGeom = ($origBody -match 'pad_geometry\.js') -and (Test-Path -LiteralPath $padGeomLibPath)
+$needsRouteDrc = ($origBody -match 'route_drc\.js') -and (Test-Path -LiteralPath $routeDrcLibPath)
+$needsGndIsland = ($origBody -match 'gnd_island\.js') -and (Test-Path -LiteralPath $gndIslandLibPath)
+$needsEvidenceStatus = ($origBody -match 'evidence_status\.js') -and (Test-Path -LiteralPath $evidenceStatusLibPath)
+$needsMutationOutcome = ($origBody -match 'mutation_outcome\.js') -and (Test-Path -LiteralPath $mutationOutcomeLibPath)
+$needsReviewChecksV58 = ($origBody -match 'review_checks_v58\.js') -and (Test-Path -LiteralPath $ReviewChecksV58LibPath)
+$needsSchMultipage = ($origBody -match 'sch_multipage\.js') -and (Test-Path -LiteralPath $SchMultipageLibPath)
+$needsSchContract = ($origBody -match 'sch_contract\.js') -and (Test-Path -LiteralPath $SchContractLibPath)
+$needsSchGeometryCheck = ($origBody -match 'sch_geometry_check\.js') -and (Test-Path -LiteralPath $SchGeometryCheckLibPath)
+$needsAnyLib = $needsPadGeom -or $needsRouteDrc -or $needsGndIsland -or $needsEvidenceStatus -or $needsMutationOutcome -or $needsReviewChecksV58 -or $needsSchMultipage -or $needsSchContract -or $needsSchGeometryCheck
+if ($argsJson.Length -gt 10000 -or $needsAnyLib) {
   $wrapId = [guid]::NewGuid().ToString('N').Substring(0, 10)
   $wrapperPath = Join-Path $env:TEMP "lceda_wrap_${Tool}_$wrapId.js"
-  $origBody = [IO.File]::ReadAllText($scriptPath, [Text.Encoding]::UTF8)
-  $wrapSrc = "const __LCEDA_WRAP_ARGS__ = " + $argsJson + ";`nreturn await (async (__CLI__) => {`n" + $origBody + "`n})({ args: __LCEDA_WRAP_ARGS__ });`n"
+  $libPreamble = ''
+  if ($needsPadGeom) {
+    $libSrc = [IO.File]::ReadAllText($padGeomLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_PAD_GEOM_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsRouteDrc) {
+    $libSrc = [IO.File]::ReadAllText($routeDrcLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_ROUTE_DRC_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsGndIsland) {
+    $libSrc = [IO.File]::ReadAllText($gndIslandLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_GND_ISLAND_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsEvidenceStatus) {
+    $libSrc = [IO.File]::ReadAllText($evidenceStatusLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_EVIDENCE_STATUS_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsMutationOutcome) {
+    $libSrc = [IO.File]::ReadAllText($mutationOutcomeLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_MUTATION_OUTCOME_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsReviewChecksV58) {
+    $libSrc = [IO.File]::ReadAllText($ReviewChecksV58LibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_REVIEW_CHECKS_V58_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsSchMultipage) {
+    $libSrc = [IO.File]::ReadAllText($SchMultipageLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_SCH_MULTIPAGE_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsSchContract) {
+    $libSrc = [IO.File]::ReadAllText($SchContractLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_SCH_CONTRACT_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsSchGeometryCheck) {
+    $libSrc = [IO.File]::ReadAllText($SchGeometryCheckLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_SCH_GEOMETRY_CHECK_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
+  if ($needsAnyLib) {
+    $libPreamble += "const require = (id) => { if (String(id).indexOf('pad_geometry') >= 0) return __LCEDA_PAD_GEOM_MOD__; if (String(id).indexOf('route_drc') >= 0) return __LCEDA_ROUTE_DRC_MOD__; if (String(id).indexOf('gnd_island') >= 0) return __LCEDA_GND_ISLAND_MOD__; if (String(id).indexOf('evidence_status') >= 0) return __LCEDA_EVIDENCE_STATUS_MOD__; if (String(id).indexOf('mutation_outcome') >= 0) return __LCEDA_MUTATION_OUTCOME_MOD__; if (String(id).indexOf('review_checks_v58') >= 0) return __LCEDA_REVIEW_CHECKS_V58_MOD__; if (String(id).indexOf('sch_multipage') >= 0) return __LCEDA_SCH_MULTIPAGE_MOD__; if (String(id).indexOf('sch_contract') >= 0) return __LCEDA_SCH_CONTRACT_MOD__; if (String(id).indexOf('sch_geometry_check') >= 0) return __LCEDA_SCH_GEOMETRY_CHECK_MOD__; throw new Error('Unsupported require in invoke runtime: ' + id); };`n"
+  }
+  if ($argsJson.Length -gt 10000) {
+    $wrapSrc = "const __LCEDA_WRAP_ARGS__ = " + $argsJson + ";`nreturn await (async (__CLI__) => {`n" + $libPreamble + $origBody + "`n})({ args: __LCEDA_WRAP_ARGS__ });`n"
+    $invokeArgsPart = ''
+    Write-Host ("[lceda] argsLen=" + $argsJson.Length + " > 10000，已自动切换为临时 --code-file 包装（规避 Windows 32KB 限制）") -ForegroundColor DarkGray
+  } else {
+    $wrapSrc = $libPreamble + $origBody + "`n"
+  }
   [IO.File]::WriteAllText($wrapperPath, $wrapSrc, (New-Object Text.UTF8Encoding($false)))
   $invokeScriptPath = $wrapperPath
-  $invokeArgsPart = ''
-  Write-Host ("[lceda] argsLen=" + $argsJson.Length + " > 10000，已自动切换为临时 --code-file 包装（规避 Windows 32KB 限制）") -ForegroundColor DarkGray
 }
 $invokeCmd = 'invoke --session ' + $sessionId + ' --code-file ' + (ConvertTo-WinArg $invokeScriptPath) + $invokeArgsPart + ' --timeout ' + $TimeoutMs
 Write-Host "[lceda] invoke $Tool" -ForegroundColor DarkGray
@@ -319,7 +383,7 @@ try {
 if (-not $r.Raw) {
   $msg = if ($r.Stderr) { $r.Stderr } else { 'invoke 无返回：可能超时、会话卡死，或客户端被阻塞（在线模式下打开画布的常见表现）' }
   $hint = '；调用方超时后代码仍在编辑器里继续跑，会占住会话队列。请先 `lceda-pro session abort --session ' + $sessionId + '` 再重开，不要连环重试。'
-  Write-Output (@{ ok = $false; error = @{ code = 'REQUEST_TIMEOUT'; message = $msg + $hint }; tool = $Tool; sessionId = $sessionId } | ConvertTo-Json -Depth 8 -Compress)
+  Write-Output (@{ ok = $false; error = @{ code = 'REQUEST_TIMEOUT'; message = $msg + $hint }; tool = $Tool; sessionId = $sessionId; outcome = 'unknown'; retryAllowed = $false; automaticRetry = $false; nextAction = 'READBACK_BEFORE_ANY_RETRY'; readbackRequired = $true } | ConvertTo-Json -Depth 8 -Compress)
   if ($script:CreatedSession -and -not $KeepSession) {
     Invoke-LcedaCli -CommandLine "session abort --session $sessionId" -WaitSeconds 20 | Out-Null
     Write-Host "[lceda] 已 abort 创建的超时会话 $sessionId" -ForegroundColor Yellow
@@ -329,7 +393,7 @@ if (-not $r.Raw) {
 
 # ---- 3) 两层判定 ----
 try { $envelope = $r.Raw | ConvertFrom-Json } catch {
-  Write-Output (@{ ok = $false; error = @{ code = 'BAD_JSON'; message = 'CLI 返回不是合法 JSON: ' + $r.Raw.Substring(0, [Math]::Min(400, $r.Raw.Length)) } } | ConvertTo-Json -Depth 6 -Compress)
+  Write-Output (@{ ok = $false; error = @{ code = 'BAD_JSON'; message = 'CLI 返回不是合法 JSON: ' + $r.Raw.Substring(0, [Math]::Min(400, $r.Raw.Length)) }; tool = $Tool; sessionId = $sessionId; outcome = 'unknown'; retryAllowed = $false; automaticRetry = $false; nextAction = 'READBACK_BEFORE_ANY_RETRY'; readbackRequired = $true } | ConvertTo-Json -Depth 6 -Compress)
   exit 2
 }
 
@@ -370,7 +434,7 @@ function Build-CompactSummary {
           foreach ($sp in $v.PSObject.Properties) {
             if ($sp.Value -is [System.Collections.IEnumerable] -and -not ($sp.Value -is [string])) {
               $subCounts[$sp.Name] = @($sp.Value).Count
-            } elseif ($sp.Name -eq 'boardBox' -or $sp.Name -eq 'layers') {
+            } elseif ($sp.Name -in @('boardBox', 'layers', 'status', 'valid', 'invalidPadCount', 'invalidReason')) {
               $subCounts[$sp.Name] = $sp.Value
             }
           }

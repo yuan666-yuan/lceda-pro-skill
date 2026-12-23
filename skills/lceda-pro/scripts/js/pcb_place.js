@@ -15,17 +15,85 @@ const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
 const round = (v, p) => Math.round(v * 10 ** (p || 2)) / 10 ** (p || 2);
 const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
 const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
+const { padGeometry } = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
+  if (typeof require === 'function') return require('../lib/pad_geometry.js');
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/pad_geometry.js', 'lib/pad_geometry.js', '../lib/pad_geometry.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+    if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/pad_geometry.js');
+  }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/pad_geometry.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'PAD_GEOMETRY_MODULE_UNAVAILABLE' });
+})();
+const { makeEvidence, hashSource } = (() => {
+  let firstError = null;
+  try {
+    if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_EVIDENCE_STATUS__) return globalThis.__LCEDA_EVIDENCE_STATUS__;
+    if (typeof require === 'function') return require('../lib/evidence_status.js');
+  } catch (e) { firstError = e; }
+  try {
+    if (typeof process === 'object' && process) {
+      const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+      const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+      const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+      if (mod && fs && path) {
+        const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+        for (const s of seeds) {
+          let dir = s;
+          for (let i = 0; i < 6; i += 1) {
+            for (const rel of ['scripts/lib/evidence_status.js', 'lib/evidence_status.js', '../lib/evidence_status.js']) {
+              const cand = path.resolve(dir, rel);
+              if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+            }
+            const parent = path.dirname(dir);
+            if (parent === dir) break;
+            dir = parent;
+          }
+        }
+      }
+      if (process.mainModule && typeof process.mainModule.require === 'function') return process.mainModule.require(process.cwd() + '/scripts/lib/evidence_status.js');
+    }
+  } catch (e) { firstError = firstError || e; }
+  throw Object.assign(new Error('缺少共享模块 scripts/lib/evidence_status.js：请通过 scripts/lceda-run.ps1 运行' + (firstError ? '；' + msgOf(firstError) : '')), { code: 'EVIDENCE_STATUS_MODULE_UNAVAILABLE' });
+})();
+
+function rotateOffset(dx, dy, dRot, layer) {
+  const k = ((dRot % 360) + 360) % 360;
+  const ccw = layer === 2 ? (360 - k) % 360 : k;
+  if (ccw === 90) return { dx: -dy, dy: dx };
+  if (ccw === 180) return { dx: -dx, dy: -dy };
+  if (ccw === 270) return { dx: dy, dy: -dx };
+  return { dx, dy };
+}
 
 // 与 rules/design-profile.json 对齐的内置兜底值；运行器会把 profile 文件深合并进 args.profile
 const DEFAULTS = {
   placement: {
-    gridMil: 10, componentClearanceMil: 20, icCourtyardExtraMil: 35, gndCorridorExtraMil: 15, edgeClearanceMil: 40, iterations: 180, restarts: 8, seed: 12345,
+    gridMil: 10, componentClearanceMil: 20, mountingHoleClearanceMil: 20, standoffClearanceMil: 0,
+    thermal: { enabled: false, weightMil: 0, minDistanceMil: 80, patterns: ['BUCK', 'LDO', 'MOS', 'DCDC', 'CONVERTER', 'REGULATOR'] },
+    icCourtyardExtraMil: 35, gndCorridorExtraMil: 15, edgeClearanceMil: 40, iterations: 180, restarts: 8, seed: 12345,
     legalizeMaxIterations: 3000, legalizeSearchStepMil: 20,
     allowRotation: true, allowConnectorRotation: true, allowIcRotation: true,
     uniformPassiveOrientation: true, orientGndPadOutward: true,
     crossingPenaltyMil: 45, compactPullWeight: 0.18, targetDensityRange: [0.2, 0.5],
     alignPolishMil: 25, bankAlignToleranceMil: 35, bankUniformPitch: true,
-    netWeights: { signal: 1.0, power: 0.15, ground: 0.0, highSpeed: 2.5, highCurrent: 0.5, switching: 3.5, analogSensitive: 1.8 },
+    netWeights: { signal: 1.0, lowSpeed: 1.0, power: 0.15, ground: 0.0, highSpeed: 2.5, highCurrent: 0.5, switching: 3.5, analogSensitive: 1.8 },
     connectorPatterns: ['^J\\d', '^USB', '^CON', '^CN', '^HDR', '^P\\d', '^DC\\d', '^SW\\d'],
     fixedPatterns: ['^MH\\d', '^H\\d', '^TP\\d'],
     icPatterns: ['^U\\d', '^IC\\d', '^Q\\d'],
@@ -63,9 +131,10 @@ const DEFAULTS = {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^VSS', '^0V$'],
     power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
-    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT\\d*$', '^BST\\d*$'],
+    switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
-    highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^HSE', '^LSE', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', 'MISO$', '^MOSI', 'MOSI$', '^SCK', 'SCK$', '^SCLK', 'SCLK$', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^SWDIO', 'SWDIO$', '^SWCLK', 'SWCLK$', '^JTAG', '^CAN_?[HL]$', '^RS485'],
+    lowSpeed: ['^SWD', 'SWDIO$', 'SWCLK$', '^JTAG', '^(JTAG_?|J)?(TCK|TMS|TDI|TDO|N?TRST)$'],
+    highSpeed: ['^CLK', 'CLK$', '^XTAL', '^OSC', '^HSE', '^LSE', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', 'MISO$', '^MOSI', 'MOSI$', '^SCK', 'SCK$', '^SCLK', 'SCLK$', '^QSPI', '^SDIO', '^ETH_', '^MIPI', '^HDMI', '^DDR', '^CAN_?[HL]$', '^RS485'],
   },
 };
 const isObj = (v) => v && typeof v === 'object' && !Array.isArray(v);
@@ -82,23 +151,45 @@ function deepMerge(base, over) {
 const P = deepMerge(DEFAULTS, A.profile || {});
 const PL = P.placement || {};
 const NP = P.netPatterns || {};
+const thermalCfg = PL.thermal || {};
+const thermalEnabled = thermalCfg.enabled === true;
+const thermalWeightMil = Math.max(0, num(thermalCfg.weightMil, 0));
+const thermalMinDistanceMil = Math.max(0, num(thermalCfg.minDistanceMil, 80));
+const thermalPatterns = (Array.isArray(thermalCfg.patterns) ? thermalCfg.patterns : []).map((p) => new RegExp(p instanceof RegExp ? p.source : String(p), 'i'));
 const matchers = (list) => (Array.isArray(list) ? list : []).map((p) => (p instanceof RegExp ? p : new RegExp(String(p))));
 const isGround = (n) => matchers(NP.ground).some((r) => r.test(n));
 const isPower = (n) => matchers(NP.power).some((r) => r.test(n));
 const isHC = (n) => matchers(NP.highCurrent).some((r) => r.test(n));
 const isSW = (n) => matchers(NP.switching).some((r) => r.test(n));
 const isAnalog = (n) => matchers(NP.analogSensitive).some((r) => r.test(n));
+const isLS = (n) => matchers(NP.lowSpeed).some((r) => r.test(n));
 const isHS = (n) => matchers(NP.highSpeed).some((r) => r.test(n));
-function classifyNet(n) {
-  if (!n) return 'signal';
-  if (isGround(n)) return 'ground';
-  if (isSW(n)) return 'switching';
-  if (isHC(n)) return 'highCurrent';
-  if (isPower(n)) return 'power';
-  if (isAnalog(n)) return 'analogSensitive';
-  if (isHS(n)) return 'highSpeed';
-  return 'signal';
+function classifyNetDetailed(n, argsNetClass, profileNetClass) {
+  const net = String(n || '');
+  for (const [source, map] of [['args.netClass', argsNetClass], ['profile.netClass', profileNetClass]]) {
+    if (!isObj(map)) continue;
+    const entries = [];
+    for (const [key, value] of Object.entries(map)) {
+      if (Array.isArray(value)) for (const token of value) entries.push({ token: String(token), cls: key });
+      else if (typeof value === 'string' && value) entries.push({ token: key, cls: value });
+    }
+    const exact = entries.find((e) => e.token === net);
+    if (exact) return { class: exact.cls, classSource: source, classOverride: { source, match: exact.token, matchType: 'exact' } };
+    for (const e of entries) {
+      try { if (new RegExp(e.token).test(net)) return { class: e.cls, classSource: source, classOverride: { source, match: e.token, matchType: 'regex' } }; } catch (err) { /* ignore invalid override regex */ }
+    }
+  }
+  if (!net) return { class: 'signal', classSource: 'default' };
+  if (isGround(net)) return { class: 'ground', classSource: 'netPatterns' };
+  if (isSW(net)) return { class: 'switching', classSource: 'netPatterns' };
+  if (isHC(net)) return { class: 'highCurrent', classSource: 'netPatterns' };
+  if (isPower(net)) return { class: 'power', classSource: 'netPatterns' };
+  if (isAnalog(net)) return { class: 'analogSensitive', classSource: 'netPatterns' };
+  if (isLS(net)) return { class: 'lowSpeed', classSource: 'netPatterns' };
+  if (isHS(net)) return { class: 'highSpeed', classSource: 'netPatterns' };
+  return { class: 'signal', classSource: 'default' };
 }
+function classifyNet(n) { return classifyNetDetailed(n, A.netClass, A.profile && A.profile.netClass).class; }
 const weightOf = (cls) => num((PL.netWeights || {})[cls], 1);
 const matchAny = (patterns, s) => matchers(patterns).some((r) => r.test(s || ''));
 function mulberry32(seed) {
@@ -180,6 +271,11 @@ try {
     try {
       const id = c.getState_PrimitiveId();
       const designator = String(c.getState_Designator() || '');
+      let footprint = '', componentName = '';
+      if (thermalEnabled && !thermalPatterns.some((r) => r.test(designator))) {
+        try { footprint = String((c.getState_Footprint && c.getState_Footprint()) || ''); } catch (e) { /* 可选辅助匹配 */ }
+        try { componentName = String((c.getState_Name && c.getState_Name()) || ''); } catch (e) { /* 可选辅助匹配 */ }
+      }
       const lock = !!c.getState_PrimitiveLock();
       const ax = num(c.getState_X(), 0), ay = num(c.getState_Y(), 0);
       let b = null;
@@ -189,27 +285,110 @@ try {
       const w = Math.max(1, b.maxX - b.minX), h = Math.max(1, b.maxY - b.minY);
       const pads = [], allPads = [];
       const padsRaw = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(() => [])) || [];
+      let unreadableCompPads = 0;
+      const compLayer = (() => { try { return num(c.getState_Layer && c.getState_Layer(), 1); } catch (e) { return 1; } })();
       for (const p of padsRaw) {
         const net = (() => { try { return p.getState_Net() || ''; } catch (e) { return ''; } })();
-        const px = num(p.getState_X(), 0), py = num(p.getState_Y(), 0);
-        let pw = 12, ph = 12;
-        try {
-          const g = p.getState_Pad && p.getState_Pad();
-          if (g) {
-            if (g.bbox && typeof g.bbox.minX === 'number') { pw = Math.max(4, g.bbox.maxX - g.bbox.minX); ph = Math.max(4, g.bbox.maxY - g.bbox.minY); }
-            else if (typeof g.width === 'number' && typeof g.height === 'number') { pw = Math.max(4, g.width); ph = Math.max(4, g.height); }
-          }
-        } catch (e) { /* fallback pad size */ }
-        allPads.push({ net, dx: px - cx, dy: py - cy, w: pw, h: ph });
+        const pg = padGeometry(p, { fallbackLayer: compLayer });
+        const px = pg.x != null ? pg.x : num(p.getState_X && p.getState_X(), 0);
+        const py = pg.y != null ? pg.y : num(p.getState_Y && p.getState_Y(), 0);
+        const pw = pg.valid ? pg.width : null;
+        const ph = pg.valid ? pg.height : null;
+        if (!pg.valid) unreadableCompPads += 1;
+        allPads.push({ net, dx: px - cx, dy: py - cy, w: pw, h: ph, layerIds: pg.layerIds, geomValid: pg.valid });
         if (!net) continue;
-        pads.push({ net, dx: px - cx, dy: py - cy, w: pw, h: ph, isGnd: classifyNet(net) === 'ground' });
+        pads.push({ net, dx: px - cx, dy: py - cy, w: pw, h: ph, layerIds: pg.layerIds, geomValid: pg.valid, isGnd: classifyNet(net) === 'ground' });
+      }
+      if (unreadableCompPads > 0) {
+        W.push('器件 ' + designator + ' 有 ' + unreadableCompPads + '/' + padsRaw.length + ' 个焊盘几何读不到真实尺寸，未使用默认尺寸替代');
       }
       const rot = (() => { try { return num(c.getState_Rotation && c.getState_Rotation(), 0); } catch (e) { return 0; } })();
-      const layer = (() => { try { return num(c.getState_Layer && c.getState_Layer(), 1); } catch (e) { return 1; } })();
-      comps.push({ id, designator, lock, layer, anchor: { x: ax, y: ay }, rotation: rot, w, h, cx, cy, a2c: { dx: cx - ax, dy: cy - ay }, pads, allPads, rawPadCount: padsRaw.length, netSet: new Set(pads.map((p) => p.net)), stickies: [] });
+      const layer = compLayer;
+      comps.push({ id, designator, footprint, componentName, lock, layer, anchor: { x: ax, y: ay }, rotation: rot, w, h, cx, cy, a2c: { dx: cx - ax, dy: cy - ay }, pads, allPads, rawPadCount: padsRaw.length, netSet: new Set(pads.map((p) => p.net)), stickies: [] });
     } catch (e) { W.push('读取器件失败：' + msgOf(e)); }
   }
   if (!comps.length) return fail('NO_COMPONENTS', '没有成功读取到任何 PCB 器件', await snapshot());
+
+  // ---------- v5.8：按位号导入参考锚点（坐标是器件锚点，不是 bbox 中心） ----------
+  const referenceLayoutResult = { status: 'NOT_REQUESTED', applied: [], missing: [], invalid: [], sourceHash: null };
+  const referenceMode = A.referenceLayoutMode == null ? 'anchor' : String(A.referenceLayoutMode).toLowerCase();
+  const hasReferenceLayout = A.referenceLayout != null;
+  const referenceFixed = [];
+  if (hasReferenceLayout) {
+    referenceLayoutResult.sourceHash = hashSource(A.referenceLayout);
+    referenceLayoutResult.status = 'INVALID';
+    if (referenceMode !== 'anchor' && referenceMode !== 'fixed') {
+      referenceLayoutResult.invalid.push({ designator: null, reason: 'referenceLayoutMode-must-be-anchor-or-fixed', value: A.referenceLayoutMode });
+    }
+    let rawEntries = [];
+    if (Array.isArray(A.referenceLayout)) rawEntries = A.referenceLayout;
+    else if (isObj(A.referenceLayout)) rawEntries = Object.keys(A.referenceLayout).map((designator) => Object.assign({}, A.referenceLayout[designator], { designator }));
+    else referenceLayoutResult.invalid.push({ designator: null, reason: 'referenceLayout-must-be-array-or-object' });
+    const boardByDesignator = new Map();
+    for (const c of comps) {
+      const key = c.designator.toUpperCase();
+      const list = boardByDesignator.get(key) || [];
+      list.push(c);
+      boardByDesignator.set(key, list);
+    }
+    const seen = new Set();
+    const validReferences = [];
+    for (const entry of rawEntries) {
+      const src = isObj(entry) ? entry : {};
+      const designator = src.designator == null ? '' : String(src.designator).trim();
+      const key = designator.toUpperCase();
+      if (!designator) { referenceLayoutResult.invalid.push({ designator: null, reason: 'missing-designator' }); continue; }
+      if (seen.has(key)) { referenceLayoutResult.invalid.push({ designator, reason: 'duplicate-designator' }); continue; }
+      seen.add(key);
+      const matches = boardByDesignator.get(key) || [];
+      if (!matches.length) { referenceLayoutResult.invalid.push({ designator, reason: 'component-not-found-on-pcb' }); continue; }
+      if (matches.length > 1) { referenceLayoutResult.invalid.push({ designator, reason: 'ambiguous-designator-on-pcb' }); continue; }
+      const c = matches[0];
+      const x = num(src.x, NaN), y = num(src.y, NaN);
+      const rotation = src.rotation == null ? c.rotation : num(src.rotation, NaN);
+      if (![x, y, rotation].every(isFinite)) {
+        referenceLayoutResult.invalid.push({ designator: c.designator, reason: 'invalid-coordinate-or-rotation', x: src.x == null ? null : src.x, y: src.y == null ? null : src.y, rotation: src.rotation == null ? null : src.rotation });
+        continue;
+      }
+      const normalizedRotation = ((rotation % 360) + 360) % 360;
+      const dRot = ((normalizedRotation - c.rotation) % 360 + 360) % 360;
+      if (dRot % 90 !== 0) {
+        referenceLayoutResult.invalid.push({ designator: c.designator, reason: 'rotation-must-differ-by-a-right-angle', rotation });
+        continue;
+      }
+      const ra = rotateOffset(c.a2c.dx, c.a2c.dy, dRot, c.layer);
+      c.reference = { x, y, rotation: normalizedRotation, dRot, cx: x + ra.dx, cy: y + ra.dy, ra };
+      validReferences.push(c);
+    }
+    for (const c of comps) {
+      if (!seen.has(c.designator.toUpperCase())) referenceLayoutResult.missing.push({ designator: c.designator, reason: 'not-in-reference-layout' });
+    }
+    if (referenceLayoutResult.invalid.length) {
+      return fail('INVALID_REFERENCE_LAYOUT', '参考布局含重复位号、未知器件或非法坐标/角度；已拒绝整份输入且未写回', await snapshot(), { referenceLayout: referenceLayoutResult });
+    }
+    for (const c of validReferences) {
+      const ref = c.reference;
+      referenceLayoutResult.applied.push({ designator: c.designator, mode: referenceMode, x: ref.x, y: ref.y, rotation: ref.rotation, bboxCenter: { x: round(ref.cx), y: round(ref.cy) } });
+      if (referenceMode !== 'fixed') continue;
+      // fixed 模式把读入几何重基到参考方向；后续所有 fixed 障碍、HPWL 与碰撞计算都使用同一中心。
+      c.originalPlacement = { anchor: Object.assign({}, c.anchor), rotation: c.rotation };
+      const rebasePads = (p) => {
+        const rv = rotateOffset(p.dx, p.dy, ref.dRot, c.layer);
+        const swap = ref.dRot === 90 || ref.dRot === 270;
+        return Object.assign({}, p, { dx: rv.dx, dy: rv.dy, w: swap && p.w != null ? p.h : p.w, h: swap && p.h != null ? p.w : p.h });
+      };
+      c.pads = c.pads.map(rebasePads);
+      c.allPads = c.allPads.map(rebasePads);
+      c.anchor = { x: ref.x, y: ref.y };
+      c.rotation = ref.rotation;
+      c.a2c = { dx: ref.ra.dx, dy: ref.ra.dy };
+      c.cx = ref.cx; c.cy = ref.cy;
+      if (ref.dRot === 90 || ref.dRot === 270) { const w = c.w; c.w = c.h; c.h = w; }
+      c.referenceFixed = true;
+      referenceFixed.push(c);
+    }
+    referenceLayoutResult.status = referenceLayoutResult.missing.length ? 'PARTIAL' : 'APPLIED';
+  }
 
   // ---------- 板框 ----------
   let boardBox = null;
@@ -281,16 +460,71 @@ try {
     }
   } catch (e) { W.push('禁布区读取失败：' + msgOf(e)); }
 
+  // 安装孔是贯穿板级的圆形硬禁区；孔圈与铜柱头圈分别加各自间距，取较大者。
+  const mountingHoleKeepouts = [];
+  const mountingHolePlan = { status: 'NOT_REQUESTED', units: 'mil', writePerformed: false, items: [] };
+  const boardSetupArgs = A.boardSetup && A.boardSetup.data && !A.boardSetup.mountingHoles ? A.boardSetup.data : A.boardSetup;
+  const mountingHoleInput = A.mountingHoles != null
+    ? { value: A.mountingHoles, source: 'args.mountingHoles' }
+    : (boardSetupArgs && boardSetupArgs.mountingHoles != null ? { value: boardSetupArgs.mountingHoles, source: 'boardSetup.mountingHoles' } : null);
+  if (mountingHoleInput) {
+    const rawHoles = Array.isArray(mountingHoleInput.value) ? mountingHoleInput.value
+      : (isObj(mountingHoleInput.value) && Array.isArray(mountingHoleInput.value.items) ? mountingHoleInput.value.items : []);
+    const holeClearance = Math.max(0, num(PL.mountingHoleClearanceMil, 20));
+    const standoffClearance = Math.max(0, num(PL.standoffClearanceMil, 0));
+    rawHoles.forEach((src, index) => {
+      const h = isObj(src) ? src : {};
+      const x = num(h.x != null ? h.x : h.xMil, NaN), y = num(h.y != null ? h.y : h.yMil, NaN);
+      const diameter = num(h.diameter != null ? h.diameter : h.diameterMil, NaN);
+      const radius = h.radius == null && h.radiusMil == null ? diameter / 2 : num(h.radius != null ? h.radius : h.radiusMil, NaN);
+      const headDiameter = num(h.screwHeadDiameter != null ? h.screwHeadDiameter
+        : (h.standoffDiameter != null ? h.standoffDiameter : (h.screwHeadDiameterMil != null ? h.screwHeadDiameterMil : h.standoffDiameterMil)), NaN);
+      const reasons = [];
+      if (![x, y].every(isFinite)) reasons.push('invalid-coordinate');
+      if (!isFinite(diameter) || diameter <= 0 || !isFinite(radius) || radius <= 0) reasons.push('invalid-hole-size');
+      if (h.screwHeadDiameter != null || h.standoffDiameter != null || h.screwHeadDiameterMil != null || h.standoffDiameterMil != null) {
+        if (!isFinite(headDiameter) || headDiameter <= 0) reasons.push('invalid-standoff-size');
+      }
+      const item = {
+        index, id: String(h.id || h.designator || ('MH' + (index + 1))), source: mountingHoleInput.source,
+        xMil: isFinite(x) ? x : null, yMil: isFinite(y) ? y : null,
+        diameterMil: isFinite(diameter) && diameter > 0 ? diameter : null,
+        holeRadiusMil: isFinite(radius) && radius > 0 ? radius : null,
+        standoffDiameterMil: isFinite(headDiameter) && headDiameter > 0 ? headDiameter : null,
+        mountingHoleClearanceMil: holeClearance, standoffClearanceMil: standoffClearance,
+        status: reasons.length ? 'UNMEASURED' : 'PLANNED', measurementStatus: reasons.length ? 'UNMEASURED' : 'PLANNED',
+        reason: reasons[0] || null, reasons, keepoutRadiusMil: null, keepout: null,
+      };
+      if (reasons.length) W.push('安装孔 ' + item.id + ' 坐标或尺寸不可读，UNMEASURED（' + reasons.join(',') + '），未伪造禁布');
+      if (!reasons.length) {
+        const holeKeepoutRadius = radius + holeClearance;
+        const standoffKeepoutRadius = isFinite(headDiameter) ? headDiameter / 2 + standoffClearance : 0;
+        const keepoutRadius = Math.max(holeKeepoutRadius, standoffKeepoutRadius);
+        item.holeKeepoutRadiusMil = holeKeepoutRadius;
+        item.standoffKeepoutRadiusMil = isFinite(headDiameter) ? standoffKeepoutRadius : null;
+        item.keepoutRadiusMil = keepoutRadius;
+        item.keepout = { shape: 'circle', xMil: x, yMil: y, radiusMil: keepoutRadius, layers: 'all' };
+        mountingHoleKeepouts.push({ id: item.id, index, x, y, radiusMil: keepoutRadius });
+      }
+      mountingHolePlan.items.push(item);
+    });
+    mountingHolePlan.status = mountingHolePlan.items.some((h) => h.status === 'UNMEASURED') ? 'UNMEASURED' : 'PLANNED';
+  }
+  for (const h of mountingHoleKeepouts) {
+    keepoutBoxes.push({ name: h.id, minX: h.x - h.radiusMil, maxX: h.x + h.radiusMil, minY: h.y - h.radiusMil, maxY: h.y + h.radiusMil, layers: null, mountingHole: true });
+  }
+
   // ---------- 固定/可动 ----------
   const fixedSet = new Set((Array.isArray(A.fixed) ? A.fixed : []).map(String));
   const onlySet = Array.isArray(A.only) && A.only.length ? new Set(A.only.map(String)) : null;
   for (const c of comps) {
-    c.fixed = c.lock || fixedSet.has(c.designator) || matchAny(PL.fixedPatterns, c.designator) || (onlySet ? !onlySet.has(c.designator) : false);
+    c.fixed = c.referenceFixed || c.lock || fixedSet.has(c.designator) || matchAny(PL.fixedPatterns, c.designator) || (onlySet ? !onlySet.has(c.designator) : false);
     if (onlySet && !onlySet.has(c.designator)) c.fixed = true;
   }
   const movable = comps.filter((c) => !c.fixed);
-  if (!movable.length) return fail('NO_MOVABLE_COMPONENTS', '没有可移动器件（全部已锁定 / 被 fixed、only 或 fixedPatterns 固定）', await snapshot(), { locked: comps.filter((c) => c.fixed).map((c) => c.designator) });
+  if (!movable.length && !referenceFixed.length) return fail('NO_MOVABLE_COMPONENTS', '没有可移动器件（全部已锁定 / 被 fixed、only 或 fixedPatterns 固定）', await snapshot(), { locked: comps.filter((c) => c.fixed).map((c) => c.designator), referenceLayout: referenceLayoutResult });
   comps.forEach((c, i) => { c.index = i; });
+  for (const c of comps) c.isHot = thermalEnabled && thermalPatterns.some((r) => r.test([c.designator, c.footprint, c.componentName].join(' ')));
 
   // ---------- 网络与权重 ----------
   const netMap = new Map();
@@ -488,12 +722,7 @@ try {
     + ((a.isIc && a.rawPadCount >= 16) || (b.isIc && b.rawPadCount >= 16) ? icExtra : 0)
     + ((a.isPassive2 && b.isPassive2 && (a.hasGndPad || b.hasGndPad)) ? Math.round(effectiveGndExtra * 0.4) : 0);
   function rotVec(dx, dy, dRot, layer) {
-    const k = ((dRot % 360) + 360) % 360;
-    const ccw = layer === 2 ? (360 - k) % 360 : k;
-    if (ccw === 90) return { dx: -dy, dy: dx };
-    if (ccw === 180) return { dx: -dx, dy: -dy };
-    if (ccw === 270) return { dx: dy, dy: -dx };
-    return { dx, dy };
+    return rotateOffset(dx, dy, dRot, layer);
   }
   // ---------- v5.5 #8a：功能分区约束（zones：电源区/数字区/模拟区/接口靠边区） ----------
   const zoneDefs = [];
@@ -691,6 +920,23 @@ try {
           || (c.edge === 'bottom' && Math.abs(p.y - b.minY) > 0.5) || (c.edge === 'top' && Math.abs(p.y - b.maxY) > 0.5)) edgeViolations += 1;
       }
     }
+    const thermal = { enabled: thermalEnabled && thermalWeightMil > 0, penaltyMil: 0, hotComponents: [], neighbors: [] };
+    if (thermal.enabled) {
+      for (const c of comps) {
+        if (!c.isHot) continue;
+        const cp = posOf(c);
+        thermal.hotComponents.push({ designator: c.designator, x: round(cp.x), y: round(cp.y) });
+        for (const other of comps) {
+          if (other === c) continue;
+          const op = posOf(other), dist = Math.hypot(cp.x - op.x, cp.y - op.y);
+          if (dist >= thermalMinDistanceMil) continue;
+          const penalty = (thermalMinDistanceMil - dist) * thermalWeightMil;
+          thermal.penaltyMil += penalty;
+          thermal.neighbors.push({ hot: c.designator, neighbor: other.designator, distanceMil: round(dist, 3), penaltyMil: round(penalty, 4) });
+        }
+      }
+      thermal.penaltyMil = round(thermal.penaltyMil, 4);
+    }
     const hardViolations = ov.pairs + ov.oob + keepoutViolations + zoneViolations + edgeViolations;
     const cost = hp + cr * crossingPenalty + congestion.cost
       + decouplingDistanceMil * num(costWeights.decouplingDistanceMil, 0.5)
@@ -698,11 +944,11 @@ try {
       + stickyDistanceMil * num(costWeights.stickyDistanceMil, 0.08)
       + ov.pairs * num(costWeights.overlap, 1e9) + ov.oob * num(costWeights.outOfBounds, 1e9)
       + keepoutViolations * num(costWeights.keepout, 1e6) + zoneViolations * num(costWeights.zone, 1e6)
-      + edgeViolations * num(costWeights.edge, 1e6);
+      + edgeViolations * num(costWeights.edge, 1e6) + thermal.penaltyMil;
     return {
       hp, cr, ov, congestion, cost, hardViolations,
       decouplingDistanceMil, crystalDistanceMil, stickyDistanceMil,
-      keepoutViolations, zoneViolations, edgeViolations,
+      keepoutViolations, zoneViolations, edgeViolations, thermal,
     };
   }
   // 代表性飞线段集合（用于快速计算总线/信号交叉数，从源头解开排针与外围飞线麻花）
@@ -889,10 +1135,15 @@ try {
   // 力导向阶段为了让飞线短会持续把器件往中心拉，最后仍可能互相重叠。这里不再施加网络力，
   // 只做几何推开；如果遇到 J1/J2 这种并缝固定件夹住的小器件，pairwise 推开会来回振荡，
   // 因此最后用「最近的空位」兜底，确保写回前 overlap.pairs = 0。
-  function legalizePositions(pos) {
+  function legalizePositions(pos, rotations) {
     const maxIterations = Math.max(100, num(PL.legalizeMaxIterations, 3000));
     const movableIdx = movable.map((c) => c.index);
-    let ov = overlapStats((c) => pos.get(c.index));
+    const dRotOf = (c) => (rotations && rotations.get(c.index)) || 0;
+    const posWithRot = (c) => {
+      const p = pos.get(c.index);
+      return { x: p.x, y: p.y, dRot: dRotOf(c) };
+    };
+    let ov = overlapStats(posWithRot);
     const beforePairs = ov.pairs;
     let iterations = 0;
     for (; iterations < maxIterations && ov.pairs > 0; iterations += 1) {
@@ -904,8 +1155,8 @@ try {
           const pa = pos.get(i), pb = pos.get(j);
           const pc = pairClear(a, b);
           const dx = pa.x - pb.x, dy = pa.y - pb.y;
-          const ox = halfW(a) + halfW(b) + pc - Math.abs(dx);
-          const oy = halfH(a) + halfH(b) + pc - Math.abs(dy);
+          const ox = halfW(a, dRotOf(a)) + halfW(b, dRotOf(b)) + pc - Math.abs(dx);
+          const oy = halfH(a, dRotOf(a)) + halfH(b, dRotOf(b)) + pc - Math.abs(dy);
           if (ox <= 0 || oy <= 0) continue;
           if (ox < oy) {
             const dir = Math.abs(dx) > 1e-9 ? Math.sign(dx) : (((i + j) % 2) ? 1 : -1);
@@ -922,8 +1173,8 @@ try {
           }
         }
       }
-      for (const ci of movableIdx) clamp(comps[ci], pos.get(ci));
-      ov = overlapStats((c) => pos.get(c.index));
+      for (const ci of movableIdx) clamp(comps[ci], pos.get(ci), dRotOf(comps[ci]));
+      ov = overlapStats(posWithRot);
     }
 
     function collides(c, p) {
@@ -931,7 +1182,7 @@ try {
         if (o.index === c.index) continue;
         const po = pos.get(o.index);
         const pc = pairClear(c, o);
-        if (Math.abs(p.x - po.x) < halfW(c) + halfW(o) + pc && Math.abs(p.y - po.y) < halfH(c) + halfH(o) + pc) return true;
+        if (Math.abs(p.x - po.x) < halfW(c, dRotOf(c)) + halfW(o, dRotOf(o)) + pc && Math.abs(p.y - po.y) < halfH(c, dRotOf(c)) + halfH(o, dRotOf(o)) + pc) return true;
       }
       return false;
     }
@@ -944,7 +1195,7 @@ try {
         for (let k = 0; k < angles; k += 1) {
           const a = (k * 2 * Math.PI) / angles;
           const p = { x: base.x + Math.cos(a) * r, y: base.y + Math.sin(a) * r };
-          clamp(c, p);
+          clamp(c, p, dRotOf(c));
           if (!collides(c, p)) return p;
         }
       }
@@ -961,7 +1212,7 @@ try {
           if (a.index === b.index) continue;
           const pb = pos.get(b.index);
           const pc = pairClear(a, b);
-          if (Math.abs(pa.x - pb.x) < halfW(a) + halfW(b, pb.dRot || 0) + pc && Math.abs(pa.y - pb.y) < halfH(a) + halfH(b, pb.dRot || 0) + pc) {
+          if (Math.abs(pa.x - pb.x) < halfW(a, dRotOf(a)) + halfW(b, dRotOf(b)) + pc && Math.abs(pa.y - pb.y) < halfH(a, dRotOf(a)) + halfH(b, dRotOf(b)) + pc) {
             bad.add(a);
             break;
           }
@@ -975,7 +1226,7 @@ try {
         if (!p) continue;
         pos.set(c.index, p);
         relocated += 1;
-        ov = overlapStats((cc) => pos.get(cc.index));
+        ov = overlapStats(posWithRot);
         movedOne = true;
         break;
       }
@@ -997,7 +1248,7 @@ try {
     let init;
     if (r === 0) {
       init = new Map();
-      for (const c of movable) init.set(c.index, { x: c.cx, y: c.cy });
+      for (const c of movable) init.set(c.index, c.reference ? { x: c.reference.cx, y: c.reference.cy } : { x: c.cx, y: c.cy });
     } else {
       const order = movable.slice().sort((a, b) => (b.w * b.h) - (a.w * a.h));
       for (let k = order.length - 1; k > 0; k -= 1) {
@@ -1028,7 +1279,9 @@ try {
   }
 
   function polishCandidate(best) {
-  const legalized = legalizePositions(best.pos);
+  const rotMap = new Map();
+  for (const c of movable) if (c.reference && c.reference.dRot) rotMap.set(c.index, c.reference.dRot);
+  const legalized = legalizePositions(best.pos, rotMap);
   best.ov = legalized.ov;
   best.hp = hpwl((c) => best.pos.get(c.index));
   best.cr = countCrossings((c) => best.pos.get(c.index));
@@ -1067,7 +1320,6 @@ try {
     const wantVert = c.edge === 'left' || c.edge === 'right';
     return (wantVert ? rh >= rw : rw >= rh) ? 0 : 80; // 长条排针长轴必须平行于所贴板边
   }
-  const rotMap = new Map();
   let rotatedCount = 0, connectorRotatedCount = 0;
   const allowRot = A.allowRotation != null ? !!A.allowRotation : PL.allowRotation !== false;
   const allowConnRot = A.allowConnectorRotation != null ? !!A.allowConnectorRotation : PL.allowConnectorRotation !== false;
@@ -1084,10 +1336,12 @@ try {
       if (c.connector && !allowConnRot) continue;
       if (c.isIc && !allowIcRot) continue;
       const origPt = Object.assign({}, best.pos.get(c.index));
+      const baseDr = rotMap.get(c.index) || 0;
       const baseCost = hpwlRot(posWithRot) + countCrossings(posWithRot) * crossingPenalty
-        + gndOrientationPenalty(c, origPt, 0, posWithRot) + connectorEdgePenalty(c, 0);
-      let bestDr = 0, bestPt = origPt, bestCost = baseCost;
-      for (const dr of [90, 180, 270]) {
+        + gndOrientationPenalty(c, origPt, baseDr, posWithRot) + connectorEdgePenalty(c, baseDr);
+      let bestDr = baseDr, bestPt = origPt, bestCost = baseCost;
+      for (const dr of [0, 90, 180, 270]) {
+        if (dr === baseDr) continue;
         const candPt = clamp(c, { x: origPt.x, y: origPt.y }, dr);
         best.pos.set(c.index, candPt);
         rotMap.set(c.index, dr);
@@ -1100,14 +1354,14 @@ try {
           if (cost < bestCost - 0.5) { bestCost = cost; bestDr = dr; bestPt = candPt; }
         }
       }
-      if (bestDr) {
+      if (bestDr !== baseDr) {
         best.pos.set(c.index, bestPt);
         rotMap.set(c.index, bestDr);
         rotatedCount += 1;
         if (c.connector) connectorRotatedCount += 1;
       } else {
         best.pos.set(c.index, origPt);
-        rotMap.delete(c.index);
+        if (baseDr) rotMap.set(c.index, baseDr); else rotMap.delete(c.index);
       }
     }
   }
@@ -1297,6 +1551,41 @@ try {
       }
       else { chosen = bestAnyEntries; finalEval = bestAnyEval; }
     }
+    // 旋转、网格吸附或局部搜索之后再次做完整几何合法化；不能只依赖精修前的 overlap=0。
+    let finalLegalize = null;
+    if (finalEval.ov.pairs > 0 || finalEval.ov.oob > 0) {
+      const byIdx = new Map(chosen.map((m) => [m.c.index, m]));
+      const pos = new Map(), rotations = new Map();
+      for (const c of comps) {
+        const m = byIdx.get(c.index);
+        pos.set(c.index, c.fixed ? { x: c.cx, y: c.cy } : { x: m.x, y: m.y });
+        if (m) rotations.set(c.index, m.dRot || 0);
+      }
+      finalLegalize = legalizePositions(pos, rotations);
+      if (finalLegalize.ov.pairs === 0 && finalLegalize.ov.oob === 0) {
+        chosen = chosen.map((m) => {
+          const p = pos.get(m.c.index);
+          return makeEntry(m.c, p.x, p.y, m.dRot || 0);
+        });
+        finalEval = evalLayout(chosen);
+      }
+    }
+    // 候选选择或最终合法化仍失败时，只允许回到完整合法解，绝不提交中途 trial。
+    if (finalEval.hardViolations !== 0 && preRefinementEval.hardViolations === 0) {
+      chosen = preRefinementEntries;
+      finalEval = preRefinementEval;
+      refinement.reverted = true;
+      refinement.revertReason = refinement.timedOut ? 'time-limit-deterministic-fallback' : 'final-geometry-pre-refinement-fallback';
+    } else if (finalEval.hardViolations !== 0) {
+      const originalEntries = movable.map((c) => makeEntry(c, c.cx, c.cy, 0));
+      const originalEval = evalLayout(originalEntries);
+      if (originalEval.hardViolations === 0) {
+        chosen = originalEntries;
+        finalEval = originalEval;
+        refinement.reverted = true;
+        refinement.revertReason = 'final-geometry-original-legal-fallback';
+      }
+    }
     refinement.afterCost = round(finalEval.cost, 4);
     // 精修前的最优合法解是硬回退线：总代价变差即恢复，不用局部指标掩盖退化。
     if (preRefinementEval.hardViolations === 0 && finalEval.cost > preRefinementEval.cost + 1e-7) {
@@ -1307,6 +1596,19 @@ try {
       W.push('restart ' + best.restart + ' 精修总代价高于精修前合法解，已回退');
     }
     refinement.improvement = round(preRefinementEval.cost - finalEval.cost, 4);
+    refinement.usableCandidate = finalEval.hardViolations === 0;
+    const candidateEvidence = refinement.timedOut
+      ? makeEvidence({ complete: false, reason: refinement.usableCandidate ? '精修达到时间上限；已保留完整合法候选，但搜索完整性未验证' : '精修达到时间上限且未找到完整合法候选', missing: ['refinement-search-completeness'] })
+      : (refinement.usableCandidate
+        ? makeEvidence({ measured: true, reason: '最终候选已完成重叠、越界及硬约束复核' })
+        : makeEvidence({ knownFailure: true, reason: '最终候选仍有硬约束违规', missing: ['legal-candidate'] }));
+    refinement.candidateEvidence = candidateEvidence;
+    refinement.evidence = candidateEvidence;
+    legalized.finalPairs = finalEval.ov.pairs;
+    legalized.finalOutOfBounds = finalEval.ov.oob;
+    if (finalLegalize) {
+      legalized.finalPass = { pushIterations: finalLegalize.iterations, relocated: finalLegalize.relocated, afterPairs: finalLegalize.ov.pairs, outOfBounds: finalLegalize.ov.oob };
+    }
     rotatedCount = chosen.filter((m) => !!m.dRot).length;
     connectorRotatedCount = chosen.filter((m) => !!m.dRot && m.c.connector).length;
     const rotatedIcs = chosen.filter((m) => m.c.isIc && m.dRot).map((m) => ({
@@ -1331,6 +1633,8 @@ try {
   const selectedCandidate = polishedCandidates[candidateIndex];
   best = selectedCandidate;
   const chosen = selectedCandidate.chosen;
+  const referenceFixedEntries = referenceFixed.map((c) => ({ c, x: c.cx, y: c.cy, dRot: 0, rot: c.rotation, ax: c.anchor.x, ay: c.anchor.y, ra: c.a2c }));
+  const writeEntries = chosen.concat(referenceFixedEntries);
   const finalEval = selectedCandidate.finalEval;
   const legalized = selectedCandidate.legalized;
   const rotatedCount = selectedCandidate.rotatedCount;
@@ -1347,32 +1651,39 @@ try {
     keepoutViolations: c.finalEval.keepoutViolations, zoneViolations: c.finalEval.zoneViolations, edgeViolations: c.finalEval.edgeViolations,
     rotatedICs: c.rotatedIcs.length,
     preRefinementCost: round(c.preRefinementEval.cost, 4),
+    usableCandidate: c.refinement.usableCandidate,
     refinement: c.refinement,
   }));
   if (legalized.relocated > 0) W.push('去重叠合法化：把 ' + legalized.relocated + ' 个夹在固定障碍之间的器件挪到了最近空位');
   if (legalized.ov.pairs > 0) W.push('去重叠合法化后仍有 ' + legalized.ov.pairs + ' 对重叠（' + legalized.iterations + ' 次推开）');
 
-  const movedList = chosen.map((m) => {
+  const movedList = writeEntries.map((m) => {
     const c = m.c;
     const nx = round(m.ax), ny = round(m.ay);
-    const rotChanged = !!m.dRot;
+    const original = c.originalPlacement || { anchor: c.anchor, rotation: c.rotation };
+    const rotChanged = ((m.rot - original.rotation) % 360 + 360) % 360 !== 0;
     return {
       designator: c.designator,
-      from: { x: round(c.anchor.x), y: round(c.anchor.y), rotation: c.rotation },
+      from: { x: round(original.anchor.x), y: round(original.anchor.y), rotation: original.rotation },
       to: { x: nx, y: ny, rotation: m.rot },
-      moved: Math.abs(nx - c.anchor.x) > 0.001 || Math.abs(ny - c.anchor.y) > 0.001 || rotChanged,
+      moved: Math.abs(nx - original.anchor.x) > 0.001 || Math.abs(ny - original.anchor.y) > 0.001 || rotChanged,
       rotated: rotChanged,
     };
   });
   const changed = movedList.filter((m) => m.moved);
   const dryRun = A.dryRun === true;
-  if (!dryRun && changed.length && (finalEval.ov.pairs > 0 || finalEval.ov.oob > 0)) {
-    return fail('PLACEMENT_NOT_LEGAL', '布局结果仍有 ' + finalEval.ov.pairs + ' 对重叠、' + finalEval.ov.oob + ' 个越界，已拒绝写回；请固定更多器件或提高 legalizeMaxIterations', await snapshot(), {
+  // v5.8 8.5 返工：写回门禁纳入 keepoutViolations（含安装孔硬禁区）；
+  // 无合法候选时拒绝写回且零写入，不许把压禁区布局落盘。dryRun 只报告不拦截。
+  if (!dryRun && (finalEval.ov.pairs > 0 || finalEval.ov.oob > 0 || finalEval.keepoutViolations > 0)) {
+    return fail('PLACEMENT_NOT_LEGAL', '布局结果仍有 ' + finalEval.ov.pairs + ' 对重叠、' + finalEval.ov.oob + ' 个越界、' + finalEval.keepoutViolations + ' 处禁布违规（含安装孔），已拒绝写回且零写入；请固定更多器件、缩小禁布或提高 legalizeMaxIterations', await snapshot(), {
       overlap: { pairs: finalEval.ov.pairs, area: round(finalEval.ov.area), outOfBounds: finalEval.ov.oob },
+      keepoutViolations: finalEval.keepoutViolations, zoneViolations: finalEval.zoneViolations, edgeViolations: finalEval.edgeViolations,
+      usableCandidate: false, writePerformed: false,
       hpwl: { before: round(baseline), after: round(finalEval.hp), unit: 'mil(加权 X+Y 跨度)' },
       legalize: { beforePairs: legalized.beforePairs, pushIterations: legalized.iterations, relocated: legalized.relocated, afterPairs: legalized.ov.pairs },
       components: movedList.slice(0, Math.max(1, num(A.maxItems, 200))),
       moved: changed.length, rotated: rotatedCount, restart: best.restart,
+      referenceLayout: referenceLayoutResult,
     });
   }
 
@@ -1390,6 +1701,7 @@ try {
     if (cBox.minY < envMinY) envMinY = cBox.minY;
     if (cBox.maxY > envMaxY) envMaxY = cBox.maxY;
     for (const p of (c.allPads || [])) {
+      if (p.w == null || p.h == null) continue;
       const rv = rotVec(p.dx, p.dy, dr, c.layer);
       const pw = (dr === 90 || dr === 270) ? p.h : p.w;
       const ph = (dr === 90 || dr === 270) ? p.w : p.h;
@@ -1515,11 +1827,12 @@ try {
     let groupId = null;
     try { const g = await eda.pcb_Document.beginCommandGroup('pcb_place'); groupId = g && g.groupId; } catch (e) { W.push('beginCommandGroup 失败（继续逐个修改）：' + msgOf(e)); }
     try {
-      for (const m of chosen) {
+      for (const m of writeEntries) {
         const c = m.c;
         const nx = round(m.ax), ny = round(m.ay);
-        const rotChanged = !!m.dRot;
-        if (Math.abs(nx - c.anchor.x) <= 0.001 && Math.abs(ny - c.anchor.y) <= 0.001 && !rotChanged) continue;
+        const original = c.originalPlacement || { anchor: c.anchor, rotation: c.rotation };
+        const rotChanged = ((m.rot - original.rotation) % 360 + 360) % 360 !== 0;
+        if (Math.abs(nx - original.anchor.x) <= 0.001 && Math.abs(ny - original.anchor.y) <= 0.001 && !rotChanged) continue;
         const prop = rotChanged ? { x: nx, y: ny, rotation: m.rot } : { x: nx, y: ny };
         await eda.pcb_PrimitiveComponent.modify(c.id, prop);
         applied += 1;
@@ -1594,8 +1907,14 @@ try {
       refinement: selectedCandidate.refinement,
     },
     candidates, candidateIndex, selectedCandidateRestart: selectedCandidate.restart,
+    usableCandidate: selectedCandidate.refinement.usableCandidate,
+    candidateEvidence: selectedCandidate.refinement.candidateEvidence,
+    evidence: selectedCandidate.refinement.evidence,
+    referenceLayout: referenceLayoutResult,
+    mountingHolePlan,
+    thermal: finalEval.thermal,
     persistence,
-    legalize: { beforePairs: legalized.beforePairs, pushIterations: legalized.iterations, relocated: legalized.relocated, afterPairs: legalized.ov.pairs },
+    legalize: { beforePairs: legalized.beforePairs, pushIterations: legalized.iterations, relocated: legalized.relocated, afterPairs: legalized.ov.pairs, finalPairs: legalized.finalPairs, finalOutOfBounds: legalized.finalOutOfBounds, finalPass: legalized.finalPass || null },
     spaceUtilization,
     banksAligned,
     silkscreen: silkStats,
@@ -1611,6 +1930,10 @@ try {
     connectorRotated: connectorRotatedCount,
     moved: changed.length, applied, dryRun, saved, restart: best.restart,
     ratlines,
+    netClassOverrides: nets.map((n) => {
+      const info = classifyNetDetailed(n.name, A.netClass, A.profile && A.profile.netClass);
+      return info.classOverride ? { net: n.name, class: info.class, classSource: info.classSource, classOverride: info.classOverride } : null;
+    }).filter(Boolean),
     components: movedList.slice(0, Math.max(1, num(A.maxItems, 200))),
     hints: ['布局后请先跑 pcb_route_plan 生成布线前计划并确认；再执行阶段二（规则→禁布→布线→铺铜→缝合→审板→DRC）。'],
   }, '布局完成：加权飞线 ' + round(baseline) + ' → ' + round(finalEval.hp) + '（飞线交叉 ' + baselineCrossings + ' → ' + finalEval.cr + '），移动 ' + changed.length + ' 个器件（旋转 ' + rotatedCount + ' 个，成排对齐 ' + banksAligned + ' 组），重叠 ' + finalEval.ov.pairs + ' 对' + (afterRats && beforeRats ? ('；官方飞线总长 ' + beforeRats.length + ' → ' + afterRats.length + ' mil') : ''));

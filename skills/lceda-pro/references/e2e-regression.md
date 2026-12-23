@@ -7,7 +7,7 @@
 - 脚本：`scripts/lceda-e2e-regression.ps1`
 - 安全保障：自动复制一份隔离临时副本操作，**绝不修改原始样板工程**；单会话复用执行。
 - 执行链路：
-  `pcb_inspect` → `pcb_place(dryRun)` → `pcb_route_plan` → `pcb_route_solve` → `pcb_route(dryRun + confirmed)` → `pcb_pour(keepout + pour)` → `pcb_stitch` → `pcb_pour(rebuild)` → `pcb_review(38项)` → `run_drc(pcb)` → `export_gerber / export_bom / export_pnp`
+  `pcb_inspect` → `pcb_place(dryRun)` → `pcb_route_plan` → `pcb_route_solve` → `pcb_route(dryRun + confirmed)` → `pcb_pour(keepout + pour)` → `pcb_stitch` → `pcb_pour(rebuild)` → `pcb_review(43项)` → `run_drc(pcb)` → `export_gerber / export_bom / export_pnp`
 
 ## 2. 建立黄金基线与回归对比
 
@@ -35,5 +35,16 @@ node scripts/test/pcb_calc.mock.js
 node scripts/test/v51_fixes.mock.js
 node scripts/test/v53_upgrades.mock.js
 node scripts/test/v54_upgrades.mock.js
+node scripts/test/v55_wave1.mock.js
+node scripts/test/v55_wave2.mock.js
+node scripts/test/v56_upgrades.mock.js
+node scripts/test/v57_placement.mock.js
+node scripts/test/v57_routing.mock.js
+node scripts/test/v57_schematic.mock.js
+node scripts/test/v57_board_setup.mock.js
+node scripts/test/placement_benchmark.js
+node scripts/test/route_benchmark.js --v57
 node scripts/test/route_benchmark.js --gate
 ```
+
+<!-- 后续新增离线测试与基准命令追加到上方代码块末尾。 -->

@@ -89,6 +89,37 @@ const unwrapSoft = (r) => {
 };
 
 // 与 add_component.js 保持一致的保留属性：这些键由器件/封装内部维护，不能塞进 properties。
+
+// v5.8 第10段共享 lib（多页/多单元/文字估算、连接契约、独立几何校验）。
+// 加载失败不阻断旧流程：相关能力标 UNMEASURED 并 warning（实机注入见 lceda-run.ps1）。
+function loadSchLibV58(file) {
+  try {
+    if (typeof require === 'function') return require('../lib/' + file);
+  } catch (e) { /* 继续宿主搜索 */ }
+  try {
+    if (typeof process === 'object' && process && typeof process.getBuiltinModule === 'function') {
+      const mod = process.getBuiltinModule('module'); const fs = process.getBuiltinModule('fs'); const path = process.getBuiltinModule('path');
+      if (mod && fs && path) {
+        const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+        for (const seed of seeds) {
+          let dir = seed;
+          for (let i = 0; i < 6; i += 1) {
+            for (const rel of ['scripts/lib/' + file, 'lib/' + file, '../lib/' + file]) {
+              const cand = path.resolve(dir, rel);
+              if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+            }
+            const parent = path.dirname(dir); if (parent === dir) break; dir = parent;
+          }
+        }
+      }
+    }
+  } catch (e) { /* 落到 UNMEASURED */ }
+  return null;
+}
+const SCH_MULTIPAGE = loadSchLibV58('sch_multipage.js');
+const SCH_CONTRACT = loadSchLibV58('sch_contract.js');
+const SCH_GEOMETRY = loadSchLibV58('sch_geometry_check.js');
+
 const RESERVED = ['Symbol', 'SymbolName', 'Device', 'DeviceName', 'Devices', 'Footprint', 'FootprintName', 'Footprints', 'Unique ID'];
 
 const DEFAULTS = {
@@ -1566,7 +1597,39 @@ let persist = {};
 try {
   if (['error', 'warn', 'off'].indexOf(COLLISION_GATE) < 0) return fail('INVALID_ARGS', 'collisionGate 只能是 error / warn / off', await snapshot());
   if (['hybrid', 'wires', 'labels'].indexOf(WIRE_MODE) < 0) return fail('INVALID_ARGS', 'wireMode 只能是 hybrid / wires / labels', await snapshot());
-  const spec = await readSpec();
+  let spec = await readSpec();
+  // v5.8 第10段：多单元器件展开（U1 units->[U1A,U1B]，共用位号、独立放置）
+  if (isObj(spec) && Array.isArray(spec.components) && spec.components.some((c) => isObj(c) && Array.isArray(c.units))) {
+    if (!SCH_MULTIPAGE) return fail('MULTIUNIT_LIB_UNAVAILABLE', 'spec 含多单元器件但 sch_multipage.js 未加载（UNMEASURED），请通过 scripts/lceda-run.ps1 运行', await snapshot());
+    spec = SCH_MULTIPAGE.expandMultiUnitComponents(spec);
+  }
+  // v5.8 第10段：连接契约（生成前独立生成，带 spec 哈希；生成后逐项核对）
+  let connectionContract = null;
+  if (O.contractCheck !== false && isObj(spec) && SCH_CONTRACT) {
+    try { connectionContract = SCH_CONTRACT.buildContract(spec); }
+    catch (e) { return fail(codeOf(e), '连接契约生成失败：' + msgOf(e), await snapshot()); }
+  } else if (O.contractCheck !== false && !SCH_CONTRACT) {
+    W.push('UNMEASURED：sch_contract.js 未加载，连接契约未生成');
+  }
+  // v5.8 第10段：多页拆分 + A3 自适应（options.multiPage=true 时启用；默认旧单页行为不变）
+  let multiPagePlan = null;
+  if (O.multiPage === true && isObj(spec)) {
+    if (!SCH_MULTIPAGE) return fail('MULTIPAGE_LIB_UNAVAILABLE', 'options.multiPage=true 但 sch_multipage.js 未加载（UNMEASURED）', await snapshot());
+    const split = SCH_MULTIPAGE.splitSpecIntoPages(spec, { pageSize: O.pageSize, allowA3: O.allowA3 });
+    multiPagePlan = split.plan;
+    if (!split.equivalence.equivalent) {
+      return fail('MULTIPAGE_NETLIST_MISMATCH', '多页拆分后网表与单页不等价，已阻止落图', await snapshot(), { multiPagePlan, equivalence: split.equivalence });
+    }
+    if (multiPagePlan.pageCount > 1) {
+      return fail('MULTIPAGE_SPLIT_REQUIRED',
+        '已自动拆为 ' + multiPagePlan.pageCount + ' 页（' + multiPagePlan.pageSize + '），跨页网络 ' + multiPagePlan.crossPageNets.length + ' 个用同名跨页标签，拆分网表与单页等价；真实图页创建/逐页落图未实机核实（UNMEASURED），请按 pageSpecs 逐页调用本工具（page 参数指定图页）',
+        await snapshot(), { multiPagePlan, pageSpecs: split.pageSpecs, equivalence: split.equivalence, evidence: 'UNMEASURED' });
+    }
+    if (multiPagePlan.adaptedToA3 && !HAS_PAGE_BOUNDS) {
+      PB = { minX: 40, minY: 40, maxX: multiPagePlan.pageWidth - 40, maxY: multiPagePlan.pageHeight - 40 };
+      W.push('A4 放不下已自适应 A3（pageBounds 按 A3 放宽；图页纸张尺寸本身未实机核实 UNMEASURED）');
+    }
+  }
   const rawComponents = Array.isArray(spec) ? spec : (isObj(spec) ? spec.components : null);
   const rawNets = Array.isArray(spec) ? [] : (isObj(spec) ? spec.nets : null);
   comps = normComponents(rawComponents);
@@ -1832,6 +1895,36 @@ try {
     }
   }
 
+  // v5.8 第10段：契约核对（以成功解析的网络为准；实测网表全量核对见 lib 与 verifyNetlist）
+  let contractCheck = null;
+  if (connectionContract && SCH_CONTRACT) {
+    const resolvedNames = new Set(resolvedNets.map((n) => n.name));
+    const measured = { nets: nets.filter((n) => resolvedNames.has(n.name)).map((n) => ({
+      net: n.name,
+      pins: n.pins.map((r) => comps[r.compIdx].designator + '.' + r.pinRef),
+    })) };
+    contractCheck = SCH_CONTRACT.verifyContract(connectionContract, measured, { spec, source: 'sch' });
+    contractCheck.basis = '成功解析网络的引脚级核对；同名异网/契约外多连的全量判定需实测网表输入（lib verifyContract），实机 UNMEASURED';
+    if (!contractCheck.ok) W.push('连接契约核对 FAIL：' + contractCheck.failures.map((f) => f.message).slice(0, 5).join('；'));
+  }
+  // v5.8 第10段：独立几何校验（与生成器无共享几何函数；文字包络估算 UNMEASURED）
+  let geometryCheck = null;
+  if (O.geometryCheck !== false && SCH_GEOMETRY) {
+    const drawing = {
+      components: comps.filter((c) => c.bodyBox).map((c) => ({ designator: c.designator, body: c.bodyBox })),
+      wires: plan.flatMap((e) => e.legs.map((leg) => ({ net: e.net.name, points: leg.poly.map((pt) => [pt.x, pt.y]) }))
+        .concat(e.stubs.map((st) => ({ net: e.net.name, points: [[st.from.x, st.from.y], [st.to.x, st.to.y]] })))),
+      labels: plan.filter((e) => e.mode === 'labels').flatMap((e) => e.stubs.map((st) => ({ net: e.net.name, x: st.to.x, y: st.to.y }))),
+      junctions: [],
+      texts: comps.flatMap((c) => [{ text: c.designator, x: c.x, y: (c.bodyBox ? c.bodyBox.maxY + 11 : c.y), owner: c.designator }]
+        .concat(c.value ? [{ text: c.value, x: c.x, y: (c.bodyBox ? c.bodyBox.minY - 11 : c.y), owner: c.designator }] : [])),
+    };
+    geometryCheck = SCH_GEOMETRY.auditDrawingGeometry(drawing);
+    if (!geometryCheck.ok) W.push('独立几何校验 FAIL：' + geometryCheck.findings.filter((f) => f.severity === 'error').map((f) => f.message).slice(0, 5).join('；'));
+  } else if (O.geometryCheck !== false && !SCH_GEOMETRY) {
+    W.push('UNMEASURED：sch_geometry_check.js 未加载，独立几何校验未执行');
+  }
+
   const data = {
     page: { schematicName: ctx.schematicName, pageName: ctx.pageName, pageUuid: ctx.pageUuid, pageSize: ctx.pageSize, board: ctx.boardName },
     layout: {
@@ -1876,6 +1969,10 @@ try {
       pinCount: comps.reduce((s, c) => s + (c.actual ? c.actual.pins.length : 0), 0),
       netCount: plan.length,
       netlist: netlistCheck,
+      contract: contractCheck,
+      geometryCheck,
+      multiPagePlan,
+      textEstimate: { estimated: true, evidence: 'UNMEASURED', basis: '文字框每字符7单位估算；Source API 文字实测 bbox 未实机核实' },
     },
   };
   const baseMsg = '已抄画 ' + added.length + ' 个器件、' + plan.length + ' 个网络（' + createdWires.length + ' 个导线组，' + createdLabels.length + ' 个网络标签，' + createdFlags.length + ' 个电源/地符号）';
