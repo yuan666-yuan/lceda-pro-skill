@@ -5,7 +5,7 @@
 [![CLI](https://img.shields.io/badge/transport-Official%20lceda--pro%20CLI-orange.svg)](#核心设计原则与硬约束)
 [![Tools](https://img.shields.io/badge/tools-32-brightgreen.svg)](#)
 [![Review](https://img.shields.io/badge/board%20review-43%20items-brightgreen.svg)](#)
-[![Tests](https://img.shields.io/badge/v5.7%20new%20tests-65%2F65%20passed-brightgreen.svg)](#验证状态)
+[![Tests](https://img.shields.io/badge/v5.8.1%20tests-45%2F47%20passed-brightgreen.svg)](#验证状态)
 
 **嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 32 个零依赖工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、43 项审板、官方 DRC 与生产文件导出全流程。
 
