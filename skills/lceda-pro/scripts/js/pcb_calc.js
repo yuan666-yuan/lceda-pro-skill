@@ -29,6 +29,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const jlcBridge = require('../lib/jlc_impedance_bridge.js');
 
 const MIL_PER_MM = 39.3700787;
 const MM_PER_MIL = 0.0254;
@@ -63,7 +64,7 @@ function striplineZ0(w, b, t, er) {
 // ---- 参数解析 ----
 const NUMERIC = new Set(['current', 'rise', 'oz', 'margin', 'width', 'drill', 'plating', 'w', 'h', 'b', 't', 'er', 's', 'layers',
   'voltage', 'altitude', 'count', 'thickness', 'spreading', 'freq', 'div', 'ratio', 'length', 'tol', 'dv', 'di',
-  'vias', 'viaDrill', 'connector', 'fuse', 'resistor', 'other', 'derate', 'deratePart']);
+  'vias', 'viaDrill', 'connector', 'fuse', 'resistor', 'other', 'derate', 'deratePart', 'target']);
 
 function parseArgv(argv) {
   let json = false;
@@ -135,16 +136,47 @@ function getStackup(code) {
 function cmdStackups(o) {
   const layers = o.layers === undefined ? undefined : pickNum(o, 'layers', undefined);
   if (layers !== undefined) need(Number.isInteger(layers) && layers > 0, '--layers 必须是正整数');
+  const data = loadStackupData();
   const rows = listStackups(layers).map((s) => ({
     code: s.code, layers: s.layers, thicknessMm: s.thicknessMm,
     prepregHmil: s.prepregHmil, prepregHmm: round(s.prepregHmil * MM_PER_MIL, 4),
-    er: s.er, outerCuOz: s.outerCuOz, innerCuOz: s.innerCuOz, label: s.label,
+    er: s.er, outerCuOz: s.outerCuOz, innerCuOz: s.innerCuOz,
+    outerFinishedCuMil: s.outerFinishedCuMil, innerFinishedCuMil: s.innerFinishedCuMil,
+    solderMaskDk: s.solderMaskDk, material: s.material, preferredPlan: s.preferredPlan,
+    label: s.label, bridgeSource: s.bridgeSource || null, backfilledTargets: s.backfilledTargets || null,
   }));
   return {
     command: 'stackups', count: rows.length, stackups: rows,
-    source: loadStackupData().source,
-    note: loadStackupData().note,
+    officialTool: data.officialTool || jlcBridge.OFFICIAL_RULES,
+    source: data.source,
+    note: data.note,
   };
+}
+function loadBridgeArg(o) {
+  if (o.bridgeRecord && typeof o.bridgeRecord === 'object') return o.bridgeRecord;
+  if (o.bridge && o.bridge !== true) return JSON.parse(fs.readFileSync(String(o.bridge), 'utf8'));
+  if (o.file && o.file !== true) return JSON.parse(fs.readFileSync(String(o.file), 'utf8'));
+  return null;
+}
+function cmdBridge(o) {
+  const rec = loadBridgeArg(o);
+  need(rec !== null, '请传 --file <回填JSON路径>（或程序调用传 bridgeRecord）');
+  const val = jlcBridge.validateBackfillRecord(rec);
+  const out = {
+    command: 'bridge',
+    validation: val,
+    officialTool: jlcBridge.OFFICIAL_RULES,
+    note: '嘉立创官方阻抗计算神器/层压结构库为网页工具、无公开 API；本命令校验人工/浏览器查卡后回填的线宽/线距 JSON 并输出下游可用目标。',
+  };
+  if (val.ok && (o.target !== undefined || o.kind !== undefined)) {
+    const layerNum = o.layer !== undefined && o.layer !== true && Number.isFinite(Number(o.layer)) ? Number(o.layer) : null;
+    out.resolved = jlcBridge.resolveImpedanceTarget(rec, {
+      kind: o.kind || 'differential',
+      targetOhm: o.target,
+      layer: layerNum,
+    });
+  }
+  return out;
 }
 
 function cmdWidth(o) {
@@ -239,7 +271,17 @@ function cmdZ0(o) {
     z0_ohm: round(z0, 2), eeff: round(eeff, 3), tpd_ps_per_mm: round(3.3356 * Math.sqrt(eeff), 3),
     basis, note: '解析式误差约 ±10%，正式投板用板厂阻抗计算/叠层报告确认。' + SOURCE_NOTE,
   };
-  if (su) out.stackup = { code: su.code, layers: su.layers, prepregHmil: su.prepregHmil, er: su.er, outerCuOz: su.outerCuOz };
+  if (su) out.stackup = {
+    code: su.code, layers: su.layers, prepregHmil: su.prepregHmil, er: su.er, outerCuOz: su.outerCuOz,
+    outerFinishedCuMil: su.outerFinishedCuMil, solderMaskDk: su.solderMaskDk, material: su.material,
+    preferredPlan: su.preferredPlan, bridgeSource: su.bridgeSource || null,
+  };
+  const bridgeRec = loadBridgeArg(o);
+  if (bridgeRec) {
+    out.bridgeTarget = jlcBridge.resolveImpedanceTarget(bridgeRec, {
+      kind: 'singleEnded', targetOhm: o.target !== undefined ? o.target : 50,
+    });
+  }
   if (type === 'stripline') out.input.b_mm = round(b, 4);
   return out;
 }
@@ -275,7 +317,17 @@ function cmdZdiff(o) {
     z0_single_ohm: round(z0, 2), zdiff_ohm: round(zdiff, 2), eeff: round(eeff, 3),
     note: '差分阻抗强耦合近似；实际以板厂叠层计算为准。USB/以太网/HDMI 等目标值以对应规范为准。' + SOURCE_NOTE,
   };
-  if (su) out.stackup = { code: su.code, layers: su.layers, prepregHmil: su.prepregHmil, er: su.er, outerCuOz: su.outerCuOz };
+  if (su) out.stackup = {
+    code: su.code, layers: su.layers, prepregHmil: su.prepregHmil, er: su.er, outerCuOz: su.outerCuOz,
+    outerFinishedCuMil: su.outerFinishedCuMil, solderMaskDk: su.solderMaskDk, material: su.material,
+    preferredPlan: su.preferredPlan, bridgeSource: su.bridgeSource || null,
+  };
+  const bridgeRec = loadBridgeArg(o);
+  if (bridgeRec) {
+    out.bridgeTarget = jlcBridge.resolveImpedanceTarget(bridgeRec, {
+      kind: 'differential', targetOhm: o.target !== undefined ? o.target : 90,
+    });
+  }
   if (type === 'stripline') out.input.b_mm = round(b, 4);
   return out;
 }
@@ -426,7 +478,7 @@ function cmdPath(o) {
 }
 
 const COMMANDS = { width: cmdWidth, current: cmdCurrent, table: cmdTable, via: cmdVia, z0: cmdZ0, zdiff: cmdZdiff, stackups: cmdStackups,
-  spacing: cmdSpacing, delay: cmdDelay, thermal: cmdThermal, viafence: cmdViafence, inset: cmdInset,
+  bridge: cmdBridge, spacing: cmdSpacing, delay: cmdDelay, thermal: cmdThermal, viafence: cmdViafence, inset: cmdInset,
   viaind: cmdViaind, pdn: cmdPdn, path: cmdPath };
 
 function runCalc(argv) {
@@ -452,6 +504,6 @@ function main() {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = { ipc2221AreaMil2, ipc2221Current, microstripZ0, striplineZ0, runCalc, COMMANDS,
     cmdWidth, cmdCurrent, cmdTable, cmdVia, cmdZ0, cmdZdiff, cmdSpacing, cmdDelay, cmdThermal, cmdViafence,
-    cmdInset, cmdViaind, cmdPdn, cmdPath, cmdStackups, listStackups, getStackup, loadStackupData };
+    cmdInset, cmdViaind, cmdPdn, cmdPath, cmdStackups, cmdBridge, listStackups, getStackup, loadStackupData, jlcBridge };
 }
 if (typeof require !== 'undefined' && typeof module !== 'undefined' && require.main === module) main();

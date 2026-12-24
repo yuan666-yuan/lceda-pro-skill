@@ -1,16 +1,16 @@
-# DeepSeek Harness Skill 配置
-# 安装：把整个 lceda-pro/ 目录放到 C:\Users\<你>\.agents\skills\lceda-pro\
-# DSH 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
+# lceda-pro 通用 Agent Skill 配置
+# 安装：把整个 lceda-pro/ 目录放到本地 skills 目录（如 .agents/skills/lceda-pro/）
+# 宿主 Agent 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
 name: lceda-pro
 author: yuan666-yuan
-version: 5.8.1
+version: 5.9.0
 description: >-
-  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.8.1 全方位增强版）：
-  禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 sch_probe_parts 批量引脚探测、
-  lceda-run 落盘摘要、zones 分区布局、guidedRoutes 关键网骨架引导、autoBatch 自动分批裁剪、
-  autoNeckDown 细脚渐缩、fills[] 实心铜皮+散热过孔阵列、onlyMissing 增量补线与 suggestedFix 偏移建议。
-  含 32 个零依赖工具（23 画布/Source API 工具 + 9 离线 Node 工具），43 项审板、多地防旁路保护与四方对账+SHA-256 交付清单。
-  v5.7 增补：多候选布局精修/IC 旋转/拥塞预估、PathFinder-lite 协商/QFP 成组逃逸/回流孔建议/135° 蛇形、原理图零碰撞门禁/功能框/PinMux 校验、pcb_board_setup 板框与叠层规则计划、sync 差异报告。
+  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.9.0 全面升级版）：
+  禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 32 个零依赖 Node 工具（23 画布/Source API + 9 离线 Node）、
+  45 个可选 Python 离线辅助脚本与 43 项审板。v5.9 新增：求解器三修（同网去重/严格45°/微短桩吸附）、
+  VIA_DEDUP_CONFLICT 三招降级与三处统一 keepout、heuristicWeight=1.05 回调与包围盒裁剪保 5mil 网格、
+  四层板内层默认平面策略与布局四修（旋转进循环/接口锁定/丝印分级/紧凑度项）、可选圆弧走线、
+  嘉立创官方阻抗计算神器/层压结构库桥接与 Gerber 轻量 LVS。
 entry: SKILL.md
 toolsFile: tools.json
 

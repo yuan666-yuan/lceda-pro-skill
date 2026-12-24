@@ -1383,13 +1383,14 @@ try {
           layoutMetrics.silkIssues += 1;
           addFinding({ category: 'silkscreen', severity: 'warning', subType: 'size', text: it.text, fontSizeMil: it.fs, lineWidthMil: it.lw, primitiveId: it.id, message: '丝印 "' + it.text + '" 字高/线宽 (' + it.fs + '/' + it.lw + 'mil) 低于可读工艺下限 (' + minFs + '/' + minLw + 'mil)' });
         }
+        // v5.9 阶段 5 丝印口径：丝印压焊盘/铜箔报 error；密集时允许丝印压丝印（不报错）
         for (const p of pads) {
           if (!p.box) continue;
           const pLayers = p.layerIds && p.layerIds.length ? p.layerIds : [comps[p.compIndex] ? comps[p.compIndex].layer : 1];
           if (!pLayers.includes(sideLayer)) continue;
           if (it.box.minX - padClr < p.box.maxX && it.box.maxX + padClr > p.box.minX && it.box.minY - padClr < p.box.maxY && it.box.maxY + padClr > p.box.minY) {
             layoutMetrics.silkIssues += 1;
-            addFinding({ category: 'silkscreen', severity: 'warning', subType: 'onPad', text: it.text, component: p.comp, padNumber: p.padNumber, primitiveId: it.id, message: '丝印 "' + it.text + '" 压在裸露焊盘 ' + p.comp + '.' + p.padNumber + ' 上，制板阻焊开窗后会导致位号残缺不可读' });
+            addFinding({ category: 'silkscreen', severity: 'error', subType: 'onPad', text: it.text, component: p.comp, padNumber: p.padNumber, primitiveId: it.id, message: '丝印 "' + it.text + '" 压在裸露焊盘/铜箔 ' + p.comp + '.' + p.padNumber + ' 上，制板阻焊开窗后会导致位号残缺或影响焊接' });
             break;
           }
         }
@@ -1500,6 +1501,25 @@ try {
         }
       } catch (e) {
         if (eda.pcb_PrimitivePoured && typeof eda.pcb_PrimitivePoured.getAll === 'function') markPartial('已铺铜区几何读取失败', 'poured-geometry');
+      }
+    }
+    // v5.9 阶段 5：四层及以上板默认中间层作电源/地平面；若检出内层普通/高速信号走线报 info 提示（不报死错）
+    if (activeCopper.length >= 4 && enabled('routeNeatness')) {
+      const innerSigByNet = new Map();
+      for (const s of segs) {
+        if (s.layer === 1 || s.layer === 2) continue;
+        const cls = classifyNet(s.net);
+        if (cls === 'ground' || cls === 'power' || cls === 'highCurrent') continue;
+        const k = s.net + '@' + s.layer;
+        innerSigByNet.set(k, (innerSigByNet.get(k) || 0) + 1);
+      }
+      for (const [k, cnt] of innerSigByNet.entries()) {
+        const [netName, lyrStr] = k.split('@');
+        addFinding({
+          category: 'routeNeatness', severity: 'info', subType: 'innerPlaneSignal',
+          net: netName, layer: Number(lyrStr), segmentCount: cnt,
+          message: '4+ 层板信号网络 ' + netName + ' 在默认电源/地内层（层 ' + lyrStr + '）存在 ' + cnt + ' 段走线（提示，非死错；请确认已显式开启内层走线并核对参考平面完整性）',
+        });
       }
     }
   } catch (e) { addFinding({ category: 'checkError', severity: 'error', check: 'short', message: '短路检查失败：' + msgOf(e) }); }

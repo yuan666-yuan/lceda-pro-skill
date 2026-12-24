@@ -90,18 +90,19 @@ test('SKILL.md 体积精简（≤14KB）、无自相矛盾、引用路径均存�
   assert.deepStrictEqual(missing, [], 'SKILL.md 引用了不存在的文件: ' + missing.join(', '));
 });
 
-test('包体精简纯净：无 YYY 遗留、无静态 API 快照目录、无失效 Python 脚本', () => {
+test('包体结构与 Python 离线链完整：无冗余遗留目录，45 个 .py 与 README.md 就绪', () => {
   const forbidden = [
-    'YYY-SKILL.md', 'YYY-README.md', 'YYY-LICENSE',
-    'VERSION-HISTORY.md', 'README.md',
+    'YYY-SKILL.md', 'YYY-README.md',
+    'VERSION-HISTORY.md',
     'agents', 'assets', 'user-guide', 'format',
     'references/classes', 'references/interfaces', 'references/enums', 'references/types',
   ];
   for (const rel of forbidden) {
     assert.ok(!fs.existsSync(path.join(ROOT, rel)), '存在已应清理的冗余路径: ' + rel);
   }
+  assert.ok(fs.existsSync(path.join(ROOT, 'README.md')), '缺少 README.md');
   const pyFiles = fs.readdirSync(path.join(ROOT, 'scripts')).filter((f) => f.endsWith('.py'));
-  assert.deepStrictEqual(pyFiles, [], 'scripts/ 中不应残留 Python 文件: ' + pyFiles.join(', '));
+  assert.strictEqual(pyFiles.length, 45, 'scripts/ 下 .py 数量应为 45，实际: ' + pyFiles.length);
 });
 
 test('全包 Markdown 相对链接零死链', () => {

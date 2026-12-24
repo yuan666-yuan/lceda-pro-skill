@@ -85,4 +85,4 @@
   加 `--strict`（隐含 `--live`）时该判据不通过或未找到客户端 → **退出码 2**；不加 `--strict` 的 `--live` 仍只报告、退出码 0。
 - **`detect-easyeda-cli.ps1`**：`-Doctor` 现在多输出 `exitCode` / `versionMatch` / `resultChannel` / `passed` / `reasons`，
   并优先选运行中的编辑器；`-Text` 会打印「发现来源」。它用 `System.Diagnostics.Process` 取可靠退出码（`Start-Process -PassThru` 在本机对 `lceda-pro.exe` 取不到 `ExitCode`）。
-- **安装态修复**：`skill/package.json` 固定 CommonJS 作用域；插件根仍为 ESM。这样安装为 DSH 插件后 `node scripts/js/...` 才能直接运行。
+- **安装态修复**：`skill/package.json` 固定 CommonJS 作用域；插件根仍为 ESM。这样安装为 ESM 插件后 `node scripts/js/...` 才能直接运行。

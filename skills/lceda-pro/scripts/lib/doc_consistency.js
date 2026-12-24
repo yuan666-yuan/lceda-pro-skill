@@ -55,16 +55,27 @@ function scanMarkdownLinks(root) {
   }
   return missing;
 }
-const SCRIPT_NAMES = ['check.ps1', 'pcb_calc.py', 'pcb_kelvin.py', 'pcb_route_gate.py', 'pcb_spacing.py', 'pcb_style.py', 'place_check.py', 'place_opt.py', 'place_to_cli.py', 'sch_pages.py'];
+const DEAD_SCRIPT_NAMES = ['check.ps1'];
+// 已废弃且被 scripts/js/*.js 取代的 Python 脚本：允许在分工表/README/CHANGES/DELIVERY 提及，不得在常规操作文档中作为推荐命令引用。
+const DEPRECATED_PY_NAMES = ['pcb_calc.py', 'pcb_route_gate.py', 'pcb_delivery_review.py', 'place_to_cli.py'];
+const SCRIPT_NAMES = [...DEAD_SCRIPT_NAMES, ...DEPRECATED_PY_NAMES];
+const DEPRECATED_ALLOW_RE = /(?:^|[\\/])(?:README\.md|CHANGES[^\\/]*\.md|DELIVERY[^\\/]*\.md|js-python-division\.md)$/i;
 function scanScriptReferences(root) {
   const hits = [];
   for (const file of sourceFiles(root)) {
+    const rel = path.relative(root, file).replace(/\\/g, '/');
     const text = fs.readFileSync(file, 'utf8');
-    for (const name of SCRIPT_NAMES) {
+    for (const name of DEAD_SCRIPT_NAMES) {
       const escaped = name.replace(/\./g, '\\.');
-      // pcb_spacing.py 允许作为无路径的移植来源名称；其它 9 个文件名本身即失效引用。
-      const pattern = name === 'pcb_spacing.py' ? new RegExp('scripts[\\\\/]' + escaped) : new RegExp('(?:scripts[\\\\/])?\\b' + escaped + '\\b');
-      if (pattern.test(text)) hits.push({ file: path.relative(root, file).replace(/\\/g, '/'), name });
+      const pattern = new RegExp('(?:scripts[\\\\/])?\\b' + escaped + '\\b');
+      if (pattern.test(text)) hits.push({ file: rel, name });
+    }
+    if (!DEPRECATED_ALLOW_RE.test(rel)) {
+      for (const name of DEPRECATED_PY_NAMES) {
+        const escaped = name.replace(/\./g, '\\.');
+        const pattern = new RegExp('(?:scripts[\\\\/])?\\b' + escaped + '\\b');
+        if (pattern.test(text)) hits.push({ file: rel, name });
+      }
     }
   }
   return hits;

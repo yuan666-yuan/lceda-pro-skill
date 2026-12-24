@@ -1,13 +1,13 @@
 # lceda-pro
 
-[![Version](https://img.shields.io/badge/version-5.8.1-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-5.9.0-blue.svg)](#)
 [![Runtime](https://img.shields.io/badge/runtime-Zero--Dependency%20Node.js-green.svg)](#前置条件)
 [![CLI](https://img.shields.io/badge/transport-Official%20lceda--pro%20CLI-orange.svg)](#核心设计原则与硬约束)
 [![Tools](https://img.shields.io/badge/tools-32-brightgreen.svg)](#)
 [![Review](https://img.shields.io/badge/board%20review-43%20items-brightgreen.svg)](#)
-[![Tests](https://img.shields.io/badge/v5.8.1%20tests-45%2F47%20passed-brightgreen.svg)](#验证状态)
+[![Tests](https://img.shields.io/badge/v5.8.1%20tests-51%2F53%20passed-brightgreen.svg)](#验证状态)
 
-**嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 32 个零依赖工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、43 项审板、官方 DRC 与生产文件导出全流程。
+**嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 32 个工具 + 45 个 Python 离线辅助工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、43 项审板、官方 DRC 与生产文件导出全流程。
 
 这是一套**设计方法**，不是无头执行插件：关键网（电源 / 地 / 大电流 / 开关 / 晶振 / 差分 / 高速 / 模拟）手工或骨架引导，普通信号网由自研确定性求解器生成候选并经硬拦截与人工确认后落盘；**不用官方自动布局 / 自动布线，不用 Freerouting**。所有结论按 **PASS / FAIL / UNMEASURED** 三档证据分级，未实测的不宣称通过。
 
@@ -43,7 +43,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 | **布线** | 自研确定性 A* 求解器、协商拥塞（PathFinder-lite）、rip-up 重布、QFP 分组逃逸、回流孔伴随、总线分组与 135° 梯形蛇形等长、关键网手工 / 骨架引导 |
 | **铜皮与缝合** | 2/4 层铺铜、分级 EMC 禁布区、实心铜皮与散热过孔阵列、单地网精确缝合（防多地混缝） |
 | **审板** | 43 项启发式审板：间距 / 短路 / 弱接头 / 悬空残尾 / 锐角 / 孤立铜区 / 去耦 / 晶振等，叠加官方 DRC 终检 |
-| **高速** | 总线等长、差分对内差、时钟网离线核验；22 组嘉立创叠层预设与阻抗计算（预设值为上游自报，未实测） |
+| **高速** | 总线等长、差分对内差、时钟网离线核验；嘉立创官方阻抗桥接（计算神器 + 层压结构库；22 套叠层为官方口径种子，投板前查卡回填） |
 | **工程计算** | 14 项 IPC 工程计算：线宽 / 载流、过孔载流、单端 / 差分阻抗、电气间距、传播延迟、PDN 目标阻抗等 |
 | **导出与交付** | Gerber / BOM / CPL 生产三件套、BOM/CPL/原生/DNP 四方对账、SHA-256 交付清单 |
 
@@ -53,7 +53,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 
 ## 核心设计原则与硬约束
 
-1. **纯官方通道，零第三方桥接**：仅调用官方 `lceda-pro` CLI 与零依赖离线 Node 脚本，不使用第三方 WebSocket 网关或 GUI 鼠标自动化；**不依赖 Python**，不直接写 `.eprj3` 工程文件。
+1. **纯官方通道，零第三方桥接**：仅调用官方 `lceda-pro` CLI 与零依赖离线 Node 脚本，不使用第三方 WebSocket 网关或 GUI 鼠标自动化；JS 主流程不依赖 Python（45 个 Python 离线辅助工具可选，缺失时优雅降级），不直接写 `.eprj3` 工程文件。
 2. **禁用官方自动布局与自动布线**：绝不调用或间接触发 `autoLayout`、`autoRouting`、`startAutoRouting`、`ULTRA_FAST`。
    - **布局**：显式坐标优化 + 功能分区（`zones`）+ 模拟退火精修 + 几何合法化 + 官方飞线复读。
    - **关键网**（电源 / 地 / 大电流 / 开关 / 晶振 / 差分 / 高速 / 模拟）：手工路径或 `guidedRoutes` 骨架引导。
@@ -66,7 +66,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 
 ---
 
-## 能力全景与工具清单（共 32 个零依赖工具）
+## 能力全景与工具清单（共 32 个工具 + 45 个 Python 离线辅助工具）
 
 ### 1. 画布 / Source API 工具（20 个）
 
@@ -95,7 +95,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 |---|---|
 | `skill_doctor` | 环境与清单一致性体检（严格 doctor 判据） |
 | `pcb_route_solve` | 确定性 A* 求解器：协商拥塞、rip-up、QFP 逃逸、回流孔伴随、总线蛇形等长、骨架引导 |
-| `pcb_calc` | 14 项 IPC 工程计算器 + 22 组嘉立创叠层预设阻抗计算 |
+| `pcb_calc` | 14 项 IPC 工程计算器 + 嘉立创官方阻抗桥接计算 |
 | `highspeed_check` | 高速总线、差分对内差与时钟网离线核验 |
 | `pcb_route_gate` | 斜线统计与 3W 平行间距质量门禁 |
 | `pcb_junction_audit` | 弱接头、悬空残尾、重复线与孤立过孔离线审计 |
@@ -111,7 +111,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 skills/lceda-pro/
 ├── SKILL.md            # 统一入口：硬约束、路由表、闭环纪律
 ├── tools.json / skill.yaml  # 机器可读工具清单（32 工具）
-├── rules/              # 2/4 层规则档、设计规范、22 组叠层预设
+├── rules/              # 2/4 层规则档、设计规范、22 套叠层（官方口径种子）
 ├── scripts/
 │   ├── lceda-run.ps1   # 官方 CLI 运行器
 │   ├── js/             # 32 个零依赖 JS 工具
@@ -164,3 +164,20 @@ MIT。包内含 yyy-skill（MIT，Copyright © 2026 shizhiyuan）衍生内容，
 - STM32 核心板（64 器件 / 276 焊盘 / 64 网络）在嘉立创 EDA V4.1.128 实机运行：飞线 203 → 1，非 GND 网络 63/63 布通，布通率 99.5%。
 - 该次运行官方 DRC **未签收**（74 项安全间距 + 2 项未连接），Gerber/BOM/PnP 导出当时未完成；上述问题已在 v5.8 逐项修复并通过离线验收（47 个测试命令 45 通过，2 项 PowerShell 语法检查待 Windows 实机复验）。
 - v5.8.1 的 STM32 实机重跑闭环（DRC 干净 + 制造文件导出）尚在进行中，相关结论标记为 UNMEASURED，不作已签收宣称。
+
+
+## v5.9 新增能力
+
+- **Python 工具链恢复**：45 个离线辅助工具（布线风格整理、电源布线、布局优化、交付审查、成本核算等）；JS 主流程不依赖 Python，无 Python 时优雅降级。
+- **求解器三修**：同网合并去重、非 45° 非法角拦截、端点微短桩吸附，杜绝带病输出。
+- **VIA_DEDUP 降级**：过孔去重冲突三招递进降级，不再整网撤回；keepout 三处口径统一。
+- **默认参数回调**：heuristicWeight 回到 1.05，multiStrategy 密集板自动开启，大板裁剪保 5mil 网格。
+- **内层默认平面**：4 层以上内层默认电源/地平面，可显式放行信号布线。
+- **布局四修**：旋转进优化回路、接口朝向锁定、丝印压焊盘报错/压丝印允许、紧凑度代价项（HPWL 小幅回退已在 CHANGES 明示）。
+- **圆弧走线**：默认关，显式开启，校验不过自动退回 45°。
+- **官方阻抗桥接 + Gerber 轻量 LVS**：阻抗数值投板前查官方卡回填；LVS 查断铜/短铜。
+
+## v5.9 验证状态（如实标注）
+
+- 离线测试 51/53 通过，2 个 PowerShell 套件待 Windows 实机复验（UNMEASURED）；v5.8.1 基线 45/47。
+- STM32 实机重跑闭环尚在进行，相关结论 UNMEASURED，不作已签收宣称。

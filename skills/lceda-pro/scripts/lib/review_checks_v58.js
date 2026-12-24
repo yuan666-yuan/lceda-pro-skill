@@ -1,14 +1,15 @@
-// lceda-pro skill / review_checks_v58.js (v5.8 第10段：pcb_review 新增 5 类检查，38→43)
+// lceda-pro skill / review_checks_v58.js (v5.8 第10段：pcb_review 新增 5 类检查，38→43；v5.9 阶段 7 增加嘉立创阻抗桥接核对)
 // 纯函数离线判定，pcb_review.js 以最小钩子调用；旧 38 项判定逻辑不在此改动。
 //   39 splitPlaneCrossing   跨分割参考面（高速/时钟线跨地/电源平面缝隙）
 //   40 acidTrap             酸角（锐角夹铜楔形区）
 //   41 creepageClearance    按电压等级爬电/电气间隙（电压缺失标 UNMEASURED，不猜电压）
 //   42 thermalViaDensity    热设计与散热孔密度（散热焊盘过孔不足）
-//   43 impedanceDiscontinuity 阻抗突变（线宽突变/参考层变化/焊盘下未挖空）
+//   43 impedanceDiscontinuity 阻抗突变（线宽突变/参考层变化/焊盘下未挖空/官方阻抗桥接目标线宽核对）
 // 输入 board 模型（mil）：{segments:[{net,layer,x1,y1,x2,y2,width}], vias:[{net,x,y,diameter}],
 //   pads:[{comp,padNumber,net,x,y,box,layerIds}], components:[{designator,box,thermalPad,powerW}],
 //   planeSplits:[{layer,gap:{minX,minY,maxX,maxY},net}], netVoltages:{NET:volts},
-//   netClasses:{NET:class}, referenceLayers:{layer:refLayer}, antipads:[{x,y,radius,layer}]}
+//   netClasses:{NET:class}, referenceLayers:{layer:refLayer}, antipads:[{x,y,radius,layer}],
+//   impedanceBridge?:{...}, netTargetOhms?:{NET:ohms}}
 // 平面分割/电压/叠层参考关系在实机上如何取得未核实：缺数据时对应检查标 UNMEASURED，不装测过。
 'use strict';
 
@@ -19,6 +20,39 @@ const CHECKS_V58 = [
   { index: 42, name: 'thermalViaDensity', title: '热设计与散热孔密度' },
   { index: 43, name: 'impedanceDiscontinuity', title: '阻抗突变' },
 ];
+
+let _jlcBridge = null;
+try { _jlcBridge = require('./jlc_impedance_bridge.js'); } catch (_) { _jlcBridge = null; }
+
+function validateImpedanceBridgeInline(record) {
+  if (_jlcBridge && typeof _jlcBridge.validateBackfillRecord === 'function') {
+    return _jlcBridge.validateBackfillRecord(record);
+  }
+  const r = record && typeof record === 'object' ? record : {};
+  const errors = [];
+  if (!r.stackupCode) errors.push('缺少 stackupCode');
+  if (!r.sourceUrl || !/^https:\/\/(tools\.jlc\.com|www\.jlc\.com|wiki\.lceda\.cn)/i.test(String(r.sourceUrl))) {
+    errors.push('sourceUrl 必须是嘉立创官方链接');
+  }
+  if (!r.fetchedDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(r.fetchedDate))) errors.push('fetchedDate 格式无效');
+  if (!Array.isArray(r.targets) || !r.targets.length) errors.push('targets[] 为空');
+  const resolvedTargets = (r.targets || []).filter((t) => t && t.traceWidthMil > 0 && t.targetOhm > 0).map((t) => ({
+    kind: t.kind === 'differential' || t.kind === 'diff' ? 'differential' : 'singleEnded',
+    targetOhm: Number(t.targetOhm),
+    layer: t.layer != null ? Number(t.layer) : 1,
+    traceWidthMil: Number(t.traceWidthMil),
+    gapMil: t.gapMil != null ? Number(t.gapMil) : null,
+    tolerancePct: t.tolerancePct > 0 ? Number(t.tolerancePct) : 10,
+  }));
+  return {
+    ok: errors.length === 0 && resolvedTargets.length > 0,
+    stackupCode: r.stackupCode || null,
+    fetchedDate: r.fetchedDate || null,
+    sourceUrl: r.sourceUrl || null,
+    errors,
+    resolvedTargets,
+  };
+}
 
 function num(v, d) { return (typeof v === 'number' && isFinite(v) ? v : d); }
 function round(v, p) { return Math.round(v * 10 ** (p || 1)) / 10 ** (p || 1); }
@@ -274,7 +308,7 @@ function checkThermalViaDensity(board, opts) {
   return findings;
 }
 
-// 43 阻抗突变：线宽突变 / 参考层变化 / 焊盘下未挖空（antipad 缺失）。
+// 43 阻抗突变：线宽突变 / 参考层变化 / 焊盘下未挖空（antipad 缺失）/ 嘉立创官方阻抗桥接目标线宽核对。
 function checkImpedanceDiscontinuity(board, opts) {
   const o = opts || {};
   const widthRatioMax = num(o.impedanceWidthRatioMax, 1.5);
@@ -350,6 +384,54 @@ function checkImpedanceDiscontinuity(board, opts) {
           net: s.net, layer: s.layer, pad: p.comp + '.' + p.padNumber, padNet: p.net,
           evidence: antipads.length ? undefined : 'UNMEASURED',
           message: '阻抗突变（焊盘下未挖空）：高速网 ' + s.net + '（层 ' + s.layer + '）从异网大焊盘 ' + p.comp + '.' + p.padNumber + '(' + p.net + ') 投影下穿过，未见 antipad 挖空，寄生电容致阻抗跌落' + (antipads.length ? '' : '（antipad 数据未提供，标 UNMEASURED）'),
+        });
+      }
+    }
+  }
+  // v5.9 阶段 7：嘉立创官方阻抗桥接目标线宽核对
+  const bridgeRec = board.impedanceBridge || o.impedanceBridge || null;
+  if (bridgeRec) {
+    const bVal = validateImpedanceBridgeInline(bridgeRec);
+    if (!bVal.ok) {
+      findings.push({
+        category: 'impedanceDiscontinuity', severity: 'warning', subType: 'bridgeInvalid',
+        errors: bVal.errors,
+        message: '阻抗桥接校验失败：提供的嘉立创官方回填记录无效（' + bVal.errors.join('；') + '），未按桥接口径判定',
+      });
+    } else {
+      const neckExempt = num(o.neckExemptLenMil, 60);
+      const worstByNetLayer = new Map();
+      for (const s of segs) {
+        if (!isHighSpeedNet(board, s.net, o.classify)) continue;
+        if (segLen(s) < neckExempt) continue;
+        const w = num(s.width, 0);
+        if (!(w > 0)) continue;
+        const cls = (board.netClasses && board.netClasses[s.net]) || (o.classify ? o.classify(s.net) : null);
+        const kind = cls === 'diffPair' ? 'differential' : 'singleEnded';
+        const wantOhm = board.netTargetOhms && typeof board.netTargetOhms[s.net] === 'number'
+          ? board.netTargetOhms[s.net] : null;
+        const target = bVal.resolvedTargets.find((t) => t.kind === kind && Number(t.layer) === Number(s.layer)
+          && (wantOhm == null || Math.abs(t.targetOhm - wantOhm) <= 1))
+          || bVal.resolvedTargets.find((t) => t.kind === kind && (wantOhm == null || Math.abs(t.targetOhm - wantOhm) <= 1));
+        if (!target) continue;
+        const tolPct = num(o.bridgeWidthTolerancePct, num(target.tolerancePct, 10));
+        const devPct = Math.abs(w - target.traceWidthMil) / target.traceWidthMil * 100;
+        if (devPct > tolPct + 1e-9) {
+          const key = s.net + '|' + s.layer;
+          const prev = worstByNetLayer.get(key);
+          if (!prev || devPct > prev.devPct) worstByNetLayer.set(key, { s, w, target, devPct, tolPct });
+        }
+      }
+      for (const item of worstByNetLayer.values()) {
+        findings.push({
+          category: 'impedanceDiscontinuity', severity: 'warning', subType: 'bridgeTargetMismatch',
+          net: item.s.net, layer: item.s.layer,
+          stackupCode: bVal.stackupCode, fetchedDate: bVal.fetchedDate, sourceUrl: bVal.sourceUrl,
+          targetOhm: item.target.targetOhm, expectedWidthMil: item.target.traceWidthMil,
+          actualWidthMil: round(item.w, 2), deviationPct: round(item.devPct, 1), tolerancePct: item.tolPct,
+          message: '阻抗目标线宽不符（嘉立创桥接 ' + bVal.stackupCode + ' / ' + item.target.targetOhm + 'Ω）：网 '
+            + item.s.net + '（层 ' + item.s.layer + '）实际线宽 ' + round(item.w, 2) + 'mil，官方回填要求 '
+            + item.target.traceWidthMil + 'mil（偏差 ' + round(item.devPct, 1) + '% > ±' + item.tolPct + '%）',
         });
       }
     }

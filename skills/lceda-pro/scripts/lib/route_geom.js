@@ -5,6 +5,8 @@
 // 方向判定与异网 clearance 校验；校验不通过时上层必须拒绝候选，不许放宽。
 'use strict';
 
+const routeDrc = require('./route_drc.js');
+
 const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
 const round2 = (v) => Math.round(v * 100) / 100;
 const round3 = (v) => Math.round(v * 1000) / 1000;
@@ -155,14 +157,8 @@ function segmentViolations(seg, obstacles, opts) {
     const req = need(num(v.diameterMil, num(v.diameter, 20)) / 2);
     if (d < req) out.push({ kind: 'via', net: seg.net, otherNet: v.net || null, distanceMil: round3(d), requiredMil: round3(req) });
   }
-  for (const k of obs.keepouts || []) {
-    if (!k) continue;
-    const layers = Array.isArray(k.layers) ? k.layers.map(Number) : (k.layer != null ? [Number(k.layer)] : null);
-    if (layers && !layers.includes(Number(seg.layer))) continue;
-    const r = rectOf(k);
-    if (!r) continue;
-    const d = segRectDist(seg.a, seg.b, r);
-    if (d < need(0)) out.push({ kind: 'keepout', net: seg.net, distanceMil: round3(d), requiredMil: round3(need(0)) });
+  for (const kh of routeDrc.checkSegmentKeepouts(seg, obs.keepouts || [], clearance)) {
+    out.push({ kind: 'keepout', net: seg.net, keepoutId: kh.keepoutId, distanceMil: kh.distanceMil, gapMil: kh.gapMil, requiredMil: round3(kh.requiredMil + w / 2), intrusion: kh.intrusion });
   }
   const routes = obs.routes || [];
   for (let ri = 0; ri < routes.length; ri++) {
@@ -232,12 +228,8 @@ function viaViolations(via, obstacles, opts) {
     const req = r + num(v.diameterMil, num(v.diameter, 20)) / 2 + clearance - 0.01;
     if (d < req) out.push({ kind: 'via', net: via.net, otherNet: v.net || null, distanceMil: round3(d), requiredMil: round3(req) });
   }
-  for (const k of obs.keepouts || []) {
-    if (!k) continue;
-    const rect = rectOf(k);
-    if (!rect) continue;
-    const d = ptRectDist(via.x, via.y, rect);
-    if (d < r + clearance - 0.01) out.push({ kind: 'keepout', net: via.net, distanceMil: round3(d), requiredMil: round3(r + clearance) });
+  for (const kh of routeDrc.checkViaKeepouts(via, obs.keepouts || [], clearance)) {
+    out.push({ kind: 'keepout', net: via.net, keepoutId: kh.keepoutId, distanceMil: kh.distanceMil, gapMil: kh.gapMil, requiredMil: round3(kh.requiredMil + r), intrusion: kh.intrusion });
   }
   for (const rt of obs.routes || []) {
     if (!rt || rt.net === via.net) continue;

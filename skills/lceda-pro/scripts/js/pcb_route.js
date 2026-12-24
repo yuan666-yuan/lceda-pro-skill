@@ -612,7 +612,8 @@ try {
     totalSegments += pts.length - 1;
     totalLength += len;
     affected.add(net);
-    routes.push({ index: i, net, layer, widthMil: round(width, 3), baseWidthMil: baseWidth, points: pts.map((p) => ({ x: round(p.x, 3), y: round(p.y, 3) })), segmentCount: pts.length - 1, lengthMil: round(len, 3) });
+    const arcPrimitives = Array.isArray(r.primitives) && r.primitives.some((p) => p && p.type === 'arc') ? r.primitives : null;
+    routes.push({ index: i, net, layer, widthMil: round(width, 3), baseWidthMil: baseWidth, points: pts.map((p) => ({ x: round(p.x, 3), y: round(p.y, 3) })), segmentCount: pts.length - 1, lengthMil: round(len, 3), primitives: arcPrimitives });
   }
   const viaDefs = viasRaw.slice();
   for (const r of routesRaw) if (Array.isArray(r && r.vias)) for (const v of r.vias) viaDefs.push(Object.assign({}, v, { net: (v && v.net) || (r && r.net) || '' }));
@@ -932,8 +933,28 @@ try {
     };
     checkEndPad(r.points[0], r.points[1]);
     checkEndPad(r.points[r.points.length - 1], r.points[r.points.length - 2]);
-    for (let k = 0; k + 1 < r.points.length; k += 1) {
-      batchSegs.push({ net: r.net, cls, layer: r.layer, x1: r.points[k].x, y1: r.points[k].y, x2: r.points[k + 1].x, y2: r.points[k + 1].y, width: r.widthMil, routeIndex: r.index, source: 'batch' });
+    if (Array.isArray(r.primitives) && r.primitives.length) {
+      for (const pr of r.primitives) {
+        if (!pr) continue;
+        if (pr.type === 'line' && Array.isArray(pr.from) && Array.isArray(pr.to)) {
+          batchSegs.push({ net: r.net, cls, layer: r.layer, x1: pr.from[0], y1: pr.from[1], x2: pr.to[0], y2: pr.to[1], width: r.widthMil, routeIndex: r.index, source: 'batch' });
+        } else if (pr.type === 'arc' && Array.isArray(pr.start) && Array.isArray(pr.end) && Array.isArray(pr.center) && isFinite(pr.radiusMil) && isFinite(pr.arcAngleDeg)) {
+          const arcLen = Math.abs(pr.arcAngleDeg) * Math.PI / 180 * pr.radiusMil;
+          const steps = Math.max(4, Math.ceil(arcLen / 1.5));
+          const sRad = num(pr.startAngleDeg, Math.atan2(pr.start[1] - pr.center[1], pr.start[0] - pr.center[0]) * 180 / Math.PI) * Math.PI / 180;
+          const swRad = pr.arcAngleDeg * Math.PI / 180;
+          let prevP = pr.start;
+          for (let st = 1; st <= steps; st += 1) {
+            const curP = st === steps ? pr.end : [pr.center[0] + pr.radiusMil * Math.cos(sRad + swRad * (st / steps)), pr.center[1] + pr.radiusMil * Math.sin(sRad + swRad * (st / steps))];
+            batchSegs.push({ net: r.net, cls, layer: r.layer, x1: prevP[0], y1: prevP[1], x2: curP[0], y2: curP[1], width: r.widthMil, routeIndex: r.index, source: 'batch', fromArc: true });
+            prevP = curP;
+          }
+        }
+      }
+    } else {
+      for (let k = 0; k + 1 < r.points.length; k += 1) {
+        batchSegs.push({ net: r.net, cls, layer: r.layer, x1: r.points[k].x, y1: r.points[k].y, x2: r.points[k + 1].x, y2: r.points[k + 1].y, width: r.widthMil, routeIndex: r.index, source: 'batch' });
+      }
     }
   }
   // 4) 过孔预算硬检查（晶振 0 过孔、高速/普通单网过孔上限）
@@ -1113,7 +1134,36 @@ try {
     teardropTargets.lines = batchSegs.map((s) => Object.assign({}, s));
   }
 
-  // ---------- v5.3 P0-1：异网间距与短路硬校验（线-线 / 线-焊盘 / 线-过孔 / 过孔-铜 / 孔-孔） ----------
+  // v5.9 阶段 3：统一读取画布禁布多边形（pcb_PrimitiveProhibitedRegion）+ 显式 args.keepouts，供 dryRun 与求解器同口径校验
+  const copperLayerList = copperSet.size ? Array.from(copperSet) : [1, 2];
+  const activeKeepouts = [];
+  if (Array.isArray(A.keepouts)) {
+    for (const nk of routeDrc.normalizeKeepouts(A.keepouts, copperLayerList)) activeKeepouts.push(nk);
+  }
+  if (eda.pcb_PrimitiveProhibitedRegion && typeof eda.pcb_PrimitiveProhibitedRegion.getAll === 'function') {
+    try {
+      const regions = (await eda.pcb_PrimitiveProhibitedRegion.getAll()) || [];
+      for (let ri = 0; ri < regions.length; ri += 1) {
+        const reg = regions[ri];
+        try {
+          const layer = num(reg.getState_Layer && reg.getState_Layer(), NaN);
+          const rawPoly = typeof reg.getState_Polygon === 'function' ? reg.getState_Polygon() : (reg.polygon || null);
+          const ruleTypes = typeof reg.getState_RuleTypes === 'function' ? reg.getState_RuleTypes() : (Array.isArray(reg.ruleTypes) ? reg.ruleTypes : null);
+          const name = (typeof reg.getState_Name === 'function' ? reg.getState_Name() : (reg.name || '')) || ('ProhibitedRegion[' + ri + ']');
+          const nk = routeDrc.normalizeKeepout({
+            id: name,
+            layer: isFinite(layer) ? layer : undefined,
+            layers: isFinite(layer) ? [layer] : copperLayerList,
+            polygon: rawPoly,
+            ruleTypes,
+          }, copperLayerList);
+          if (nk) activeKeepouts.push(nk);
+        } catch (e) { W.push('[keepout] 读取禁布区[' + ri + '] 失败：' + msgOf(e)); }
+      }
+    } catch (e) { W.push('[keepout] 读取 pcb_PrimitiveProhibitedRegion 失败（禁布区避让 UNMEASURED）：' + msgOf(e)); }
+  }
+
+  // ---------- v5.3 P0-1：异网间距与短路硬校验（线-线 / 线-焊盘 / 线-过孔 / 过孔-铜 / 孔-孔 / 禁布区） ----------
   const checkClearance = A.checkClearance !== false;
   const fabMinClrMil = num(A.minClearanceMil, round(num(fabTraceMinMil, 4), 3));
   function evaluateClearance(projectMatrix) {
@@ -1207,6 +1257,13 @@ try {
           pushClr(gap <= EPS ? 'short' : 'clearance', 'trace-via', a.net, v.net, gap, minClrMil, { layer: a.layer, routeIndex: a.routeIndex, point: { x: v.x, y: v.y }, target: 'existing', suggestedFix: fix });
         }
       }
+      // v5.9 阶段 3：vs activeKeepouts（统一多边形禁布区校验）
+      if (activeKeepouts.length) {
+        const koClr = A.keepoutClearanceMil != null ? num(A.keepoutClearanceMil, minClrMil) : minClrMil;
+        for (const kh of routeDrc.checkSegmentKeepouts(a, activeKeepouts, koClr)) {
+          pushClr(kh.intrusion ? 'short' : 'clearance', 'trace-keepout', a.net, kh.keepoutId || 'KEEPOUT', kh.gapMil, kh.requiredMil, { layer: a.layer, routeIndex: a.routeIndex, keepoutId: kh.keepoutId });
+        }
+      }
     }
     // 2) 候选过孔 × 异网焊盘 / 异网走线（已有+同批） / 异网过孔（已有+同批，含孔距）
     for (let i = 0; i < vias.length; i += 1) {
@@ -1254,6 +1311,12 @@ try {
       };
       for (let j = 0; j < existingVias.length; j += 1) checkOtherVia(existingVias[j], 'existing');
       for (let j = i + 1; j < vias.length; j += 1) checkOtherVia(vias[j], 'batch');
+      if (activeKeepouts.length) {
+        const koClr = A.keepoutClearanceMil != null ? num(A.keepoutClearanceMil, minClrMil) : minClrMil;
+        for (const kh of routeDrc.checkViaKeepouts(v, activeKeepouts, koClr)) {
+          pushClr(kh.intrusion ? 'short' : 'clearance', 'via-keepout', v.net, kh.keepoutId || 'KEEPOUT', kh.gapMil, kh.requiredMil, { viaIndex: v.index, point: { x: v.x, y: v.y }, keepoutId: kh.keepoutId });
+        }
+      }
     }
     // 3) v5.5 #7a：候选实心铜皮 fills[] × 异网焊盘 / 异网走线 / 异网过孔
     for (let i = 0; i < fills.length; i += 1) {
@@ -1404,7 +1467,33 @@ try {
       await eda.pcb_PrimitiveVia.delete(clearViaIds);
       deletedVias = clearViaIds.length;
     }
+    let createdArcs = 0;
+    const canCreateArc = !!(eda.pcb_PrimitiveArc && typeof eda.pcb_PrimitiveArc.create === 'function');
     for (const r of routes) {
+      if (Array.isArray(r.primitives) && r.primitives.length && !Array.isArray(r._emitSegs)) {
+        if (canCreateArc) {
+          let routeSegmentIndex = 0;
+          for (const pr of r.primitives) {
+            if (!pr) continue;
+            if (pr.type === 'line') {
+              const created = await eda.pcb_PrimitiveLine.create(r.net, r.layer, pr.from[0], pr.from[1], pr.to[0], pr.to[1], r.widthMil);
+              if (!created) throw new Error('pcb_PrimitiveLine.create 返回空（net=' + r.net + ', layer=' + r.layer + '）');
+              createdLines += 1;
+              const primitiveId = created.getState_PrimitiveId ? created.getState_PrimitiveId() : null;
+              if (lineIds.length < 2000) lineIds.push(primitiveId);
+              lineOwners.push({ primitiveId, routeIndex: r.index, segmentIndex: routeSegmentIndex, net: r.net, layer: r.layer, widthMil: r.widthMil, x1: pr.from[0], y1: pr.from[1], x2: pr.to[0], y2: pr.to[1] });
+              routeSegmentIndex += 1;
+            } else if (pr.type === 'arc') {
+              const created = await eda.pcb_PrimitiveArc.create(r.net, r.layer, pr.start[0], pr.start[1], pr.end[0], pr.end[1], pr.arcAngleDeg, r.widthMil);
+              if (!created) throw new Error('pcb_PrimitiveArc.create 返回空（net=' + r.net + ', layer=' + r.layer + '）');
+              createdArcs += 1;
+              routeSegmentIndex += 1;
+            }
+          }
+          continue;
+        }
+        W.push('routes[' + r.index + '] (' + r.net + ') 包含圆弧图元但客户端缺少 pcb_PrimitiveArc.create，已自动退回 45° 折线落盘');
+      }
       const emitList = Array.isArray(r._emitSegs)
         ? r._emitSegs
         : r.points.slice(0, -1).map((a, k) => ({ x1: a.x, y1: a.y, x2: r.points[k + 1].x, y2: r.points[k + 1].y }));

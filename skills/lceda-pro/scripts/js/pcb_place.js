@@ -94,7 +94,9 @@ const DEFAULTS = {
     crossingPenaltyMil: 45, compactPullWeight: 0.18, targetDensityRange: [0.2, 0.5],
     alignPolishMil: 25, bankAlignToleranceMil: 35, bankUniformPitch: true,
     netWeights: { signal: 1.0, lowSpeed: 1.0, power: 0.15, ground: 0.0, highSpeed: 2.5, highCurrent: 0.5, switching: 3.5, analogSensitive: 1.8 },
-    connectorPatterns: ['^J\\d', '^USB', '^CON', '^CN', '^HDR', '^P\\d', '^DC\\d', '^SW\\d'],
+    connectorPatterns: ['^J\\d', '^USB', '^CON', '^CN', '^HDR', '^P\\d', '^DC\\d', '^SW\\d', '^HDMI', '^RJ45', '^ETH', '^SD', '^TF', '^SIM', '^FPC', '^SMA', '^AUDIO', '^JACK'],
+    interfacePatterns: ['USB', 'TYPE[-_]?C', 'HDMI', 'RJ45', 'ETH', 'LAN', 'DC[-_]?IN', 'DC[-_]?JACK', 'AUDIO', 'JACK', 'SD[-_]?CARD', 'MICRO[-_]?SD', 'TF[-_]?CARD', 'SIM', 'FPC', 'SMA', 'VGA', 'DISPLAYPORT', 'DB9', 'RS232', 'XLR', 'BNC'],
+    lockInterfaceOrientation: true,
     fixedPatterns: ['^MH\\d', '^H\\d', '^TP\\d'],
     icPatterns: ['^U\\d', '^IC\\d', '^Q\\d'],
     regulatorPatterns: ['^U\\d', '^VR\\d', '^LDO', '^DCDC'],
@@ -119,6 +121,7 @@ const DEFAULTS = {
     costWeights: {
       overlap: 1000000000, outOfBounds: 1000000000, keepout: 1000000, zone: 1000000, edge: 1000000,
       decouplingDistanceMil: 0.5, crystalDistanceMil: 0.8, stickyDistanceMil: 0.08,
+      compactnessMil: 0.15,
     },
     decouplingMaxDistanceMil: 100, crystalMaxDistanceMil: 150,
     silkscreen: {
@@ -272,10 +275,8 @@ try {
       const id = c.getState_PrimitiveId();
       const designator = String(c.getState_Designator() || '');
       let footprint = '', componentName = '';
-      if (thermalEnabled && !thermalPatterns.some((r) => r.test(designator))) {
-        try { footprint = String((c.getState_Footprint && c.getState_Footprint()) || ''); } catch (e) { /* 可选辅助匹配 */ }
-        try { componentName = String((c.getState_Name && c.getState_Name()) || ''); } catch (e) { /* 可选辅助匹配 */ }
-      }
+      try { footprint = String((c.getState_Footprint && c.getState_Footprint()) || ''); } catch (e) { /* 可选辅助匹配 */ }
+      try { componentName = String((c.getState_Name && c.getState_Name()) || ''); } catch (e) { /* 可选辅助匹配 */ }
       const lock = !!c.getState_PrimitiveLock();
       const ax = num(c.getState_X(), 0), ay = num(c.getState_Y(), 0);
       let b = null;
@@ -543,16 +544,30 @@ try {
     }
   }
 
-  // ---------- 连接器/天线贴边 ----------
+  // ---------- 连接器/接口朝向锁定/天线贴边 ----------
+  const interfaceMatchers = (Array.isArray(PL.interfacePatterns) ? PL.interfacePatterns : []).map((p) => new RegExp(p instanceof RegExp ? p.source : String(p), 'i'));
+  const lockInterfaceOrientation = PL.lockInterfaceOrientation !== false;
+  const lockedInterfaces = [];
+  const unrecognizedConnectors = [];
   for (const c of comps) {
     c.connector = matchAny(PL.connectorPatterns, c.designator);
     c.antenna = matchAny(PL.antennaPatterns, c.designator);
+    const idText = [c.designator, c.footprint, c.componentName].join(' ');
+    c.interfaceConnector = interfaceMatchers.some((r) => r.test(idText));
+    if (c.interfaceConnector) c.connector = true;
     const hugConnector = PL.edgeHugConnectors !== false && c.connector;
     const hugAntenna = PL.edgeHugAntennas !== false && c.antenna;
-    if (!(hugConnector || hugAntenna) || c.fixed) continue;
-    const dl = c.cx - boardBox.minX, dr = boardBox.maxX - c.cx, db = c.cy - boardBox.minY, dt = boardBox.maxY - c.cy;
-    const m = Math.min(dl, dr, db, dt);
-    c.edge = m === dl ? 'left' : m === dr ? 'right' : m === db ? 'bottom' : 'top';
+    if ((hugConnector || hugAntenna) && !c.fixed) {
+      const dl = c.cx - boardBox.minX, dr = boardBox.maxX - c.cx, db = c.cy - boardBox.minY, dt = boardBox.maxY - c.cy;
+      const m = Math.min(dl, dr, db, dt);
+      c.edge = m === dl ? 'left' : m === dr ? 'right' : m === db ? 'bottom' : 'top';
+    }
+    if (c.interfaceConnector && lockInterfaceOrientation) {
+      c.rotationLocked = true;
+      lockedInterfaces.push({ designator: c.designator, edge: c.edge || 'fixed', lockedRotation: c.rotation, matchedBy: idText.trim() });
+    } else if (c.connector && !c.interfaceConnector) {
+      unrecognizedConnectors.push({ designator: c.designator, edge: c.edge || null, reason: '未命中已知外部接口特征（USB/HDMI/RJ45等），按普通排针/连接器处理，开口朝向需人工复核' });
+    }
   }
 
   // ---------- 三大黄金就近绑定：真去耦电容 / 晶振+负载电容 / ESD贴连接器 ----------
@@ -937,8 +952,23 @@ try {
       }
       thermal.penaltyMil = round(thermal.penaltyMil, 4);
     }
+    let compEnvMinX = Infinity, compEnvMaxX = -Infinity, compEnvMinY = Infinity, compEnvMaxY = -Infinity;
+    for (const c of comps) {
+      const p = posOf(c), dr = p.dRot || 0;
+      const hw = halfW(c, dr), hh = halfH(c, dr);
+      if (p.x - hw < compEnvMinX) compEnvMinX = p.x - hw;
+      if (p.x + hw > compEnvMaxX) compEnvMaxX = p.x + hw;
+      if (p.y - hh < compEnvMinY) compEnvMinY = p.y - hh;
+      if (p.y + hh > compEnvMaxY) compEnvMaxY = p.y + hh;
+    }
+    const envW = isFinite(compEnvMinX) ? Math.max(0, compEnvMaxX - compEnvMinX) : 0;
+    const envH = isFinite(compEnvMinY) ? Math.max(0, compEnvMaxY - compEnvMinY) : 0;
+    const envelopeHalfPerimMil = envW + envH;
+    const envelopeAreaSqMil = envW * envH;
+    const compactnessWeight = Math.max(0, num(costWeights.compactnessMil, 0.15));
+    const compactnessPenaltyMil = envelopeHalfPerimMil * compactnessWeight;
     const hardViolations = ov.pairs + ov.oob + keepoutViolations + zoneViolations + edgeViolations;
-    const cost = hp + cr * crossingPenalty + congestion.cost
+    const cost = hp + cr * crossingPenalty + congestion.cost + compactnessPenaltyMil
       + decouplingDistanceMil * num(costWeights.decouplingDistanceMil, 0.5)
       + crystalDistanceMil * num(costWeights.crystalDistanceMil, 0.8)
       + stickyDistanceMil * num(costWeights.stickyDistanceMil, 0.08)
@@ -949,6 +979,7 @@ try {
       hp, cr, ov, congestion, cost, hardViolations,
       decouplingDistanceMil, crystalDistanceMil, stickyDistanceMil,
       keepoutViolations, zoneViolations, edgeViolations, thermal,
+      compactness: { envelopeW: round(envW), envelopeH: round(envH), envelopeHalfPerimMil: round(envelopeHalfPerimMil), envelopeAreaSqMil: round(envelopeAreaSqMil), penaltyMil: round(compactnessPenaltyMil, 4) },
     };
   }
   // 代表性飞线段集合（用于快速计算总线/信号交叉数，从源头解开排针与外围飞线麻花）
@@ -997,7 +1028,8 @@ try {
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
       for (const p of n.pads) {
         const c = comps[p.ci]; const pos = posOf(c);
-        const x = pos.x + p.dx, y = pos.y + p.dy;
+        const rv = rotVec(p.dx, p.dy, pos.dRot || 0, c.layer);
+        const x = pos.x + rv.dx, y = pos.y + rv.dy;
         if (x < minX) minX = x; if (x > maxX) maxX = x; if (y < minY) minY = y; if (y > maxY) maxY = y;
       }
       total += n.weight * ((maxX - minX) + (maxY - minY));
@@ -1045,39 +1077,58 @@ try {
     }
     return pos;
   }
+  const allowRotGlobal = A.allowRotation != null ? !!A.allowRotation : PL.allowRotation !== false;
+  const allowConnRotGlobal = A.allowConnectorRotation != null ? !!A.allowConnectorRotation : PL.allowConnectorRotation !== false;
+  const allowIcRotGlobal = A.allowIcRotation != null ? !!A.allowIcRotation : PL.allowIcRotation !== false;
+  const canRotateComp = (c) => allowRotGlobal && !c.fixed && !c.antenna && !c.rotationLocked && (!c.connector || allowConnRotGlobal) && (!c.isIc || allowIcRotGlobal);
+
   function simulate(initPos) {
     const pos = new Map();
-    for (const c of comps) pos.set(c.index, c.fixed ? { x: c.cx, y: c.cy } : { x: initPos.get(c.index).x, y: initPos.get(c.index).y });
+    const rot = new Map();
+    for (const c of comps) {
+      pos.set(c.index, c.fixed ? { x: c.cx, y: c.cy } : { x: initPos.get(c.index).x, y: initPos.get(c.index).y });
+      rot.set(c.index, (!c.fixed && c.reference && c.reference.dRot) ? c.reference.dRot : 0);
+    }
+    const posWithRot = (c) => {
+      const p = pos.get(c.index);
+      return { x: p.x, y: p.y, dRot: rot.get(c.index) || 0 };
+    };
     const movableIdx = movable.map((c) => c.index);
     const iterations = Math.max(20, num(PL.iterations, 160));
+    const rotCheckpoints = new Set([Math.floor(iterations * 0.35), Math.floor(iterations * 0.7), iterations - 1]);
     for (let it = 0; it < iterations; it += 1) {
       const alpha = it < iterations / 2 ? 0.30 : 0.16;
       const corePos = mainAnchorComp ? pos.get(mainAnchorComp.index) : { x: (boardBox.minX + boardBox.maxX) / 2, y: (boardBox.minY + boardBox.maxY) / 2 };
-      // 1) 向各自连接网络的「其它焊盘质心」与功能簇锚点移动
+      // 1) 向各自连接网络的「其它焊盘质心」与功能簇锚点移动（含当前旋转后的实时焊盘偏移）
       for (const ci of movableIdx) {
         const c = comps[ci];
         const me = pos.get(ci);
+        const myRot = rot.get(ci) || 0;
         let sx = 0, sy = 0, sw = 0;
         for (const n of c.nets) {
           if (!n.weight) continue;
           let ox = 0, oy = 0, cnt = 0;
           for (const p of n.pads) {
             if (p.ci === ci) continue;
-            const op = pos.get(p.ci);
-            ox += op.x + p.dx; oy += op.y + p.dy; cnt += 1;
+            const oc = comps[p.ci], op = pos.get(p.ci);
+            const rv = rotVec(p.dx, p.dy, rot.get(p.ci) || 0, oc.layer);
+            ox += op.x + rv.dx; oy += op.y + rv.dy; cnt += 1;
           }
           if (!cnt) continue;
-          sx += n.weight * (ox / cnt); sy += n.weight * (oy / cnt); sw += n.weight;
+          const myPad = n.pads.find((p) => p.ci === ci);
+          const myRv = myPad ? rotVec(myPad.dx, myPad.dy, myRot, c.layer) : { dx: 0, dy: 0 };
+          sx += n.weight * (ox / cnt - myRv.dx); sy += n.weight * (oy / cnt - myRv.dy); sw += n.weight;
         }
         if (c.stickies && c.stickies.length) {
           for (const st of c.stickies) {
-            const ip = pos.get(st.ci);
+            const tc = comps[st.ci], ip = pos.get(st.ci);
+            const rv = rotVec(st.dx || 0, st.dy || 0, rot.get(st.ci) || 0, tc.layer);
             const wt = num(st.weight, dWeight);
-            sx += wt * (ip.x + st.dx); sy += wt * (ip.y + st.dy); sw += wt;
+            sx += wt * (ip.x + rv.dx); sy += wt * (ip.y + rv.dy); sw += wt;
           }
         }
         if (!c.edge && !c.connector && !c.antenna && compactWeight > 0 && ci !== (mainAnchorComp && mainAnchorComp.index)) {
-          const cw = sw === 0 ? compactWeight * 1.5 : (densityRatio < minTargetDensity ? compactWeight * 0.35 : 0);
+          const cw = sw === 0 ? compactWeight * 1.5 : compactWeight * 0.4;
           if (cw > 0) { sx += cw * corePos.x; sy += cw * corePos.y; sw += cw; }
         }
         if (sw > 0) {
@@ -1092,7 +1143,7 @@ try {
               const pa = pos.get(a.index);
               const rdx = me.x - pa.x, rdy = me.y - pa.y;
               const dist = Math.hypot(rdx, rdy) || 0.1;
-              const need = antKeepaway + Math.max(halfW(a), halfH(a)) + Math.max(halfW(c), halfH(c));
+              const need = antKeepaway + Math.max(halfW(a, rot.get(a.index) || 0), halfH(a, rot.get(a.index) || 0)) + Math.max(halfW(c, myRot), halfH(c, myRot));
               if (dist < need) {
                 const push = (need - dist) * (c.isInductor ? 0.45 : 0.25);
                 me.x += (rdx / dist) * push; me.y += (rdy / dist) * push;
@@ -1100,7 +1151,28 @@ try {
             }
           }
         }
-        clamp(c, me);
+        clamp(c, me, myRot);
+      }
+      // 1b) v5.9 阶段 5：元件旋转进入布局优化循环（IC 默认开，接口锁定不转），按实时代价选优
+      if (allowRotGlobal && rotCheckpoints.has(it)) {
+        for (const ci of movableIdx) {
+          const c = comps[ci];
+          if (!canRotateComp(c)) continue;
+          const origRot = rot.get(ci) || 0;
+          const origPt = Object.assign({}, pos.get(ci));
+          const evalLocal = () => hpwl(posWithRot) + countCrossings(posWithRot) * crossingPenalty;
+          let bestDr = origRot, bestPt = origPt, bestVal = evalLocal();
+          for (const dr of [0, 90, 180, 270]) {
+            if (dr === origRot) continue;
+            const candPt = clamp(c, { x: origPt.x, y: origPt.y }, dr);
+            pos.set(ci, candPt);
+            rot.set(ci, dr);
+            const v = evalLocal();
+            if (v < bestVal - 0.5) { bestVal = v; bestDr = dr; bestPt = candPt; }
+          }
+          pos.set(ci, bestPt);
+          rot.set(ci, bestDr);
+        }
       }
       // 2) 重叠推开（迭代两遍，避免固定器件把可动器件持续挤压）
       for (let pass = 0; pass < 2; pass += 1) {
@@ -1109,10 +1181,11 @@ try {
             const a = comps[i], b = comps[j];
             if (a.fixed && b.fixed) continue;
             const pa = pos.get(i), pb = pos.get(j);
+            const dra = rot.get(i) || 0, drb = rot.get(j) || 0;
             const dx = pa.x - pb.x, dy = pa.y - pb.y;
             const pc = pairClear(a, b);
-            const ox = halfW(a) + halfW(b) + pc - Math.abs(dx);
-            const oy = halfH(a) + halfH(b) + pc - Math.abs(dy);
+            const ox = halfW(a, dra) + halfW(b, drb) + pc - Math.abs(dx);
+            const oy = halfH(a, dra) + halfH(b, drb) + pc - Math.abs(dy);
             if (ox <= 0 || oy <= 0) continue;
             if (ox < oy) {
               const push = (dx >= 0 ? ox : -ox) * 0.5;
@@ -1125,10 +1198,10 @@ try {
             }
           }
         }
-        for (const ci of movableIdx) clamp(comps[ci], pos.get(ci));
+        for (const ci of movableIdx) clamp(comps[ci], pos.get(ci), rot.get(ci) || 0);
       }
     }
-    return pos;
+    return { pos, rot };
   }
 
   // ---------- 纯几何合法化：先相互推开，再把卡在固定障碍之间的器件挪到最近的空位 ----------
@@ -1268,23 +1341,29 @@ try {
         }
       }
     }
-    const pos = simulate(init);
-    const ov = overlapStats((c) => pos.get(c.index));
-    const hp = hpwl((c) => pos.get(c.index));
-    const cr = countCrossings((c) => pos.get(c.index));
+    const simRes = simulate(init);
+    const pos = simRes.pos, simRot = simRes.rot;
+    const simPosOf = (c) => { const p = pos.get(c.index); return { x: p.x, y: p.y, dRot: simRot.get(c.index) || 0 }; };
+    const ov = overlapStats(simPosOf);
+    const hp = hpwl(simPosOf);
+    const cr = countCrossings(simPosOf);
     const score = hp + cr * crossingPenalty + ov.pairs * 1e9 + ov.oob * 1e9 + ov.area;
-    const candidate = { pos, hp, cr, ov, score, restart: r };
+    const candidate = { pos, rot: simRot, hp, cr, ov, score, restart: r };
     restartCandidates.push(candidate);
     if (!best || score < best.score) best = candidate;
   }
 
   function polishCandidate(best) {
   const rotMap = new Map();
-  for (const c of movable) if (c.reference && c.reference.dRot) rotMap.set(c.index, c.reference.dRot);
+  for (const c of movable) {
+    const dr = (best.rot && best.rot.get(c.index)) || (c.reference && c.reference.dRot) || 0;
+    if (dr) rotMap.set(c.index, dr);
+  }
   const legalized = legalizePositions(best.pos, rotMap);
+  const bestPosWithRot = (c) => { const p = best.pos.get(c.index); return { x: p.x, y: p.y, dRot: rotMap.get(c.index) || 0 }; };
   best.ov = legalized.ov;
-  best.hp = hpwl((c) => best.pos.get(c.index));
-  best.cr = countCrossings((c) => best.pos.get(c.index));
+  best.hp = hpwl(bestPosWithRot);
+  best.cr = countCrossings(bestPosWithRot);
   best.score = best.hp + best.cr * crossingPenalty + best.ov.pairs * 1e9 + best.ov.oob * 1e9 + best.ov.area;
   // ---------- 离散旋转解缠（排针顺位翻转 + 2脚阻容 GND 焊盘朝外） ----------
   function hpwlRot(posOf) {
@@ -1332,9 +1411,7 @@ try {
     // 先旋转排针/接插件解开总线交叉，再旋转外围阻容
     const rotOrder = movable.slice().sort((a, b) => (Number(!!b.connector) - Number(!!a.connector)) || (b.pads.length - a.pads.length));
     for (const c of rotOrder) {
-      if (c.antenna) continue;
-      if (c.connector && !allowConnRot) continue;
-      if (c.isIc && !allowIcRot) continue;
+      if (!canRotateComp(c)) continue;
       const origPt = Object.assign({}, best.pos.get(c.index));
       const baseDr = rotMap.get(c.index) || 0;
       const baseCost = hpwlRot(posWithRot) + countCrossings(posWithRot) * crossingPenalty
@@ -1474,7 +1551,7 @@ try {
       reverted: false,
     };
     if (refinement.enabled && chosen.length) {
-      const rotationEligible = allowRot ? movable.filter((c) => !c.antenna && (!c.connector || allowConnRot) && (!c.isIc || allowIcRot)) : [];
+      const rotationEligible = allowRot ? movable.filter((c) => canRotateComp(c)) : [];
       let currentEntries = chosen.slice(), currentEval = finalEval;
       let bestAnyEntries = chosen.slice(), bestAnyEval = finalEval;
       let bestLegalEntries = finalEval.hardViolations === 0 ? chosen.slice() : null;
@@ -1794,7 +1871,8 @@ try {
               let pen = si * 3 + (rot === 0 ? 0 : 6);
               if (tb.minX < boardBox.minX + 8 || tb.maxX > boardBox.maxX - 8 || tb.minY < boardBox.minY + 8 || tb.maxY > boardBox.maxY - 8) pen += 5e5;
               for (const pb of finalPadBoxes) if (pb.layer === sideLayer && boxHits(tb, pb, padClr)) pen += 1e6;
-              for (const sb of placedSilkBoxes) if (sb.layer === attrLayer && boxHits(tb, sb, 4)) pen += 6e4;
+              // v5.9 阶段 5 丝印口径：丝印压焊盘严禁（1e6）；密集时允许丝印压丝印（仅作轻微偏好 200）
+              for (const sb of placedSilkBoxes) if (sb.layer === attrLayer && boxHits(tb, sb, 4)) pen += 200;
               const ownDist = Math.max(0, Math.max(cb.minX - tx, tx - cb.maxX), Math.max(cb.minY - ty, ty - cb.maxY));
               for (const other of finalCompBoxes.values()) {
                 if (other.comp.id === comp.id || other.box.layer !== sideLayer) continue;
@@ -1887,10 +1965,26 @@ try {
     saved,
   };
 
+  const baselineEval = (() => {
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const c of comps) {
+      const hw = halfW(c, 0), hh = halfH(c, 0);
+      if (c.cx - hw < minX) minX = c.cx - hw;
+      if (c.cx + hw > maxX) maxX = c.cx + hw;
+      if (c.cy - hh < minY) minY = c.cy - hh;
+      if (c.cy + hh > maxY) maxY = c.cy + hh;
+    }
+    const ew = isFinite(minX) ? Math.max(0, maxX - minX) : 0;
+    const eh = isFinite(minY) ? Math.max(0, maxY - minY) : 0;
+    return { envelopeW: round(ew), envelopeH: round(eh), envelopeHalfPerimMil: round(ew + eh), envelopeAreaSqMil: round(ew * eh) };
+  })();
+
   return ok(await snapshot(), {
     pcb: { board: board.name, uuid: pcbUuid },
     boardBox: { minX: round(boardBox.minX), minY: round(boardBox.minY), maxX: round(boardBox.maxX), maxY: round(boardBox.maxY) },
     hpwl: { before: round(baseline), after: round(finalEval.hp), unit: 'mil(加权 X+Y 跨度)' },
+    compactness: { before: baselineEval, after: finalEval.compactness },
+    interfaceOrientation: { locked: lockedInterfaces, unrecognizedConnectors },
     crossings: { before: baselineCrossings, after: finalEval.cr },
     overlap: { pairs: finalEval.ov.pairs, area: round(finalEval.ov.area), outOfBounds: finalEval.ov.oob },
     congestion: finalEval.congestion,

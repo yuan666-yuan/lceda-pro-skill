@@ -13,6 +13,7 @@
 'use strict';
 
 const G = require('./route_geom.js');
+const jlcBridge = require('./jlc_impedance_bridge.js');
 const { num, round2, round3 } = G;
 
 const VIA_IN_PAD_WARNING = '盘中孔（via-in-pad）已显式开启：需树脂塞孔+电镀填平/盖帽（filled & capped）工艺，' +
@@ -233,14 +234,35 @@ function coupledDiffPair(pair, ctx, opts) {
   if (!pFrom || !pTo || !nFrom || !nTo) {
     return fail('COUPLED_ENDPOINTS_MISSING', '差分耦合需要 pFrom/pTo/nFrom/nTo，或 routeContext 中每网恰好 2 个焊盘');
   }
-  const widthMil = num(pair.widthMil, num(o.defaultWidthMil, 6));
-  const pitchMil = num(pair.pitchMil, num(pair.centerSpacingMil, num(pair.spacingMil, 0) + widthMil));
-  if (!(pitchMil > 0)) return fail('COUPLED_PITCH_MISSING', '差分耦合必须给出 pitchMil（中心距）或 spacingMil（边距）');
+  const layer = num(pair.layer, num(o.layer, 1));
+  const bridgeRecord = pair.impedanceBridge || o.impedanceBridge || null;
+  let bridgeUsed = null;
+  if (bridgeRecord) {
+    const wantOhm = num(pair.targetDiffOhm, num(o.targetDiffOhm, 90));
+    const bRes = jlcBridge.resolveImpedanceTarget(bridgeRecord, { kind: 'differential', targetOhm: wantOhm, layer });
+    if (!bRes.ok) {
+      return fail('COUPLED_IMPEDANCE_BRIDGE_INVALID',
+        '嘉立创官方阻抗桥接回填校验失败：' + bRes.errors.join('；'), { bridgeErrors: bRes.errors });
+    }
+    bridgeUsed = {
+      status: bRes.status,
+      stackupCode: bRes.stackupCode,
+      fetchedDate: bRes.fetchedDate,
+      sourceUrl: bRes.sourceUrl,
+      targetOhm: bRes.target.targetOhm,
+      traceWidthMil: bRes.target.traceWidthMil,
+      gapMil: bRes.target.gapMil,
+      pitchMil: bRes.target.pitchMil,
+    };
+  }
+  const widthMil = num(pair.widthMil, bridgeUsed ? bridgeUsed.traceWidthMil : num(o.defaultWidthMil, 6));
+  const pitchMil = num(pair.pitchMil, num(pair.centerSpacingMil,
+    pair.spacingMil != null ? num(pair.spacingMil, 0) + widthMil : (bridgeUsed ? bridgeUsed.pitchMil : 0)));
+  if (!(pitchMil > 0)) return fail('COUPLED_PITCH_MISSING', '差分耦合必须给出 pitchMil（中心距）、spacingMil（边距）或有效 impedanceBridge');
   if (pitchMil < widthMil + clearance - 1e-9) {
     return fail('COUPLED_PITCH_TOO_SMALL',
       '中心距 ' + pitchMil + 'mil < 线宽+净距 ' + (widthMil + clearance) + 'mil，耦合对自身即违规，拒绝生成');
   }
-  const layer = num(pair.layer, num(o.layer, 1));
   const endLayers = [layerOf(pair.pFrom || pair.fromP, layer), layerOf(pair.pTo || pair.toP, layer),
     layerOf(pair.nFrom || pair.fromN, layer), layerOf(pair.nTo || pair.toN, layer)];
   if (endLayers.some((l) => l !== layer)) {
@@ -390,6 +412,7 @@ function coupledDiffPair(pair, ctx, opts) {
         pLengthMil: round3(pLen), nLengthMil: round3(nLen),
         skewMil: round3(skew), maxSkewMil, withinSkew: skew <= maxSkewMil + 1e-9,
         spacing, phaseMatch: phase,
+        impedanceBridge: bridgeUsed,
         evidence: 'UNMEASURED',
         note: '离线候选（合成/给定几何口径）；实机落线、官方 DRC 与阻抗均 UNMEASURED，须 pcb_route dryRun + 人工确认',
       };

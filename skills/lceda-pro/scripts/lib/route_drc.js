@@ -552,6 +552,238 @@ function summarizeOfficialDrc(result, mapped) {
   return { status: 'UNMEASURED', pass: false, complete: false, total, failedItems, groups, violations };
 }
 
+// ---------- v5.9 阶段 3：统一禁布多边形（Keepout）几何口径 ----------
+// 求解器（pcb_route_solve）、手写路由校验（route_geom）、pcb_route dryRun 三处共用此单一实现。
+function parseKeepoutPoints(raw) {
+  if (!raw) return null;
+  if (Array.isArray(raw) && raw.length >= 3) {
+    // 形式 A：[[x,y], ...] 或 [{x,y}, ...]
+    if (Array.isArray(raw[0]) && raw[0].length >= 2) {
+      const pts = raw.map((p) => [Number(p[0]), Number(p[1])]).filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+      return pts.length >= 3 ? pts : null;
+    }
+    if (isObject(raw[0]) && finiteNumber(raw[0].x) !== null && finiteNumber(raw[0].y) !== null) {
+      const pts = raw.map((p) => [Number(p.x), Number(p.y)]).filter((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]));
+      return pts.length >= 3 ? pts : null;
+    }
+    // 形式 B：LCEDA Polygon source 数组 ['R', x, top, w, h] 或 [x0, y0, 'L', x1, y1, ...]
+    if (String(raw[0]).toUpperCase() === 'R' && raw.length >= 5) {
+      const x = Number(raw[1]), top = Number(raw[2]), w = Number(raw[3]), h = Number(raw[4]);
+      if ([x, top, w, h].every(Number.isFinite)) {
+        return [[x, top - h], [x + w, top - h], [x + w, top], [x, top]];
+      }
+    }
+    const nums = raw.filter((v) => typeof v === 'number' && Number.isFinite(v));
+    if (nums.length >= 6 && nums.length % 2 === 0) {
+      const pts = [];
+      for (let i = 0; i < nums.length; i += 2) pts.push([nums[i], nums[i + 1]]);
+      if (pts.length >= 4) {
+        const a = pts[0], b = pts[pts.length - 1];
+        if (Math.hypot(a[0] - b[0], a[1] - b[1]) < 1e-6) pts.pop();
+      }
+      return pts.length >= 3 ? pts : null;
+    }
+  }
+  if (isObject(raw)) {
+    if (Array.isArray(raw.points)) return parseKeepoutPoints(raw.points);
+    if (typeof raw.getPoints === 'function') return parseKeepoutPoints(raw.getPoints());
+    if (Array.isArray(raw.source)) return parseKeepoutPoints(raw.source);
+  }
+  return null;
+}
+
+function normalizeKeepout(k, defaultLayers) {
+  if (!k || typeof k !== 'object') return null;
+  let pts = parseKeepoutPoints(k.points || k.polygon || k.source);
+  let minX = finiteNumber(k.minX) !== null ? finiteNumber(k.minX) : finiteNumber(k.x1);
+  let maxX = finiteNumber(k.maxX) !== null ? finiteNumber(k.maxX) : finiteNumber(k.x2);
+  let minY = finiteNumber(k.minY) !== null ? finiteNumber(k.minY) : finiteNumber(k.y1);
+  let maxY = finiteNumber(k.maxY) !== null ? finiteNumber(k.maxY) : finiteNumber(k.y2);
+  let isRect = false;
+  if (!pts) {
+    if ([minX, maxX, minY, maxY].every((v) => v !== null)) {
+      const x0 = Math.min(minX, maxX), x1 = Math.max(minX, maxX);
+      const y0 = Math.min(minY, maxY), y1 = Math.max(minY, maxY);
+      pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+      minX = x0; maxX = x1; minY = y0; maxY = y1;
+      isRect = true;
+    } else {
+      return null;
+    }
+  } else {
+    minX = Infinity; maxX = -Infinity; minY = Infinity; maxY = -Infinity;
+    for (const p of pts) {
+      if (p[0] < minX) minX = p[0];
+      if (p[0] > maxX) maxX = p[0];
+      if (p[1] < minY) minY = p[1];
+      if (p[1] > maxY) maxY = p[1];
+    }
+  }
+  const layers = Array.isArray(k.layers) && k.layers.length
+    ? k.layers.map(Number).filter(Number.isFinite)
+    : (finiteNumber(k.layer) !== null ? [Number(k.layer)] : (Array.isArray(defaultLayers) ? defaultLayers.map(Number) : null));
+  const ruleTypes = Array.isArray(k.ruleTypes) && k.ruleTypes.length
+    ? k.ruleTypes.map(Number).filter(Number.isFinite)
+    : null;
+  return {
+    _normalized: true,
+    id: k.id || k.name || null,
+    reason: k.reason || null,
+    isRect,
+    points: pts,
+    minX, maxX, minY, maxY,
+    layers,
+    ruleTypes,
+    clearanceMil: finiteNumber(k.clearanceMil),
+  };
+}
+
+function normalizeKeepouts(list, defaultLayers) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list) {
+    const nk = normalizeKeepout(item, defaultLayers);
+    if (nk) out.push(nk);
+  }
+  return out;
+}
+
+// 规则类型：5=禁布线(track)，6=禁过孔(via)，7=禁铺铜(pour)；未指定 ruleTypes 时默认全禁
+function keepoutAppliesTo(nk, kind, layer) {
+  if (!nk) return false;
+  if (layer != null && Array.isArray(nk.layers) && nk.layers.length && !nk.layers.includes(Number(layer))) return false;
+  if (!Array.isArray(nk.ruleTypes) || !nk.ruleTypes.length) return true;
+  if (kind === 'track') return nk.ruleTypes.includes(5) || nk.ruleTypes.includes(1);
+  if (kind === 'via') return nk.ruleTypes.includes(5) || nk.ruleTypes.includes(6) || nk.ruleTypes.includes(1);
+  if (kind === 'pour' || kind === 'fill') return nk.ruleTypes.includes(7) || nk.ruleTypes.includes(1);
+  return true;
+}
+
+function pointInPolygon(px, py, pts) {
+  let inside = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const xi = pts[i][0], yi = pts[i][1], xj = pts[j][0], yj = pts[j][1];
+    const intersect = ((yi > py) !== (yj > py)) && (px < ((xj - xi) * (py - yi)) / ((yj - yi) || 1e-18) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function segSegIntersect2D(ax, ay, bx, by, cx, cy, dx, dy) {
+  const orient = (p1x, p1y, p2x, p2y, p3x, p3y) => (p2x - p1x) * (p3y - p1y) - (p2y - p1y) * (p3x - p1x);
+  const o1 = orient(ax, ay, bx, by, cx, cy), o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay), o4 = orient(cx, cy, dx, dy, bx, by);
+  if (((o1 > 1e-9 && o2 < -1e-9) || (o1 < -1e-9 && o2 > 1e-9)) &&
+      ((o3 > 1e-9 && o4 < -1e-9) || (o3 < -1e-9 && o4 > 1e-9))) return true;
+  const on = (p1x, p1y, p2x, p2y, qx, qy) => Math.abs(orient(p1x, p1y, p2x, p2y, qx, qy)) <= 1e-7 &&
+    qx >= Math.min(p1x, p2x) - 1e-7 && qx <= Math.max(p1x, p2x) + 1e-7 &&
+    qy >= Math.min(p1y, p2y) - 1e-7 && qy <= Math.max(p1y, p2y) + 1e-7;
+  return on(ax, ay, bx, by, cx, cy) || on(ax, ay, bx, by, dx, dy) || on(cx, cy, dx, dy, ax, ay) || on(cx, cy, dx, dy, bx, by);
+}
+
+function pointSegDist2D(px, py, x1, y1, x2, y2) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 > 1e-18 ? ((px - x1) * dx + (py - y1) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+}
+
+function segSegDist2D(ax, ay, bx, by, cx, cy, dx, dy) {
+  if (segSegIntersect2D(ax, ay, bx, by, cx, cy, dx, dy)) return 0;
+  return Math.min(
+    pointSegDist2D(ax, ay, cx, cy, dx, dy),
+    pointSegDist2D(bx, by, cx, cy, dx, dy),
+    pointSegDist2D(cx, cy, ax, ay, bx, by),
+    pointSegDist2D(dx, dy, ax, ay, bx, by)
+  );
+}
+
+function pointToPolygonDist(px, py, pts) {
+  if (!Array.isArray(pts) || pts.length < 3) return Infinity;
+  if (pointInPolygon(px, py, pts)) return 0;
+  let best = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const d = pointSegDist2D(px, py, a[0], a[1], b[0], b[1]);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function segToPolygonDist(ax, ay, bx, by, pts) {
+  if (!Array.isArray(pts) || pts.length < 3) return Infinity;
+  if (pointInPolygon(ax, ay, pts) || pointInPolygon(bx, by, pts)) return 0;
+  let best = Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i], q = pts[(i + 1) % pts.length];
+    const d = segSegDist2D(ax, ay, bx, by, p[0], p[1], q[0], q[1]);
+    if (d < best) best = d;
+    if (best === 0) return 0;
+  }
+  return best;
+}
+
+// 统一禁布区校验（走线）：铜边到禁布多边形边界的净距 gap = segToPolygonDist - width/2；
+// 需满足 gap >= requiredClearance（默认 clearanceMil；若禁布区显式设 clearanceMil 则优先）。
+function checkSegmentKeepouts(seg, keepouts, clearanceMil) {
+  const out = [];
+  const halfW = (finiteNumber(seg.widthMil) !== null ? finiteNumber(seg.widthMil) : (finiteNumber(seg.width) !== null ? finiteNumber(seg.width) : 6)) / 2;
+  const ax = seg.a ? seg.a[0] : seg.x1, ay = seg.a ? seg.a[1] : seg.y1;
+  const bx = seg.b ? seg.b[0] : seg.x2, by = seg.b ? seg.b[1] : seg.y2;
+  const aMinX = Math.min(ax, bx), aMaxX = Math.max(ax, bx);
+  const aMinY = Math.min(ay, by), aMaxY = Math.max(ay, by);
+  for (let i = 0; i < (keepouts || []).length; i++) {
+    const nk = keepouts[i] && keepouts[i]._normalized === true ? keepouts[i] : normalizeKeepout(keepouts[i]);
+    if (!nk || !keepoutAppliesTo(nk, 'track', seg.layer)) continue;
+    const reqClr = finiteNumber(nk.clearanceMil) !== null ? nk.clearanceMil : (finiteNumber(clearanceMil) !== null ? finiteNumber(clearanceMil) : 6);
+    const padR = halfW + reqClr;
+    if (nk.maxX + padR < aMinX || nk.minX - padR > aMaxX || nk.maxY + padR < aMinY || nk.minY - padR > aMaxY) continue;
+    const dist = segToPolygonDist(ax, ay, bx, by, nk.points);
+    const gap = dist - halfW;
+    if (gap < reqClr - 0.01) {
+      out.push({
+        keepoutIndex: i,
+        keepoutId: nk.id,
+        reason: nk.reason,
+        distanceMil: Math.round(dist * 1000) / 1000,
+        gapMil: Math.round(gap * 1000) / 1000,
+        requiredMil: Math.round(reqClr * 1000) / 1000,
+        intrusion: gap <= 0.05,
+      });
+    }
+  }
+  return out;
+}
+
+// 统一禁布区校验（过孔）：过孔铜环到禁布多边形边界的净距 gap = pointToPolygonDist - dia/2
+function checkViaKeepouts(via, keepouts, clearanceMil) {
+  const out = [];
+  const vr = (finiteNumber(via.diameterMil) !== null ? finiteNumber(via.diameterMil) : (finiteNumber(via.diameter) !== null ? finiteNumber(via.diameter) : 20)) / 2;
+  for (let i = 0; i < (keepouts || []).length; i++) {
+    const nk = keepouts[i] && keepouts[i]._normalized === true ? keepouts[i] : normalizeKeepout(keepouts[i]);
+    if (!nk || !keepoutAppliesTo(nk, 'via', null)) continue;
+    const reqClr = finiteNumber(nk.clearanceMil) !== null ? nk.clearanceMil : (finiteNumber(clearanceMil) !== null ? finiteNumber(clearanceMil) : 6);
+    const padR = vr + reqClr;
+    if (nk.maxX + padR < via.x || nk.minX - padR > via.x || nk.maxY + padR < via.y || nk.minY - padR > via.y) continue;
+    const dist = pointToPolygonDist(via.x, via.y, nk.points);
+    const gap = dist - vr;
+    if (gap < reqClr - 0.01) {
+      out.push({
+        keepoutIndex: i,
+        keepoutId: nk.id,
+        reason: nk.reason,
+        distanceMil: Math.round(dist * 1000) / 1000,
+        gapMil: Math.round(gap * 1000) / 1000,
+        requiredMil: Math.round(reqClr * 1000) / 1000,
+        intrusion: gap <= 0.05,
+      });
+    }
+  }
+  return out;
+}
+
 module.exports = {
   SPACING_PAIRS,
   parseSafeSpacingMatrix,
@@ -562,4 +794,12 @@ module.exports = {
   canonicalPair,
   normalizeType,
   pointSegmentDistance,
+  normalizeKeepout,
+  normalizeKeepouts,
+  keepoutAppliesTo,
+  pointInPolygon,
+  pointToPolygonDist,
+  segToPolygonDist,
+  checkSegmentKeepouts,
+  checkViaKeepouts,
 };

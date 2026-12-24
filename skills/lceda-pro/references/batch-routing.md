@@ -76,15 +76,16 @@ pcb_route_plan（全板，只读）
 
 | 参数 | 默认 | 何时调 |
 |---|---|---|
-| `gridMil` | 5 | 布不通先查障碍/clearance，不要先放粗网格掩盖问题；大板可 10（>360000 格会自动放粗并 warning） |
+| `gridMil` | 5 | **v5.9 不默认放粗到 10mil**：全板超 360000 格时优先自动裁剪活动包围盒（`gridCropMarginMil=240`）保 5mil 网格，仍超限则自动按空间分批分区裁剪保 5mil；仅单批仍超限或显式 `allowGridCoarsen:true` 才放粗 |
 | `clearanceMil` | 6 | 必须 ≥ 工程 DRC/板厂下限，不得为布通调小 |
 | `viaPenaltyMil` | 180 | 过孔太多调大；实在布不通且人工同意才调小 |
 | `turnPenaltyMil` | 25 | 拐弯太碎调大；绕行太远调小 |
 | `bottomCostFactor` | 1.6 | 2 层护地：底层跳线太长调大 |
 | `nearObstaclePenaltyMil` | 3 | 贴障走线多调大 |
 | `maxExpansions` | 500000（v3.4 为 250000） | 单次 A* 的扩展上限；v3.5 单次扩展比 v3.4 快 ~13x，等价墙钟可给到 500k。仍超限就分批/缩范围，不要靠无限加预算 |
-| `heuristicWeight` | 1.05（v3.4 无此参数） | 1.0 = 精确最短代价（更慢、通常更短）；1.05~1.1 = 加权 A* 换通得更多。离线基准 500k 下 1.0→42 网、1.05→43 网（44 上限）；不值得超过 1.2 |
-| `viaClearanceStrict` | false | true = 过孔按盘径(viaDiameterMil)膨胀并做全层 clearance 检查，更符合 DRC（会少布若干网）；false 沿用 v3.4 只按走线宽膨胀的口径。DRC 若报 via 间距，先开 true |
+| `heuristicWeight` | **1.05**（v5.9 从 1.25 回调） | 1.0 = 精确最短代价；1.05 = 兼顾速度与低绕行；>1.2 易引发非必要绕远 |
+| `viaClearanceStrict` | **true**（默认开） | 过孔按盘径(`viaDiameterMil/2 + clearance + 0.25`)全层严格避障，走线附带 `traceSafety = min(1.5, grid*0.2)`（5mil 网格下 1.0mil，防斜段中点次格违规）。布不通降档顺序：**先 `multiStrategy` → 再放宽 `viaClearanceStrict` → 最后才降线宽/间距口径**，每档须留痕 |
+| `multiStrategy` | 按密集阈值自动开启（未显式传值时） | 当待布普通网数 ≥ 20 且（总焊盘 ≥ 60 或 最小邻盘距 ≤ 25mil）时自动开启；简单板自动保持单轮快跑；显式 `true`/`false` 始终覆盖自动判定 |
 | `ripUp` | true（v3.5 无此行为） | false = 完全关掉 rip-up，回到 v3.5 的逐网贪心顺序。排障/复现基线时用 |
 | `ripUpDetourRatio` | 1.8 | 绕行比阈值：`该网已布总长 / 曼哈顿参考长`。曼哈顿参考长 = 该网 MST 各边 `|dx|+|dy|` 之和。调大=少触发（更省时间），调小=更激进地重排 |
 | `ripUpRounds` | 3 | 最多重布轮数（每轮 = 拆一组→重布→比代价）。没找到可拆挡路网时不算一轮 |

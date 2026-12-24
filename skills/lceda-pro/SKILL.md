@@ -1,22 +1,20 @@
 ---
 name: lceda-pro
 author: yuan666-yuan
-description: "嘉立创 EDA 自动化；零依赖 Node，32 工具，43 项审板。禁用官方自动布局/布线；关键网手工，普通网候选须 dryRun + 确认。v5.7：布局精修、协商布线、零碰撞原理图、板框计划。"
+description: "嘉立创 EDA 自动化；零依赖 Node 32 工具 + 可选 45 Python 离线辅助，43 项审板。禁用官方自动布局/布线；关键网手工，普通网候选须 dryRun + 确认。v5.9：求解器三修、降级与统一 keepout、内层平面/布局四修、圆弧走线、官方阻抗桥接、Gerber 轻量 LVS。"
 ---
 
-# 嘉立创 EDA 专业版自动化（官方 lceda-pro CLI · v5.8.1）
+# 嘉立创 EDA 专业版自动化（官方 lceda-pro CLI · v5.9.0）
 
-本 Skill 仅通过官方 `lceda-pro` CLI（`doctor / open / invoke / session / mode / doc / format`）与**零依赖 Node 脚本**操作原理图/PCB；**禁止**第三方桥接、GUI 点击与鼠标自动化，不依赖 Python。
+本 Skill 仅通过官方 `lceda-pro` CLI（`doctor / open / invoke / session / mode / doc / format`）与**零依赖 Node 脚本**操作原理图/PCB；**禁止**第三方桥接、GUI 点击与鼠标自动化。主流程不依赖 Python；`scripts/*.py` 为可选离线分析/审计辅助（缺 Python 时优雅降级）。
 
 > **硬性边界与强制约束**
-> 1. **双模式边界（抄画严守原图 / 设计先确认方案）**：
->    - **抄画实现**：忠实原图与指定料，看不清项必问用户并过 `spec_draft_validate.js` 清零 `uncertain`，不擅改料。
->    - **自主设计**：用户授权新设计/选型/降本时，先给架构、选型与成本（`references/component-cost.md`），确认后再用 `sch_from_spec` 建图；严禁编造料号、参数或报价。
-> 2. **禁用官方自动布局/自动布线**：严禁 `autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`。布局用 `pcb_place` 显式坐标；**关键网**（电源/地/开关/晶振/差分/高速/模拟）手工定路径；普通信号网可用 `pcb_route_solve` 出候选，仍须 `pcb_route dryRun:true` + 人工确认再落线。
-> 3. **规格从板读取**：用 `pcb_inspect` / `pcb_route_plan` 读板框/叠层；无板框先用 `pcb_board_setup` dryRun 计划，确认后创建。
-> 4. **确认、备份与冻结约束**：改板前先跑只读 `plan` 确认，`implement` 自动备份；严禁擅改冻结封装/丝印/位号/坐标，多地网（`GND`/`PGND`/`AGND`）严禁跨网混缝旁路保护/采样/隔离器件。
-> 5. **冲突裁决与增量恢复**：用户当前指令 > 本 `SKILL.md` 硬约束 > 参考规范；超时或部分失败时重读画布/网表仅补未完成项，不盲目重放。
-> 6. **变更超时语义**：任何落盘/改工程 invoke 超时、无回包或无可靠回读时一律 `outcome:"unknown"`、`retryAllowed:false`，禁止自动重试同一变更。先以只读 inspect/getAll/网表回读：已落盘不得重发；明确未落盘才允许人工依据回读证据重发；正常写入且回读一致才记 `outcome:"success"`。
+> 1. **双模式边界**：**抄画**忠实原图与指定料，不确定项必问用户并过 `spec_draft_validate.js` 清零 `uncertain`；**自主设计**先确认架构/选型/成本（`references/component-cost.md`）再建图，严禁编造料号参数。
+> 2. **禁用官方自动布局/自动布线**：严禁 `autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`。布局用 `pcb_place` 显式坐标；**关键网**（电源/地/开关/晶振/差分/高速/模拟）手工定路径；普通信号网走 `pcb_route_solve` 候选，须 `pcb_route dryRun:true` + 人工确认再落线。
+> 3. **规格从板读取**：用 `pcb_inspect` / `pcb_route_plan` 读板框/叠层；无板框先 `pcb_board_setup` dryRun 计划，确认后创建。
+> 4. **确认、备份与冻结约束**：改板前先只读 `plan` 确认，`implement` 自动备份；严禁擅改冻结器件/丝印/坐标，多地网（`GND`/`PGND`/`AGND`）严禁跨网混缝旁路保护/采样/隔离器件。
+> 5. **冲突裁决与增量恢复**：用户指令 > 本 `SKILL.md` > 参考规范；超时或部分失败先重读画布/网表仅补未完成项。
+> 6. **变更超时语义**：落盘 invoke 超时或无可靠回读一律 `outcome:"unknown"`、`retryAllowed:false`，禁自动重试；先只读回读确认未落盘才允许人工重发，回读一致才记 `outcome:"success"`。
 
 ---
 
@@ -82,14 +80,14 @@ lceda-pro mode query
 
 ### 3.2 布线提速铁律
 
-1. **单会话 + 摘要落盘**：先 `open` 复用 `-Session <sid> -KeepSession`（省 10–30s）；`pcb_inspect`/`pcb_route_plan` 加 `-OutFile <json> -Summary`，避免巨型 JSON 撑爆上下文。
-2. **先探测后建图**：陌生料号先跑 `sch_probe_parts` 一次并发拿齐引脚名，零试错进 `sch_from_spec`。
-3. **求解器提速**：普通网开 `options.autoBatch:true` 自动分批裁剪；关键网传 `guidedRoutes` 骨架途经点，自动 45° 避障与 `autoNeckDown` 细脚渐缩。
-4. **增量落盘 + 查现 API**：大参数走 `-ArgsFile`，重跑加 `onlyMissing:true`；冷门 API/格式现查 `lceda-pro doc api/format`。
+1. **单会话 + 摘要落盘**：先 `open` 复用 `-Session -KeepSession`；`pcb_inspect`/`pcb_route_plan` 用 `-OutFile -Summary` 避免大 JSON 撑爆上下文。
+2. **先探测后建图**：陌生料号先 `sch_probe_parts` 并发拿齐引脚名再进 `sch_from_spec`。
+3. **求解器提速与降档顺序**：普通网用 `autoBatch:true` / 自动包围盒裁剪保 5mil 网格；关键网传 `guidedRoutes` 与 `autoNeckDown`。`viaClearanceStrict` 默认开；布不通按固定顺序降档重试：**① 先开 `multiStrategy` → ② 再放宽 `viaClearanceStrict` → ③ 最后才降线宽/间距口径**，每档降级必须留痕并在报告声明所用档位。
+4. **增量落盘 + 查现 API**：大参数走 `-ArgsFile`，重跑用 `onlyMissing:true`；冷门 API/格式现查 `lceda-pro doc api/format`。
 
 ### 3.3 常用执行命令
 
-两阶段 `plan/implement` 与单步 `-Session/-KeepSession/-ArgsFile` 命令模板见 `references/cli.md`；大参数一律用文件，避免命令行转义与长度问题。
+命令模板见 `references/cli.md`；大参数一律走 `-ArgsFile`。
 
 ---
 
@@ -128,28 +126,31 @@ lceda-pro mode query
 | `inspect_to_inventory` | `pcb_inspect` / `pcb_route_plan` → `snapshot/place/inventory` JSON 桥接转换 |
 | `spec_draft_validate` | 草稿结构/PinMux/电源引脚完整性校验（无引脚功能数据标 UNMEASURED） |
 
+### 4.3 JS / Python 分工表
+
+| 运行时 | 职责边界 | 权威性与降级 |
+|---|---|---|
+| **JS（32 工具，`scripts/js/*.js`）** | 全部 EDA API 交互、布线求解、落盘门禁、43 项审板、IPC/阻抗计算与交付对账 | **唯一主流程权威**（零依赖 Node） |
+| **Python（45 脚本，`scripts/*.py`）** | 离线 `.epro2` 分析、风格整理、DRC 分诊、Gerber 清单、BOM 对比、PDF 提取与布局辅助 | 可选离线辅助；无 Python 优雅降级；重叠脚本以 JS 为准（全量 45/45 见 `references/js-python-division.md`） |
+
 ---
 
 ## 5. 返回判定与证据纪律
 
-1. **两层判定**：先看 CLI 信封 `ok`（`false` = 会话/超时/语法错误），再看业务 `value.ok`，最后**成功也要复核**上表必看字段。
-2. **三档结论**：报告区分 **已验证**（附证据）、**未执行**、**未确认**。**未跑官方 `run_drc` 不得宣称 DRC 通过**；**DRC=0 不等于工整与 SI 仿真通过**。
-3. **超时纪律**：`REQUEST_TIMEOUT` 后代码可能仍在客户端跑，先 `lceda-pro session abort --session <id>` 再重开，不要连环重试。
-4. **未确认成因**：`partial`（只查部分）、`unknown`（结果不明）、`not_in_source`（源数据缺项）、`stale`（快照哈希不符）均为 UNMEASURED，不得算 PASS。
+1. **两层判定**：先看 CLI 信封 `ok`，再看业务 `value.ok`，成功也须复核上表必看字段。
+2. **三档结论**：区分 **已验证**（附证据）、**未执行**、**未确认**；未跑 `run_drc` 不得宣称 DRC 通过，DRC=0 不等于工整/SI 通过。
+3. **超时/未确认**：`REQUEST_TIMEOUT` 先 `session abort` 再重开；`partial`/`unknown`/`not_in_source`/`stale` 均属 UNMEASURED。
 
 | 输出 | 能证明 | 不能证明 |
 |---|---|---|
-| inspect | 当次官方只读快照与缺失项 | 项目 DRC、连通、可制造性 |
-| route dryRun | 候选几何及 fab/工程两档门禁 | 官方 DRC、No Connection、投板签核 |
-| 官方 DRC | 检查完成时的官方规则结果（不完整仍 UNMEASURED） | 布局工整、SI/PI、热与全部工艺能力 |
-| pcb_review | 启发式 findings 与配置阈值 | 官方 DRC、真实电气/制造验证 |
-| 导出 | 指定文件存在、大小与清单哈希 | 内容正确、可生产、BOM 库存/价格 |
+| inspect / route dryRun | 当次快照、候选几何及两档门禁 | 官方 DRC、连通、可制造性、签核 |
+| 官方 DRC / pcb_review | 规则或启发式检查结果（不完整仍 UNMEASURED） | 布局工整、SI/PI、热与全部工艺能力 |
+| 导出 | 文件存在、大小与清单哈希 | 内容正确、可生产、BOM 库存/价格 |
 
 ---
 
 ## 6. 参考索引（精选按需读取）
 
-- 工具/规则/质量：`references/tools-reference.md`、`batch-routing.md`、`quality-gates.md`、`rules/design-profile*.json`。
-- 原理图：`references/schematic-copy.md`、`schematic-rules.md`、`multi-sheet.md`、`component-cost.md`。
-- PCB/交付：`references/layout.md`、`power-return.md`、`manufacturing-signoff.md`、`e2e-regression.md`、`external-bridges.md`（外部桥接接口，UNMEASURED）。
-- CLI/API/排错：`references/cli.md`、`api.md`、`errors.md`、`known-limits.md`、`references/_quick-reference.md`；蒸馏记录见 `references/upstream-distillation.md`。
+- 工具/分工/质量：`references/tools-reference.md`、`references/js-python-division.md`、`references/keepout-drc-matrix.md`、`references/arc-routing.md`、`batch-routing.md`、`quality-gates.md`、`rules/design-profile*.json`。
+- 原理图/PCB/交付：`references/schematic-copy.md`、`schematic-rules.md`、`layout.md`、`power-return.md`、`manufacturing-signoff.md`、`external-bridges.md`。
+- CLI/API/排错：`references/cli.md`、`api.md`、`errors.md`、`known-limits.md`、`references/_quick-reference.md`、`references/upstream-distillation.md`。

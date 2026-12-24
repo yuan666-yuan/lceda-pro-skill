@@ -1,6 +1,6 @@
 {
   "name": "dsh-lceda-pro-skill",
-  "version": "5.8.1",
+  "version": "5.9.0",
   "description": "LCEDA Pro PCB and schematic automation skill via the official CLI, with placement, deterministic routing, high-speed checks and board review.",
   "type": "module",
   "main": "index.js",
