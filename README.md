@@ -181,3 +181,6 @@ MIT。包内含 yyy-skill（MIT，Copyright © 2026 shizhiyuan）衍生内容，
 
 - 离线测试 51/53 通过，2 个 PowerShell 套件待 Windows 实机复验（UNMEASURED）；v5.8.1 基线 45/47。
 - STM32 实机重跑闭环尚在进行，相关结论 UNMEASURED，不作已签收宣称。
+
+
+#嘉立创EDA AI生态热身赛
