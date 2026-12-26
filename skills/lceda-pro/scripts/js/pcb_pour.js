@@ -114,7 +114,12 @@ function padBoxOf(pad) {
 }
 
 // 把禁布矩形收缩到「本体」范围，让器件自己的焊盘留在禁布区外，避免路由器连不上焊盘。
-function keepoutBoxFor(box, padBoxes, margin, excludePads) {
+// v5.9.2：支持 innerBodyOnly 与 padGapMil —— 对晶振/电感等 2 端器件，焊盘内侧再退让 padGapMil（默认 6mil）
+// 且非焊盘两侧不外扩，严格只扣在两焊盘之间的器件内本体，彻底避免官方 DRC 报 Prohibited Region vs Track 拦截器件自身出线。
+function keepoutBoxFor(box, padBoxes, margin, excludePads, opts) {
+  const o = opts || {};
+  const padGap = Math.max(0, num(o.padGapMil, 0));
+  const innerBodyOnly = o.innerBodyOnly === true;
   if (excludePads === false || !padBoxes || !padBoxes.length) {
     return { left: box.minX - margin, right: box.maxX + margin, bottom: box.minY - margin, top: box.maxY + margin, excludePads: false };
   }
@@ -134,20 +139,23 @@ function keepoutBoxFor(box, padBoxes, margin, excludePads) {
     ].sort((a, b) => a.v - b.v);
     const side = d[0].side;
     sides[side] = true;
-    if (side === 'left') left = Math.max(left, pb.maxX);
-    else if (side === 'right') right = Math.min(right, pb.minX);
-    else if (side === 'bottom') bottom = Math.max(bottom, pb.maxY);
-    else top = Math.min(top, pb.minY);
+    if (side === 'left') left = Math.max(left, pb.maxX + padGap);
+    else if (side === 'right') right = Math.min(right, pb.minX - padGap);
+    else if (side === 'bottom') bottom = Math.max(bottom, pb.maxY + padGap);
+    else top = Math.min(top, pb.minY - padGap);
   }
   if (right - left < 2 || top - bottom < 2) {
-    return { left, right, bottom, top, excludePads: true, skip: true, reason: 'pads-collapse' };
+    return { left, right, bottom, top, excludePads: true, innerBodyOnly, padGapMil: padGap, skip: true, reason: 'pads-collapse' };
   }
+  const sideMargin = innerBodyOnly ? 0 : margin;
   return {
-    left: sides.left ? left : left - margin,
-    right: sides.right ? right : right + margin,
-    bottom: sides.bottom ? bottom : bottom - margin,
-    top: sides.top ? top : top + margin,
+    left: sides.left ? left : left - sideMargin,
+    right: sides.right ? right : right + sideMargin,
+    bottom: sides.bottom ? bottom : bottom - sideMargin,
+    top: sides.top ? top : top + sideMargin,
     excludePads: true,
+    innerBodyOnly,
+    padGapMil: padGap,
   };
 }
 
@@ -549,6 +557,8 @@ try {
             return {
               category: catName, layers: ls, margin: num(cfg.marginMil, legacyMargin),
               excludePads: cfg.excludePads != null ? cfg.excludePads !== false : KO.excludePads !== false,
+              innerBodyOnly: cfg.innerBodyOnly === true,
+              padGapMil: num(cfg.padGapMil, cfg.innerBodyOnly === true ? 6 : 0),
               allowPadCover: cfg.allowPadCover === true || KO.allowPadCover === true || A.allowPadCover === true,
               mountingRuleTypes: Array.isArray(cfg.mountingRuleTypes) ? cfg.mountingRuleTypes : legacyRules,
               otherRuleTypes: Array.isArray(cfg.otherRuleTypes) ? cfg.otherRuleTypes : legacyRules,
@@ -579,7 +589,7 @@ try {
           W.push('禁布器件 ' + designator + ' 有 ' + (rawPads.length - padBoxes.length) + '/' + rawPads.length + ' 个焊盘几何读不到真实尺寸，未使用默认尺寸替代');
         }
       }
-      let kb = keepoutBoxFor(box, padBoxes, pol.margin, pol.excludePads);
+      let kb = keepoutBoxFor(box, padBoxes, pol.margin, pol.excludePads, { innerBodyOnly: pol.innerBodyOnly, padGapMil: pol.padGapMil });
       if (kb.skip) {
         if (pol.allowPadCover) {
           kb = { left: box.minX - pol.margin, right: box.maxX + pol.margin, bottom: box.minY - pol.margin, top: box.maxY + pol.margin, excludePads: false, fallback: 'pads-collapse' };

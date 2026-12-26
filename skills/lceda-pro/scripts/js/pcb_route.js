@@ -725,11 +725,14 @@ try {
     }
     let unreadablePadCount = 0;
     const unreadablePadsSample = [];
+    const seenPadIds = new Set();
     for (const { c, pins } of compPinsList) {
       const des = String((c.getState_Designator && c.getState_Designator()) || '');
       const isXtal = matchAny((P.placement && P.placement.crystalPatterns) || ['^Y\\d', '^X\\d', '^XTAL'], des);
       const cLayer = num(c.getState_Layer && c.getState_Layer(), 1);
       for (const p of pins) {
+        const pid = p.getState_PrimitiveId && p.getState_PrimitiveId();
+        if (pid) seenPadIds.add(String(pid));
         const net = String((p.getState_Net && p.getState_Net()) || '');
         const padNum = String((p.getState_PadNumber && p.getState_PadNumber()) || '');
         if (isXtal && net && classifyNet(net) !== 'ground' && classifyNet(net) !== 'power') crystalCompNets.add(net);
@@ -747,6 +750,39 @@ try {
         if (!pg.isThroughHole && lIds.length === 1 && Math.abs(pg.width - pg.height) >= 3) {
           smdPads.push({ comp: des, pad: padNum, net, layer: lIds[0] || cLayer, x: pg.x, y: pg.y, w: pg.width, h: pg.height, axis: pg.width >= pg.height ? 'H' : 'V' });
         }
+      }
+    }
+    // v5.9.2：补充板级独立焊盘/安装孔（如板角 M3 孔，不归属任何器件）进避障集合，防走线/过孔切入安装孔
+    if (eda.pcb_PrimitivePad && typeof eda.pcb_PrimitivePad.getAll === 'function') {
+      const freePads = (await eda.pcb_PrimitivePad.getAll().catch(() => [])) || [];
+      for (const p of freePads) {
+        const pid = p && p.getState_PrimitiveId && p.getState_PrimitiveId();
+        if (pid && seenPadIds.has(String(pid))) continue;
+        if (pid) seenPadIds.add(String(pid));
+        const net = String((p && p.getState_Net && p.getState_Net()) || '');
+        const padNum = String((p && p.getState_PadNumber && p.getState_PadNumber()) || pid || 'HOLE');
+        const pg = padGeometry(p, { fallbackLayer: 12 });
+        if (!pg.valid) continue;
+        const lIds = Array.isArray(pg.layerIds) && pg.layerIds.length ? pg.layerIds : [1, 2];
+        allPads.push({
+          comp: '(board)', pad: padNum, net, layerIds: lIds, kind: pg.isThroughHole ? 'throughHole' : 'pad', x: pg.x, y: pg.y, w: pg.width, h: pg.height,
+          minX: pg.bbox.minX, maxX: pg.bbox.maxX, minY: pg.bbox.minY, maxY: pg.bbox.maxY,
+        });
+      }
+    }
+    if (eda.pcb_PrimitiveHole && typeof eda.pcb_PrimitiveHole.getAll === 'function') {
+      const freeHoles = (await eda.pcb_PrimitiveHole.getAll().catch(() => [])) || [];
+      for (const h of freeHoles) {
+        const hx = num(h && h.getState_X && h.getState_X(), NaN);
+        const hy = num(h && h.getState_Y && h.getState_Y(), NaN);
+        const hd = num((h && h.getState_Diameter && h.getState_Diameter()) || (h && h.getState_HoleDiameter && h.getState_HoleDiameter()), 0);
+        if (!isFinite(hx) || !isFinite(hy) || !(hd > 0)) continue;
+        const hr = hd / 2;
+        const hid = String((h && h.getState_PrimitiveId && h.getState_PrimitiveId()) || 'NPTH');
+        allPads.push({
+          comp: '(hole)', pad: hid, net: '', layerIds: [1, 2], kind: 'throughHole', x: hx, y: hy, w: hd, h: hd,
+          minX: hx - hr, maxX: hx + hr, minY: hy - hr, maxY: hy + hr,
+        });
       }
     }
     if (unreadablePadCount > 0) {
@@ -1555,6 +1591,31 @@ try {
     const adjudicated = resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' });
     return fail('CREATE_FAILED', '创建手工走线/实心铜皮失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试，先只读回读已创建图元', await snapshot(), { createdLines, createdVias, createdFills, deletedLines, deletedVias, outcome: adjudicated.outcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction });
   }
+  // v5.9.2：嘉立创 EDA Pro v4.1.x 实机修复 — pcb_PrimitiveVia.create 后内存连通图延迟刷新会导致实时 DRC 报 0 长度飞线/假开路；
+  // 原地调用 pcb_PrimitiveVia.modify(id, { x, y }) 触发实时连通刷新，当前窗口无需重开即可看到真实连通状态。
+  let viasRefreshed = 0;
+  if (A.refreshVias !== false && eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.modify === 'function') {
+    const refreshTargets = [];
+    if (A.refreshAllVias === true && typeof eda.pcb_PrimitiveVia.getAll === 'function') {
+      const liveVias = (await eda.pcb_PrimitiveVia.getAll().catch(() => [])) || [];
+      for (const lv of liveVias) {
+        const vid = lv && lv.getState_PrimitiveId && lv.getState_PrimitiveId();
+        const vx = num(lv && lv.getState_X && lv.getState_X(), NaN);
+        const vy = num(lv && lv.getState_Y && lv.getState_Y(), NaN);
+        if (vid && isFinite(vx) && isFinite(vy)) refreshTargets.push({ primitiveId: vid, x: vx, y: vy });
+      }
+    } else {
+      for (const vo of viaOwners) {
+        if (vo && vo.primitiveId && isFinite(vo.x) && isFinite(vo.y)) refreshTargets.push(vo);
+      }
+    }
+    for (const rv of refreshTargets) {
+      try {
+        await eda.pcb_PrimitiveVia.modify(rv.primitiveId, { x: rv.x, y: rv.y });
+        viasRefreshed += 1;
+      } catch (e) { /* 忽略单个刷新异常，不阻断落盘 */ }
+    }
+  }
   if (A.save !== false) {
     try { saved = await eda.pcb_Document.save(); } catch (e) { W.push('保存 PCB 失败：' + msgOf(e)); }
   }
@@ -1602,7 +1663,7 @@ try {
   return ok(await snapshot(), Object.assign({
     pcb: { board: board.name, uuid: pcbUuid }, dryRun: false, viaType,
     outcome: mutationOutcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction,
-    applied: Object.assign({ lines: createdLines, vias: createdVias, fills: createdFills, lineIds, viaIds, fillIds, lineOwners, viaOwners }, teardropsEnabled ? { teardrops: createdTeardrops } : {}),
+    applied: Object.assign({ lines: createdLines, vias: createdVias, viasRefreshed, fills: createdFills, lineIds, viaIds, fillIds, lineOwners, viaOwners }, teardropsEnabled ? { teardrops: createdTeardrops } : {}),
     cleared: { enabled: clearExisting, nets: Array.from(clearNetSet), lines: deletedLines, vias: deletedVias },
     saved,
     rules, clearance, engineeringClearance, drcAlignment, dryRunGate, officialDrc, releaseGate, quality, geometry: normalized,

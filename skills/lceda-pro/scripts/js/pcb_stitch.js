@@ -328,6 +328,7 @@ try {
   const comps = (await eda.pcb_PrimitiveComponent.getAll().catch(() => [])) || [];
   const antPats = (P.pour && P.pour.keepout && P.pour.keepout.categories && P.pour.keepout.categories.antenna && P.pour.keepout.categories.antenna.patterns) || ['^ANT', '^U_ANT', '^AE\\d', '^RF_?ANT'];
   const antMargin = (P.pour && P.pour.keepout && P.pour.keepout.categories && P.pour.keepout.categories.antenna && num(P.pour.keepout.categories.antenna.marginMil, 80)) || 80;
+  const seenPadIds = new Set();
   for (const c of comps) {
     const cid = c.getState_PrimitiveId();
     const des = String((c.getState_Designator && c.getState_Designator()) || '');
@@ -341,6 +342,8 @@ try {
     const pads = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(cid).catch(() => [])) || [];
     let unreadableCompPads = 0;
     for (const pad of pads) {
+      const pid = pad && pad.getState_PrimitiveId && pad.getState_PrimitiveId();
+      if (pid) seenPadIds.add(String(pid));
       const pg = padGeometry(pad, { fallbackLayer: compLayer });
       if (!pg.valid) {
         unreadableCompPads += 1;
@@ -355,7 +358,7 @@ try {
       const rawHole = padHoleDiaOf(pad, pg.raw, false, null);
       const isThroughHole = pg.isThroughHole || rawHole > 0;
       const holeDia = isThroughHole ? padHoleDiaOf(pad, pg.raw, true, box) : 0;
-      const padId = pad.getState_PrimitiveId && pad.getState_PrimitiveId();
+      const padId = pid;
       const padNumber = String((pad.getState_PadNumber && pad.getState_PadNumber()) || '');
       obstacles.pads.push({ id: padId, des, padNumber, x: px, y: py, box, hw, hh, r: pr, holeR: holeDia / 2, isThroughHole, net: pnet, layerIds: lIds });
       if (pnet === gndNet) {
@@ -369,6 +372,47 @@ try {
     }
     if (unreadableCompPads > 0) {
       W.push('器件 ' + des + ' 有 ' + unreadableCompPads + '/' + pads.length + ' 个焊盘几何读不到真实尺寸，已跳过且未使用默认 18mil 假尺寸');
+    }
+  }
+  // v5.9.2：补充板级独立焊盘/安装孔（如板角 M3 孔，不在任何器件引脚下）与非金属化通孔（NPTH），防网格/板边缝合孔落入大螺孔！
+  let standaloneHolesChecked = 0;
+  if (eda.pcb_PrimitivePad && typeof eda.pcb_PrimitivePad.getAll === 'function') {
+    const freePads = (await eda.pcb_PrimitivePad.getAll().catch(() => [])) || [];
+    for (const pad of freePads) {
+      const pid = pad && pad.getState_PrimitiveId && pad.getState_PrimitiveId();
+      if (pid && seenPadIds.has(String(pid))) continue;
+      if (pid) seenPadIds.add(String(pid));
+      const pg = padGeometry(pad, { fallbackLayer: 12 });
+      if (!pg.valid) continue;
+      const px = pg.x, py = pg.y;
+      const pnet = String((pad.getState_Net && pad.getState_Net()) || '');
+      const lIds = Array.isArray(pg.layerIds) && pg.layerIds.length ? pg.layerIds : [1, 2];
+      const box = pg.bbox;
+      const hw = pg.width / 2, hh = pg.height / 2;
+      const pr = Math.max(hw, hh);
+      const rawHole = padHoleDiaOf(pad, pg.raw, false, null);
+      const isThroughHole = pg.isThroughHole || rawHole > 0 || pr >= 45;
+      const holeDia = isThroughHole ? Math.max(padHoleDiaOf(pad, pg.raw, true, box), rawHole) : 0;
+      const padNumber = String((pad.getState_PadNumber && pad.getState_PadNumber()) || pid || 'HOLE');
+      obstacles.pads.push({ id: pid, des: '(board)', padNumber, x: px, y: py, box, hw, hh, r: pr, holeR: holeDia / 2, isThroughHole, net: pnet, layerIds: lIds });
+      standaloneHolesChecked += 1;
+      if (pnet === gndNet) {
+        groundPads.push({ id: pid, des: '(board)', designator: '(board)', padNumber, pad: padNumber, net: pnet, x: px, y: py, box, hw, hh, layerIds: lIds, isThroughHole });
+        if (isThroughHole) skippedThtGndPads += 1;
+      }
+    }
+  }
+  if (eda.pcb_PrimitiveHole && typeof eda.pcb_PrimitiveHole.getAll === 'function') {
+    const freeHoles = (await eda.pcb_PrimitiveHole.getAll().catch(() => [])) || [];
+    for (const h of freeHoles) {
+      const hx = num(h && h.getState_X && h.getState_X(), NaN);
+      const hy = num(h && h.getState_Y && h.getState_Y(), NaN);
+      const hd = num((h && h.getState_Diameter && h.getState_Diameter()) || (h && h.getState_HoleDiameter && h.getState_HoleDiameter()), 0);
+      if (!isFinite(hx) || !isFinite(hy) || !(hd > 0)) continue;
+      const hr = hd / 2;
+      const hid = String((h && h.getState_PrimitiveId && h.getState_PrimitiveId()) || 'NPTH');
+      obstacles.pads.push({ id: hid, des: '(hole)', padNumber: hid, x: hx, y: hy, box: { minX: hx - hr, maxX: hx + hr, minY: hy - hr, maxY: hy + hr }, hw: hr, hh: hr, r: hr, holeR: hr, isThroughHole: true, net: '', layerIds: [1, 2] });
+      standaloneHolesChecked += 1;
     }
   }
   const lines = (await eda.pcb_PrimitiveLine.getAll().catch(() => [])) || [];
@@ -595,7 +639,7 @@ try {
   // ---------- 写入过孔与 GND 焊盘引线（原子命令组） ----------
   const created = [], failed = [];
   const createdStubRecords = [];
-  let createdStubs = 0, rebuilt = null, saved = null;
+  let createdStubs = 0, viasRefreshed = 0, rebuilt = null, saved = null;
   let afterRats = null;
   let actualImproved = null;
   if (!dryRun && planned.length) {
@@ -631,6 +675,34 @@ try {
         created, failed, groundLoop: makeGroundLoop(null, beforeGraph, null),
         outcome: resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' }).outcome, retryAllowed: false, nextAction: 'READBACK_BEFORE_ANY_RETRY',
       });
+    }
+    // v5.9.2：缝合后、重建覆铜与飞线回读之前，原地 modify 刷新全板/本批过孔，彻底消除 EDA 实时窗口的 0 长度假开路
+    if (A.refreshVias !== false && eda.pcb_PrimitiveVia && typeof eda.pcb_PrimitiveVia.modify === 'function') {
+      const seenRefresh = new Set();
+      const refreshList = [];
+      for (const v of created) {
+        if (v && v.id && isFinite(v.x) && isFinite(v.y) && !seenRefresh.has(v.id)) {
+          seenRefresh.add(v.id);
+          refreshList.push({ id: v.id, x: v.x, y: v.y });
+        }
+      }
+      if (A.refreshAllVias !== false) {
+        for (const ev of existingVias) {
+          const id = ev && ev.getState_PrimitiveId && ev.getState_PrimitiveId();
+          const x = num(ev && ev.getState_X && ev.getState_X(), NaN);
+          const y = num(ev && ev.getState_Y && ev.getState_Y(), NaN);
+          if (id && isFinite(x) && isFinite(y) && !seenRefresh.has(id)) {
+            seenRefresh.add(id);
+            refreshList.push({ id, x, y });
+          }
+        }
+      }
+      for (const rv of refreshList) {
+        try {
+          await eda.pcb_PrimitiveVia.modify(rv.id, { x: rv.x, y: rv.y });
+          viasRefreshed += 1;
+        } catch (e) { /* 忽略单个刷新异常 */ }
+      }
     }
     if (A.rebuildPour !== false && created.length && eda.pcb_PrimitivePour && typeof eda.pcb_PrimitivePour.rebuildAllCopperRegions === 'function') {
       try { writeAttempted = true; const r = await eda.pcb_PrimitivePour.rebuildAllCopperRegions(); rebuilt = { count: Array.isArray(r) ? r.length : 0 }; } catch (e) { writeUncertain = true; W.push('重算覆铜失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
@@ -725,7 +797,7 @@ try {
     outcome: mutationOutcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction,
     pcb: { board: board.name, uuid: pcbUuid }, net: gndNet, dryRun, modes,
     via: { holeMil: hole, diameterMil: dia, viaType, holeToHoleFloorMil: holeToHoleFloor, allowViaInPad },
-    counts: { planned: planned.length, created: created.length, failed: failed.length, gndStubsCreated: dryRun ? plannedStubs.length : createdStubs, smdGndPadsChecked: smdGndPads.length, thtGndPadsSkipped: skippedThtGndPads, highSpeedViasChecked: hsVias.length, byMode },
+    counts: { planned: planned.length, created: created.length, failed: failed.length, viasRefreshed, gndStubsCreated: dryRun ? plannedStubs.length : createdStubs, smdGndPadsChecked: smdGndPads.length, thtGndPadsSkipped: skippedThtGndPads, standaloneHolesChecked, highSpeedViasChecked: hsVias.length, byMode },
     vias: (dryRun ? planned : created).slice(0, Math.max(1, num(A.maxItems, 200))),
     rebuilt, saved, readback, groundLoop,
   }, '缝合地孔完成：' + (dryRun ? '预计 ' + planned.length : '创建 ' + created.length) + ' 个 GND 孔（孤岛恢复 ' + byMode.islandRecovery + ' / 地焊盘下地 ' + byMode.gndPadVia + ' / 伴随回流 ' + byMode.returnVia + ' / 板边 ' + byMode.perimeter + ' / 网格 ' + byMode.grid + '）');

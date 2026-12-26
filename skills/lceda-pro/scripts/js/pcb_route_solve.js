@@ -343,8 +343,19 @@ function solveMultiStrategy(input, autoMeta) {
     const order = candidate.stats && candidate.stats.routeOrder ? candidate.stats.routeOrder.slice() : [];
     if (candidate.stats) delete candidate.stats.routeOrder;
     const viaPenalty = num(options.viaPenaltyMil, 180), turnPenalty = num(options.turnPenaltyMil, 25);
+    const origLayers = Array.isArray(originalOpts.layers) && originalOpts.layers.length ? originalOpts.layers.map(Number) : [1, 2];
+    const primaryLayerId = originalOpts.primaryLayer != null ? Number(originalOpts.primaryLayer) : (origLayers.includes(1) ? 1 : origLayers[0]);
+    const bottomFactor = num(originalOpts.bottomCostFactor, 1.6);
     let cost = 0;
     for (const s of candidate.solved || []) cost += num(s.lengthMil, 0) + num(s.viaCount, 0) * viaPenalty + num(s.turns, 0) * turnPenalty;
+    // v5.9.1：2 层板策略选优纳入底层护地惩罚，防止用高过孔/大面积底层割地方案压过顶层整齐河道方案
+    if (origLayers.length === 2 && bottomFactor > 1) {
+      let botLen = 0;
+      for (const rt of candidate.routes || []) {
+        if (Number(rt.layer) !== primaryLayerId) botLen += polylineLength(rt.points);
+      }
+      cost += botLen * (bottomFactor - 1);
+    }
     cost = round3(cost);
     const failedCount = (candidate.failed || []).length;
     attempts.push({
@@ -631,7 +642,7 @@ function solveCore(input) {
     heuristicWeight: 1.05,
     corridorFirst: true,
     corridorMarginMil: 240,
-    ripUp: true, ripUpDetourRatio: 1.8, ripUpRounds: 6, ripUpMaxBlockers: 4,
+    ripUp: true, ripUpDetourRatio: 1.8, ripUpRounds: 8, ripUpMaxBlockers: 4,
     allowBusGroup: false, busViaLengthMil: 20, busMaxDeltaMil: 200, diffPairMaxSkewMil: 20, busPitchMil: 30, busSerpentine: true,
     negotiation: true, negotiationHistoryIncrement: 1, historyWeight: 0.35, presentPenaltyMil: 40,
     multiStrategy: false, strategyRetries: 3, holeToHoleMil: 10,
@@ -641,6 +652,7 @@ function solveCore(input) {
   // negotiation:false 是完整 v5.6 兼容开关：不增加返回字段、不启用 v5.7 默认后处理。
   // 这样旧调用方可逐字段复现，而不必逐个关闭本版新增能力。
   const legacyV56 = opts.negotiation === false;
+  if (legacyV56 && !(inp.options && inp.options.ripUpRounds !== undefined)) opts.ripUpRounds = 6;
   const negotiationOn = !legacyV56;
   const historyIncrement = Math.max(0, num(opts.negotiationHistoryIncrement, num(opts.historyIncrement, 1)));
   const historyWeight = Math.max(0, num(opts.historyWeight, 0.35));
@@ -776,13 +788,36 @@ function solveCore(input) {
     for (let ix = 0; ix < nx; ix++, c++) { cellX[c] = ix; cellY[c] = iy; }
   }
   const allLayerIndices = layers.map((_, i) => i);
+  // v5.9.2：规范化焊盘所属铜层 —— 嘉立创 EDA 中 layer=12 代表 Multi-Layer（THT 贯通全层），
+  // 不可直接把 12 当单铜层落线，也不能把 [12] 过滤成空数组漏掉 THT 焊盘避障。
+  const padCopperLayerIndices = (p) => {
+    if (!p) return allLayerIndices;
+    if (Array.isArray(p.layerIds) && p.layerIds.length) {
+      if (p.layerIds.some((id) => Number(id) === 12)) return allLayerIndices;
+      const mapped = p.layerIds.map((id) => layerIdx.get(Number(id))).filter((v) => v != null);
+      if (mapped.length) return mapped;
+    }
+    if (p.layer != null) {
+      if (Number(p.layer) === 12) return allLayerIndices;
+      if (layerIdx.has(Number(p.layer))) return [layerIdx.get(Number(p.layer))];
+    }
+    return allLayerIndices;
+  };
+  const padTerminalCopperLayer = (p, fallbackLyr) => {
+    const fb = layers.includes(Number(fallbackLyr)) ? Number(fallbackLyr) : layers[0];
+    if (!p) return fb;
+    if (Array.isArray(p.layerIds) && p.layerIds.length) {
+      if (p.layerIds.some((id) => Number(id) === 12)) return fb;
+      const valid = p.layerIds.map(Number).filter((id) => layers.includes(id));
+      if (valid.length === 1) return valid[0];
+      if (valid.length > 1) return valid.includes(fb) ? fb : valid[0];
+    }
+    if (p.layer != null && Number(p.layer) !== 12 && layers.includes(Number(p.layer))) return Number(p.layer);
+    return fb;
+  };
   // 预解析每个焊盘和禁布区的层索引与半宽，避免每次 buildBlocked 重复分配数组
   const padMeta = pads.map((p) => {
-    let lis;
-    if (Array.isArray(p.layerIds) && p.layerIds.length === 1) lis = [layerIdx.get(Number(p.layerIds[0]))].filter((v) => v != null);
-    else if (p.layer != null && Array.isArray(p.layerIds) && p.layerIds.length > 1) lis = allLayerIndices;
-    else if (p.layer != null && layerIdx.has(Number(p.layer))) lis = [layerIdx.get(Number(p.layer))];
-    else lis = allLayerIndices;
+    const lis = padCopperLayerIndices(p);
     return { net: p.net || '', x: p.x, y: p.y, hw: num(p.width, 20) / 2, hh: num(p.height, 20) / 2, lis };
   });
   const keepoutMeta = routeDrc.normalizeKeepouts(keepouts, layers).map((nk) => {
@@ -790,17 +825,45 @@ function solveCore(input) {
     const lis = kLayers.map((Lr) => layerIdx.get(Number(Lr))).filter((v) => v != null);
     return Object.assign({}, nk, { lis });
   });
+  // v5.9.1 / v5.9.2：预解析全板 pad->padExit 扇出走廊（同时兼容 designator/padNumber 与 comp/pad 字段，
+  // 跨批次保护尚未连出铜线的全部异网未布密脚逃逸通道，避免先布批次拦腰切断后布引脚）
+  const padExitStubs = [];
+  if (!legacyV56 && padExits.length && opts.reserveEscapeCorridors !== false) {
+    const padByKey = new Map();
+    for (const p of pads) {
+      const des = p && (p.designator != null ? p.designator : p.comp);
+      const pn = p && (p.padNumber != null ? p.padNumber : p.pad);
+      if (des != null && pn != null) padByKey.set(String(des) + '#' + String(pn), p);
+    }
+    for (const e of padExits) {
+      const des = e && (e.designator != null ? e.designator : e.comp);
+      const pn = e && (e.padNumber != null ? e.padNumber : e.pad);
+      if (des == null || pn == null || !isFinite(e.exitX) || !isFinite(e.exitY)) continue;
+      const p = padByKey.get(String(des) + '#' + String(pn));
+      if (!p || !p.net || typeof p.x !== 'number' || typeof p.y !== 'number') continue;
+      const lyrId = padTerminalCopperLayer({ layer: e.layer != null ? e.layer : p.layer, layerIds: p.layerIds }, layers[0]);
+      const li = layerIdx.get(lyrId);
+      if (li == null) continue;
+      if (Math.hypot(e.exitX - p.x, e.exitY - p.y) < 1) continue;
+      padExitStubs.push({ net: String(p.net), li, x1: p.x, y1: p.y, x2: Number(e.exitX), y2: Number(e.exitY) });
+    }
+  }
+  const escapeCorridorPenalty = Math.max(0, num(opts.escapeCorridorPenaltyMil, 500));
+  const routedNetsSet = new Set();
 
   // 每个方向的前进步长（按层乘底层系数）；方向表必须与 dirIndex 的顺序一致
-  // 2 层板底层（layers[1]）承担完整参考地，乘 bottomFactor 抑制长跳线；
-  // 4+ 层板专用信号内层不按 2 层底面割地罚分（仅 L===2 时对非顶层生效）。
+  // v5.9.1：2 层板主层固定为 Layer 1（或显式 primaryLayer），不再随 multiStrategy 反转 layers 导致顶/底层惩罚倒置；
+  // 4+ 层板专用信号内层不按 2 层底面割地罚分（仅 L===2 时对非主层生效）。
+  const primaryLayerId = (!legacyV56 && opts.primaryLayer != null)
+    ? Number(opts.primaryLayer)
+    : (!legacyV56 && layers.includes(1) ? 1 : layers[0]);
   const DIRS = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
   const DX = [1, 1, 0, -1, -1, -1, 0, 1];
   const DY = [0, 1, 1, 1, 0, -1, -1, -1];
   const layerFactor = new Float32Array(L);
   const stepByLayer = new Float32Array(L * 8);
   for (let li = 0; li < L; li++) {
-    const fac = (L === 2 && layers[li] !== layers[0]) ? bottomFactor : 1;
+    const fac = (L === 2 && layers[li] !== primaryLayerId) ? bottomFactor : 1;
     layerFactor[li] = fac;
     for (let d = 0; d < 8; d++) stepByLayer[li * 8 + d] = grid * (d & 1 ? Math.SQRT2 : 1) * fac;
   }
@@ -1105,6 +1168,37 @@ function solveCore(input) {
       }
     }
 
+    // v5.9.1：为尚未布通的异网密脚 pad->padExit 扇出走廊加软避让惩罚（不硬封锁、不死锁），
+    // 半径含两线半宽之和（clearance + widthMil + traceSafety），避免先布线在 10~11mil 处擦边逼死邻脚逃逸，
+    // 让先布的线顺着引脚外侧自然错阶走出平行河道，不再拦腰切断后布引脚导致 escapeFailed。
+    if (!legacyV56 && escapeCorridorPenalty > 0 && padExitStubs.length) {
+      const invGrid = 1 / grid;
+      const r = clearance + widthMil + traceSafety;
+      const r2 = r * r;
+      for (let si = 0; si < padExitStubs.length; si++) {
+        const st = padExitStubs[si];
+        if (st.net === net || routedNetsSet.has(st.net)) continue;
+        const bx1 = (st.x1 < st.x2 ? st.x1 : st.x2) - r, bx2 = (st.x1 > st.x2 ? st.x1 : st.x2) + r;
+        const by1 = (st.y1 < st.y2 ? st.y1 : st.y2) - r, by2 = (st.y1 > st.y2 ? st.y1 : st.y2) + r;
+        let ix1 = Math.ceil((bx1 - ox) * invGrid), ix2 = Math.floor((bx2 - ox) * invGrid);
+        let iy1 = Math.ceil((by1 - oy) * invGrid), iy2 = Math.floor((by2 - oy) * invGrid);
+        if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+        if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
+        if (ix1 > ix2 || iy1 > iy2) continue;
+        const base = st.li * N;
+        for (let iy = iy1; iy <= iy2; iy++) {
+          const wy = oy + iy * grid;
+          const row = base + iy * nx;
+          for (let ix = ix1; ix <= ix2; ix++) {
+            if (blocked[row + ix]) continue;
+            if (distToSegmentSq(ox + ix * grid, wy, st.x1, st.y1, st.x2, st.y2) < r2) {
+              if (nearPen[row + ix] < escapeCorridorPenalty) nearPen[row + ix] = escapeCorridorPenalty;
+            }
+          }
+        }
+      }
+    }
+
     // v5.3：viaClearanceStrict 默认 true。过孔按盘半径(viaDiameterMil/2)+clearance 全层严格避障，
     // 且不对 viaBlocked 做端点焊盘豁免（防止 20mil 过孔直接压在 20mil 间距 SMD 焊盘中心造成邻盘短路/间距违规）。
     if (L > 1 && viaClearanceStrict) {
@@ -1114,6 +1208,33 @@ function solveCore(input) {
         let u = 0;
         for (let li = 0; li < L; li++) if (viaBlocked[li * N + i]) { u = 1; break; }
         viaUnsafe[i] = u;
+      }
+      // v5.9.1：禁止在尚未布通的异网密脚 pad->padExit 逃逸走廊内打过孔（否则 20mil 过孔会直接堵死相邻 0.5mm 脚的扇出，形成 staggered 错排扇出孔）
+      if (!legacyV56 && padExitStubs.length) {
+        const invGrid = 1 / grid;
+        const rVia = clearance + viaDiameterMil / 2 + widthMil / 2 + 0.25;
+        const rVia2 = rVia * rVia;
+        for (let si = 0; si < padExitStubs.length; si++) {
+          const st = padExitStubs[si];
+          if (st.net === net || routedNetsSet.has(st.net)) continue;
+          const bx1 = (st.x1 < st.x2 ? st.x1 : st.x2) - rVia, bx2 = (st.x1 > st.x2 ? st.x1 : st.x2) + rVia;
+          const by1 = (st.y1 < st.y2 ? st.y1 : st.y2) - rVia, by2 = (st.y1 > st.y2 ? st.y1 : st.y2) + rVia;
+          let ix1 = Math.ceil((bx1 - ox) * invGrid), ix2 = Math.floor((bx2 - ox) * invGrid);
+          let iy1 = Math.ceil((by1 - oy) * invGrid), iy2 = Math.floor((by2 - oy) * invGrid);
+          if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
+          if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
+          if (ix1 > ix2 || iy1 > iy2) continue;
+          for (let iy = iy1; iy <= iy2; iy++) {
+            const wy = oy + iy * grid;
+            const row = iy * nx;
+            for (let ix = ix1; ix <= ix2; ix++) {
+              if (viaUnsafe[row + ix]) continue;
+              if (distToSegmentSq(ox + ix * grid, wy, st.x1, st.y1, st.x2, st.y2) < rVia2) {
+                viaUnsafe[row + ix] = 1;
+              }
+            }
+          }
+        }
       }
     } else if (L > 1) {
       viaUnsafe.fill(0);
@@ -1139,6 +1260,20 @@ function solveCore(input) {
       if (blocked[base + iy * nx + ix]) return false;
     }
     return true;
+  }
+
+  // v5.9.1：pad->padExit 逃逸段精确连续几何避障校验（消除 0.5mm 密脚在 5mil 粗网格采样 + 斜段 traceSafety 下的量化误杀，同时严格拦截真碰撞）
+  function escapeSegmentClear(li, net, widthMil, ax0, ay0, bx, by) {
+    if (bx < box.minX + boardMargin - 1e-6 || bx > box.maxX - boardMargin + 1e-6 ||
+        by < box.minY + boardMargin - 1e-6 || by > box.maxY - boardMargin + 1e-6) {
+      return false;
+    }
+    const vs = routeGeom.segmentViolations(
+      { net, layer: layers[li], widthMil, a: [ax0, ay0], b: [bx, by] },
+      { pads, lines: existLines, vias: existVias, keepouts: keepoutMeta, boardBox: null },
+      { clearanceMil: clearance },
+    );
+    return vs.length === 0;
   }
 
   // 在当前障碍格下，从格点 node 到真实终点 goal 找一个合法 45° 小连接。
@@ -1409,6 +1544,7 @@ function solveCore(input) {
 
   function addRecordCopperToExist(rec) {
     if (!rec.ok) return;
+    if (rec.net) routedNetsSet.add(String(rec.net));
     for (const r of rec.netRoutes) for (let i = 1; i < r.points.length; i++) {
       existLines.push({ net: r.net, layer: r.layer, x1: r.points[i - 1][0], y1: r.points[i - 1][1], x2: r.points[i][0], y2: r.points[i][1], width: r.widthMil });
     }
@@ -1419,6 +1555,7 @@ function solveCore(input) {
   function rebuildExistWith(names) {
     existLines.length = 0;
     existVias.length = 0;
+    routedNetsSet.clear();
     for (const l of baseExistLines) existLines.push(l);
     for (const v of baseExistVias) existVias.push(v);
     for (const n of names) {
@@ -1453,7 +1590,7 @@ function solveCore(input) {
         if (netPads.length && wps.length) {
           let bestP = netPads[0], bestD = Infinity;
           for (const p of netPads) { const d = Math.hypot(p.x - wps[0].x, p.y - wps[0].y); if (d < bestD) { bestD = d; bestP = p; } }
-          if (bestD > 1e-3) chain.push({ x: bestP.x, y: bestP.y, layer: (Array.isArray(bestP.layerIds) && bestP.layerIds.length === 1) ? bestP.layerIds[0] : (bestP.layer != null ? bestP.layer : defaultLyr), designator: bestP.designator, padNumber: bestP.padNumber });
+          if (bestD > 1e-3) chain.push({ x: bestP.x, y: bestP.y, layer: padTerminalCopperLayer(bestP, defaultLyr), designator: bestP.designator, padNumber: bestP.padNumber });
         }
       }
       for (const wp of wps) chain.push(wp);
@@ -1464,7 +1601,7 @@ function solveCore(input) {
           const lastWp = wps[wps.length - 1];
           let bestP = netPads[0], bestD = Infinity;
           for (const p of netPads) { const d = Math.hypot(p.x - lastWp.x, p.y - lastWp.y); if (d < bestD) { bestD = d; bestP = p; } }
-          if (bestD > 1e-3) chain.push({ x: bestP.x, y: bestP.y, layer: (Array.isArray(bestP.layerIds) && bestP.layerIds.length === 1) ? bestP.layerIds[0] : (bestP.layer != null ? bestP.layer : defaultLyr), designator: bestP.designator, padNumber: bestP.padNumber });
+          if (bestD > 1e-3) chain.push({ x: bestP.x, y: bestP.y, layer: padTerminalCopperLayer(bestP, defaultLyr), designator: bestP.designator, padNumber: bestP.padNumber });
         }
       }
       if (chain.length < 2) {
@@ -1473,10 +1610,13 @@ function solveCore(input) {
       for (let wi = 0; wi + 1 < chain.length; wi++) edges.push([chain[wi], chain[wi + 1]]);
     } else {
       let terminals = [];
-      if (req.from && req.to) terminals = [req.from, req.to];
+      if (req.from && req.to) terminals = [
+        Object.assign({}, req.from, { layer: padTerminalCopperLayer(req.from, primaryLayerId) }),
+        Object.assign({}, req.to, { layer: padTerminalCopperLayer(req.to, primaryLayerId) }),
+      ];
       else terminals = pads.filter((p) => p.net === net).map((p) => ({
         x: p.x, y: p.y,
-        layer: (Array.isArray(p.layerIds) && p.layerIds.length === 1) ? p.layerIds[0] : (p.layer != null ? p.layer : layers[0]),
+        layer: padTerminalCopperLayer(p, primaryLayerId),
         designator: p.designator, padNumber: p.padNumber,
       }));
       if (terminals.length < 2) {
@@ -1542,7 +1682,10 @@ function solveCore(input) {
       const sLi = layerIdx.has(Number(start.layer)) ? layerIdx.get(Number(start.layer)) : 0;
       const gLi = layerIdx.has(Number(goal.layer)) ? layerIdx.get(Number(goal.layer)) : 0;
       // pad center -> escape anchor 是候选的一部分，必须整段避障，不能只豁免两个端点。
-      if ((aExit && !segmentClear(sLi, a.x, a.y, aExit.x, aExit.y)) || (bExit && !segmentClear(gLi, bExit.x, bExit.y, b.x, b.y))) {
+      // v5.9.1：改用精确连续几何校验（legacyV56 保留旧格点采样以维持逐字段兼容），消除 0.5mm 密脚的 5mil 网格量化误杀。
+      const aEscOk = !aExit || (legacyV56 ? segmentClear(sLi, a.x, a.y, aExit.x, aExit.y) : escapeSegmentClear(sLi, net, widthMil, a.x, a.y, aExit.x, aExit.y));
+      const bEscOk = !bExit || (legacyV56 ? segmentClear(gLi, bExit.x, bExit.y, b.x, b.y) : escapeSegmentClear(gLi, net, widthMil, bExit.x, bExit.y, b.x, b.y));
+      if (!aEscOk || !bEscOk) {
         failItem = { net, code: 'escapeFailed', reason: '逃逸段穿过异网焊盘/铜/禁布区，未生成非法候选' };
         netOk = false; break;
       }

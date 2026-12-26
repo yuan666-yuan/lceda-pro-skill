@@ -121,7 +121,7 @@ const DEFAULTS = {
     costWeights: {
       overlap: 1000000000, outOfBounds: 1000000000, keepout: 1000000, zone: 1000000, edge: 1000000,
       decouplingDistanceMil: 0.5, crystalDistanceMil: 0.8, stickyDistanceMil: 0.08,
-      compactnessMil: 0.15,
+      compactnessMil: 0.06,
     },
     decouplingMaxDistanceMil: 100, crystalMaxDistanceMil: 150,
     silkscreen: {
@@ -965,7 +965,7 @@ try {
     const envH = isFinite(compEnvMinY) ? Math.max(0, compEnvMaxY - compEnvMinY) : 0;
     const envelopeHalfPerimMil = envW + envH;
     const envelopeAreaSqMil = envW * envH;
-    const compactnessWeight = Math.max(0, num(costWeights.compactnessMil, 0.15));
+    const compactnessWeight = Math.max(0, num(costWeights.compactnessMil, 0.06));
     const compactnessPenaltyMil = envelopeHalfPerimMil * compactnessWeight;
     const hardViolations = ov.pairs + ov.oob + keepoutViolations + zoneViolations + edgeViolations;
     const cost = hp + cr * crossingPenalty + congestion.cost + compactnessPenaltyMil
