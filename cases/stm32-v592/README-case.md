@@ -25,4 +25,4 @@
 | run-report-v592.md | 本次运行报告 |
 | README-case.md | 本说明 |
 
-> 注：原工程位于桌面 STM32CoreBoard 文件夹，本包为复制件，原文件未改动。
+
