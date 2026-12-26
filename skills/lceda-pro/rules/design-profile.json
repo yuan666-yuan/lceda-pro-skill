@@ -152,7 +152,10 @@
   "widthMil": {
     "signal": 6,
     "power": 16,
+    "powerTrunkRecommended": 24,
+    "powerInput5VRecommended": 28,
     "ground": 16,
+    "gndStubRecommended": 18,
     "highCurrent": 24,
     "switching": 24,
     "highSpeed": 8,
@@ -199,6 +202,7 @@
       "viaType": 0,
       "gndPadVia": true,
       "gndPadViaMaxDistMil": 55,
+      "gndStubWidthMil": 18,
       "spacing": 140,
       "gridSpacing": 260,
       "edgeInsetMil": 40,
@@ -230,7 +234,7 @@
     "legalizeSearchStepMil": 20,
     "allowRotation": true,
     "allowConnectorRotation": true,
-    "allowIcRotation": true,
+    "allowIcRotation": false,
     "uniformPassiveOrientation": true,
     "orientGndPadOutward": true,
     "crossingPenaltyMil": 45,
@@ -352,7 +356,8 @@
       "edge": 1000000,
       "decouplingDistanceMil": 0.5,
       "crystalDistanceMil": 0.8,
-      "stickyDistanceMil": 0.08
+      "stickyDistanceMil": 0.08,
+      "compactnessMil": 0.06
     },
     "silkscreen": {
       "autoTidy": true,
@@ -393,7 +398,8 @@
     "highSpeedSpacingFactor": 3,
     "crosstalkParallelMinMil": 80,
     "busRiverMaxBundle": 5,
-    "gndPourChannelMinMil": 24,
+    "gndPourChannelMinMil": 28,
+    "preferParametricRiver": true,
     "layerDirections": {
       "1": "H",
       "2": "V"
@@ -484,7 +490,9 @@
             5
           ],
           "marginMil": 15,
-          "excludePads": true
+          "excludePads": true,
+          "innerBodyOnly": true,
+          "padGapMil": 6
         },
         "inductor": {
           "patterns": [
@@ -503,7 +511,9 @@
             5
           ],
           "marginMil": 15,
-          "excludePads": true
+          "excludePads": true,
+          "innerBodyOnly": true,
+          "padGapMil": 6
         },
         "mountingHole": {
           "patterns": [

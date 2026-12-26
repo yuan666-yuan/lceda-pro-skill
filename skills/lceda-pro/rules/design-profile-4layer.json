@@ -230,7 +230,7 @@
     "legalizeSearchStepMil": 20,
     "allowRotation": true,
     "allowConnectorRotation": true,
-    "allowIcRotation": true,
+    "allowIcRotation": false,
     "uniformPassiveOrientation": true,
     "orientGndPadOutward": true,
     "crossingPenaltyMil": 40,
@@ -352,7 +352,8 @@
       "edge": 1000000,
       "decouplingDistanceMil": 0.5,
       "crystalDistanceMil": 0.8,
-      "stickyDistanceMil": 0.08
+      "stickyDistanceMil": 0.08,
+      "compactnessMil": 0.06
     },
     "silkscreen": {
       "autoTidy": true,
@@ -500,7 +501,9 @@
             5
           ],
           "marginMil": 15,
-          "excludePads": true
+          "excludePads": true,
+          "innerBodyOnly": true,
+          "padGapMil": 6
         },
         "inductor": {
           "patterns": [
@@ -519,7 +522,9 @@
             5
           ],
           "marginMil": 15,
-          "excludePads": true
+          "excludePads": true,
+          "innerBodyOnly": true,
+          "padGapMil": 6
         },
         "mountingHole": {
           "patterns": [
