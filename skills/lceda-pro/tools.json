@@ -1,7 +1,7 @@
 {
   "skill": "lceda-pro",
-  "version": "5.9.0",
-  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.9.0 全面升级版）：32 个零依赖工具（23 画布/Source API + 9 离线 Node）+ 45 个可选离线 Python 辅助脚本与 43 项审板；含求解器三修、VIA_DEDUP_CONFLICT 降级、统一 keepout、5mil 裁剪网格、四层内层平面、布局四修、可选圆弧走线、嘉立创官方阻抗桥接与 Gerber 轻量 LVS；保留显式手工落线、异网间距门禁与人工确认闭环。",
+  "version": "5.9.2",
+  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.9.2 河道优先与实机零错闭环版）：32 个零依赖工具（23 画布/Source API + 9 离线 Node）+ 45 个可选离线 Python 辅助脚本与 43 项审板；融合 v3.3/v5.1 实机美学经验，新增参数化平行河道与孤立 GND 搜索库 route_river_kit.js、过孔实时连通刷新（消幽灵开路）、内本体禁布防切出线、独立安装孔避让与 THT 12 层修复。",
   "transport": {
     "cli": "lceda-pro",
     "sessionCommand": "lceda-pro open --path <project> --headless",

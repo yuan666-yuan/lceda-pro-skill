@@ -3,14 +3,12 @@
 # 宿主 Agent 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
 name: lceda-pro
 author: yuan666-yuan
-version: 5.9.0
+version: 5.9.2
 description: >-
-  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.9.0 全面升级版）：
+  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.9.2 河道优先与实机零错闭环版）：
   禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 32 个零依赖 Node 工具（23 画布/Source API + 9 离线 Node）、
-  45 个可选 Python 离线辅助脚本与 43 项审板。v5.9 新增：求解器三修（同网去重/严格45°/微短桩吸附）、
-  VIA_DEDUP_CONFLICT 三招降级与三处统一 keepout、heuristicWeight=1.05 回调与包围盒裁剪保 5mil 网格、
-  四层板内层默认平面策略与布局四修（旋转进循环/接口锁定/丝印分级/紧凑度项）、可选圆弧走线、
-  嘉立创官方阻抗计算神器/层压结构库桥接与 Gerber 轻量 LVS。
+  45 个可选 Python 离线辅助脚本与 43 项审板。v5.9.2 固化「河道优先、A* 兜底」三级布线（新增 route_river_kit.js 平行河道+孤立 GND 搜孔+0.01mil 校验）、
+  pcb_route/pcb_stitch 落盘自动 via.modify 实时刷新连通（消除实时窗口假开路）、晶振/电感内本体禁布防切焊盘出线、独立安装孔避让与 THT 12 层规范化。
 entry: SKILL.md
 toolsFile: tools.json
 

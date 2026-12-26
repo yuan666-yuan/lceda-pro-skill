@@ -1,20 +1,19 @@
 ---
 name: lceda-pro
 author: yuan666-yuan
-description: "嘉立创 EDA 自动化；零依赖 Node 32 工具 + 可选 45 Python 离线辅助，43 项审板。禁用官方自动布局/布线；关键网手工，普通网候选须 dryRun + 确认。v5.9：求解器三修、降级与统一 keepout、内层平面/布局四修、圆弧走线、官方阻抗桥接、Gerber 轻量 LVS。"
+description: "嘉立创 EDA 自动化；零依赖 Node 32 工具 + 45 Python 辅助，43 项审板。禁官方自动布局/布线；关键网手工，单调总线优先平行河道，杂线走求解器+dryRun确认。v5.9.2：河道优先+过孔实时刷新+内本体禁布+独立螺孔避让。"
 ---
 
-# 嘉立创 EDA 专业版自动化（官方 lceda-pro CLI · v5.9.0）
+# 嘉立创 EDA 专业版自动化（官方 lceda-pro CLI · v5.9.2）
 
 本 Skill 仅通过官方 `lceda-pro` CLI（`doctor / open / invoke / session / mode / doc / format`）与**零依赖 Node 脚本**操作原理图/PCB；**禁止**第三方桥接、GUI 点击与鼠标自动化。主流程不依赖 Python；`scripts/*.py` 为可选离线分析/审计辅助（缺 Python 时优雅降级）。
 
 > **硬性边界与强制约束**
-> 1. **双模式边界**：**抄画**忠实原图与指定料，不确定项必问用户并过 `spec_draft_validate.js` 清零 `uncertain`；**自主设计**先确认架构/选型/成本（`references/component-cost.md`）再建图，严禁编造料号参数。
-> 2. **禁用官方自动布局/自动布线**：严禁 `autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`。布局用 `pcb_place` 显式坐标；**关键网**（电源/地/开关/晶振/差分/高速/模拟）手工定路径；普通信号网走 `pcb_route_solve` 候选，须 `pcb_route dryRun:true` + 人工确认再落线。
-> 3. **规格从板读取**：用 `pcb_inspect` / `pcb_route_plan` 读板框/叠层；无板框先 `pcb_board_setup` dryRun 计划，确认后创建。
-> 4. **确认、备份与冻结约束**：改板前先只读 `plan` 确认，`implement` 自动备份；严禁擅改冻结器件/丝印/坐标，多地网（`GND`/`PGND`/`AGND`）严禁跨网混缝旁路保护/采样/隔离器件。
-> 5. **冲突裁决与增量恢复**：用户指令 > 本 `SKILL.md` > 参考规范；超时或部分失败先重读画布/网表仅补未完成项。
-> 6. **变更超时语义**：落盘 invoke 超时或无可靠回读一律 `outcome:"unknown"`、`retryAllowed:false`，禁自动重试；先只读回读确认未落盘才允许人工重发，回读一致才记 `outcome:"success"`。
+> 1. **双模式边界**：**抄画**忠实原图与指定料，不确定项必问用户并过 `spec_draft_validate.js` 清零 `uncertain`；**自主设计**先确认架构/选型/成本（`references/component-cost.md`）再建图，禁编造料号参数。
+> 2. **禁用官方自动布局/自动布线**：严禁 `autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`。布局用 `pcb_place`；关键网手工；单调总线优先 `scripts/lib/route_river_kit.js` 平行河道；仅杂线用 `pcb_route_solve` 候选，须 `pcb_route dryRun:true` + 人工确认再落线。
+> 3. **规格从板读取**：用 `pcb_inspect`/`pcb_route_plan` 读板框/叠层；无板框先 `pcb_board_setup` dryRun 计划。
+> 4. **确认、备份与冻结**：改板前先只读 `plan` 确认，`implement` 自动备份；禁擅改冻结器件/丝印/坐标，多地网（`GND`/`PGND`/`AGND`）严禁跨网混缝。
+> 5. **冲突裁决与超时语义**：用户指令 > 本 `SKILL.md` > 参考规范；落盘超时或无可靠回读一律 `outcome:"unknown"`、`retryAllowed:false`，禁自动重试，须先只读回读核对。
 
 ---
 
@@ -46,7 +45,7 @@ lceda-pro mode query
 | **自主设计原理图 / 选型控本** | `sch_probe_parts` → 方案确认 → `sch_from_spec`（`-Headless`）→ `run_drc(sch)` | `references/pre-design-ledger.md`、`references/schematic-rules.md`、`references/component-cost.md`、`references/electrical-audit.md` |
 | **看参考图抄画原理图** | `spec_draft_validate.js` → `sch_probe_parts` → `sch_from_spec`（`-Headless`） | `references/schematic-from-image.md`、`references/schematic-copy.md` |
 | **端到端 PCB（布局→布线→铺铜→审板→导出）** | `scripts/lceda-pcb-e2e.ps1`（两阶段 `plan` / `implement`） | `references/batch-routing.md`、`references/tools-reference.md`、`references/layout.md` |
-| **快速批量布线（普通信号 + 关键网骨架）** | `pcb_route_plan`（`-OutFile -Summary`）→ `pcb_route_solve.js`（`autoBatch`/`guidedRoutes`）→ `pcb_route`（`onlyMissing`） | `references/batch-routing.md`、`references/routing-guidelines.md` |
+| **分批工整布线（河道优先 + A\* 兜底）** | `pcb_route_plan`（`-OutFile -Summary`）→ 单调总线用 `scripts/lib/route_river_kit.js` → 零散杂线用 `pcb_route_solve.js` → `pcb_route` | `references/batch-routing.md`、`references/routing-guidelines.md` |
 | **工程计算（线宽/过孔/阻抗/间距/热/PDN）** | `node scripts/js/pcb_calc.js <cmd>`（`stackups`；`z0/zdiff --stackup`） | `references/engineering-calc.md`、`references/stackup-2-6.md`、`references/jlc-stackup-impedance.md` |
 | **离线走线门禁（RT-13 斜线 / 3W 间距）** | `node scripts/js/pcb_route_gate.js <file.json>` | `references/quality-gates.md`、`references/routing-guidelines.md` |
 | **同网弱接头 / 残尾 / 孤立过孔审计** | `node scripts/js/pcb_junction_audit.js <file.json>` 或 `pcb_review`（含第 37/38 项） | `references/tools-reference.md`、`references/quality-gates.md` |
@@ -68,22 +67,23 @@ lceda-pro mode query
 ```text
 【阶段一：只读规划】（默认不改器件、不画线）
   sync_to_pcb(可选) → pcb_inspect → pcb_place(dryRun:true) → pcb_route_plan
-  ═══▶ [人工确认：电源/大电流线宽、关键网、差分对、禁布区] ═══▶
+  ═══▶ [人工确认：电源/地线宽、关键网、禁布区] ═══▶
 
-【阶段二：确认落盘】（自动备份工程，单会话复用）
-  pcb_place(dryRun:false) → pcb_rules → pcb_diffpair → pcb_pour(action:keepout)
-  → 关键网手工定路径；普通信号网按批次跑 pcb_route_solve.js(离线, viaClearanceStrict:true)
-  → 每批：pcb_route(dryRun:true 含异网间距/短路拦截) → 人工确认 → pcb_route(confirmed:true)
-  → pcb_pour(action:pour) → pcb_stitch → pcb_pour(action:rebuild)
-  → pcb_review(43项,含弱接头/残尾/跨分割/酸角/爬电/散热孔/阻抗突变) → run_drc(target:pcb) → [均通过 + 投板签核 + 四方对账] → export_gerber/bom/pnp
+【阶段二：分阶段确认落盘】（自动备份，单会话复用；每阶段停下报指标看画布）
+  ① 示范核心：pcb_rules → pcb_pour(keepout内本体) → 晶振(0孔对称)+粗电源地+1组主河道 → 停下确认
+  ② 河道与杂线：单调总线优先 route_river_kit.js 平行河道 → 杂线 pcb_route_solve → pcb_route(dryRun→confirmed，自动 via.modify 实时刷新) → 停下确认
+  ③ 铺铜接地：pcb_pour(pour) → pcb_stitch(自动刷新+独立螺孔避让) → 孤立SMD地用 solveIsolatedGndPads 补孔 → rebuild
+  ④ 终检交付：pcb_review(43项) → run_drc(pcb) → [均通过+签核+四方对账] → export_gerber/bom/pnp
 ```
 
-### 3.2 布线提速铁律
+### 3.2 工整布线与提速铁律（v5.9.2 三级路由）
 
-1. **单会话 + 摘要落盘**：先 `open` 复用 `-Session -KeepSession`；`pcb_inspect`/`pcb_route_plan` 用 `-OutFile -Summary` 避免大 JSON 撑爆上下文。
-2. **先探测后建图**：陌生料号先 `sch_probe_parts` 并发拿齐引脚名再进 `sch_from_spec`。
-3. **求解器提速与降档顺序**：普通网用 `autoBatch:true` / 自动包围盒裁剪保 5mil 网格；关键网传 `guidedRoutes` 与 `autoNeckDown`。`viaClearanceStrict` 默认开；布不通按固定顺序降档重试：**① 先开 `multiStrategy` → ② 再放宽 `viaClearanceStrict` → ③ 最后才降线宽/间距口径**，每档降级必须留痕并在报告声明所用档位。
-4. **增量落盘 + 查现 API**：大参数走 `-ArgsFile`，重跑用 `onlyMissing:true`；冷门 API/格式现查 `lceda-pro doc api/format`。
+1. **单会话 + 摘要落盘**：复用 `-Session -KeepSession`；`pcb_inspect`/`pcb_route_plan` 用 `-OutFile -Summary`；大参数走 `-ArgsFile`，重跑用 `onlyMissing:true`。
+2. **三级布线（河道为主，A\* 仅兜底）**：
+   - **T1 关键网手工**：晶振 0 孔等长对称；2 层电源推荐 `5V 24–28mil` / `3V3 20–24mil`（密脚颈缩 `10–12mil`）/ SMD 地扇出 `16–18mil`。
+   - **T2 单调河道（禁直喂 A\*）**：MCU→排针等无交叉总线用 `scripts/lib/route_river_kit.js`（≥3W、统一 45° 倒角、组间留 `28–30mil` 顶层地通道、跨电源整排错位短跳线≤220mil、0.01mil 校验）。
+   - **T3 杂线补刀**：仅跨区杂线走 `pcb_route_solve`（≤2 孔/网，`viaClearanceStrict` 默认开；降档：先开 `multiStrategy` → 放宽 `viaClearanceStrict` → 降线宽/间距）。
+3. **分步停顿 + 先探测后建图**：陌生料号先 `sch_probe_parts`；严格按「示范核心 → 河道/杂线 → 铺铜 DRC」分段停下来看图确认，禁一口气闷头全跑完。
 
 ### 3.3 常用执行命令
 

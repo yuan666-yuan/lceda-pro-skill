@@ -3,5 +3,5 @@
   "author": "yuan666-yuan",
   "type": "commonjs",
   "description": "CommonJS scope for the bundled lceda-pro skill scripts (the host plugin package itself is ESM). This keeps scripts/js/*.js and scripts/test/*.js runnable with plain node from the installed plugin path.",
-  "version": "5.9.0"
+  "version": "5.9.2"
 }
