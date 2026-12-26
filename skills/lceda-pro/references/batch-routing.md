@@ -177,3 +177,31 @@ pcb_route_plan（全板，只读）
 - 同网过孔按 `holeToHoleMil` 默认 10mil 做孔边距去重；只能以合法 45°、非零长且满足原 clearance 的改接合并，否则 `VIA_DEDUP_CONFLICT`，不输出断线候选。统计见 `stats.dedup`。
 - `failed[]` 新增 `where` 与 `suggestedFix`；`ripUpNets` 只来自真实 rip-up history，无证据时为人工复核，不伪造挡路网。
 - `route_benchmark.js --v58` 在旧 7 板后追加 `dense-qfp-v58` 合成 2 层 52 普通网板（4mil/104 焊盘，标注合成）；`v58_dense_benchmark.js` 另跑 `dense-realistic-v58` 新档（6mil/276 焊盘/52 网，密度对照实机量级，仍为合成板）。失败网如实输出，不把合成板当实机证据。
+
+## 8. v5.9.1 密脚（STM32 0.5mm QFP）与布线工整度改良
+
+- **2 层主层锁定顶层（修复顶/底惩罚倒置）**：`multiStrategy` 中的 `reverse-layer-heuristic` 不再把 Layer 2（底层）误当主层；`layerFactor` 固定以 `primaryLayer`（默认 Layer 1）为主层、底层始终保持 `bottomCostFactor` 护地惩罚，策略选优代价同步计入底层长度额外惩罚，消除 75%+ 走线钻底层与过孔暴涨问题。
+- **未布密脚逃逸走廊软保护（`reserveEscapeCorridors` 默认开，`escapeCorridorPenaltyMil=500`）**：对尚未布通的异网 `pad → padExit` 扇出段施加软避让与禁止打孔区（半径 `clearance + viaDiameter/2 + width/2 + 0.25`），强制先布线顺引脚外侧错阶扇出、不再拦腰切断邻脚或紧贴邻脚打孔堵死逃逸。
+- **逃逸段精确连续几何避障**：`pad → padExit` 改用连续几何距离校验（不再叠加斜段 `traceSafety` 与 5mil 粗网格四舍五入偏移），消除 0.5mm 脚距合法直线扇出的 `escapeFailed` 误杀，同时严格拦截真碰撞。
+- **0.5mm 脚距微错位（`MICRO_STUB`）三级消除**：`route_postprocess.js` 补全平行微错位台阶（`dBefore === dAfter` 且中间夹 `<1mil` 45° 段，如 `0.707mil`）的相邻段对齐拉直（M3a）、焊盘内安全直线入盘（M3b）与锁定端点 45° S-jog 展宽（M3c），保持 `<1mil` 零容忍门禁不变，不再误杀已布通的 STM32 引脚。
+- **工整布线推荐**：STM32/密脚板优先按引脚物理顺位分小批（每批 5–12 网）提交求解器以维持平行总线河道；若单批仍需极简清爽画风可显式传 `multiStrategy:false`；仅在普通顺序布不通时再按降档顺序依次开启 `multiStrategy` → 放宽 `viaClearanceStrict`。
+
+## 9. v5.9.2 河道优先三级布线与实机零错闭环（融合 v3.3 + v5.1 实测经验）
+
+实机复盘（同一 STM32 核心板对比 `v3.3` / `v5.1` / `v5.9.0` / `v5.9.1`）表明：对 MCU 四边直连排针等**单调无交叉总线**，离散网格 A\*（`pcb_route_solve`）先天容易产出大量 `<15 mil` 锯齿短段与贴边微折；而「**全局走廊规划 + 参数化平行河道**」可将 `<15 mil` 微段率从 `17%–21%` 降至 `4%–6%`，信号网平均过孔压到 `≤1.0 孔/网`。
+
+### 9.1 三级布线分工（禁止把单调主河道直接丢给 A\*）
+
+| 层级 | 适用网络 | 推荐方式与核心标准 |
+|---|---|---|
+| **T1 关键网（手工）** | 晶振、电源主干、差分对、高敏感模拟 | 晶振 0 过孔且同组尽量等长对称；2 层板电源推荐 `5V 24–28mil`、`3V3 20–24mil`（0.5mm 密脚短颈缩 `10–12mil`）、SMD GND 扇出 `16–18mil` |
+| **T2 单调平行河道（`route_river_kit.js`）** | MCU 四边 ↔ 排针、并排控制线、整排跨电源总线 | 调用零依赖库 `scripts/lib/route_river_kit.js`：`buildParallelRiver` + `doglegH/V` + `chamferHV/VH`；统一 45° 倒角（`ch=25–45mil`）、高速线（`≥8mil`）出盘 60mil 内扩至 ≥3W（`26–29mil`）、组间留 `28–30mil` 顶层铺铜隔离带、跨电源主干整排错位短跳线（`staggeredJump`，底层 `≤220mil`）、全批过 `verifyBatchGeometry`（0.01mil 连续几何校验） |
+| **T3 零散杂线兜底（`pcb_route_solve`）** | 跨区散点、按键/LED 尾线、绕障收尾 | 小批 5–10 网求解；信号网严控 `≤2 孔/网`；v5.9.2 已修掉 THT `layer:12` 错层与多脚分数坐标盘内 2 点微短桩 |
+
+### 9.2 分阶段停顿与实时零错闭环
+
+1. **四阶段节奏（每段停下来让用户看画布，不一口气闷头跑完）**：
+   - `① 示范核心`（晶振 + 电源主干 + 1 组主排针河道）→ 汇报线宽、过孔数与通道布局，等用户确认；
+   - `② 剩余河道与杂线` → 汇报绕行比、底层占比与超 2 孔信号网，等用户确认后再铺铜；
+   - `③ 铺铜与接地`：`pcb_pour`（晶振/电感默认 `innerBodyOnly:true, padGapMil:6` 只扣两焊盘间内本体，不切自身焊盘出线）→ `pcb_stitch`（已纳入板级独立焊盘与 NPTH 螺孔避让）→ 局部被合围的孤立贴片 GND 焊盘用 `route_river_kit.solveIsolatedGndPads` 精准搜孔；
+   - `④ 实时连通刷新与官方 DRC`：`pcb_route` / `pcb_stitch` 落盘后默认执行 `pcb_PrimitiveVia.modify(id, { x, y })` 实时刷新 EDA 内存连通图（消除 `v4.1.x` 实时窗口 0 长度飞线与假开路报错），再跑 `pcb_review` + `run_drc`。
