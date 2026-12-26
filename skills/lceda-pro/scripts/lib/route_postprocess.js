@@ -380,6 +380,33 @@ function snapMicroStubs(net, netRoutes, netVias, netPads, obstacles, opts) {
     return null;
   }
 
+  // v5.9.2：多焊盘分数坐标 T 接切分后可能残留两端全落在同一焊盘/过孔内的 2 点微短桩（<1mil），
+  // 若它不承担任何跨分支桥梁作用（或另一条同层折线已落在同一焊盘/过孔铜区内），直接安全剔除。
+  const dropIndices = new Set();
+  for (let ri = 0; ri < netRoutes.length; ri++) {
+    const r = netRoutes[ri];
+    if (!r || !r.points || r.points.length !== 2) continue;
+    const p0 = r.points[0], p1 = r.points[1];
+    if (ptDist(p0, p1) >= threshold - 1e-6) continue;
+    const samePad = (netPads || []).some((p) => pointInsidePad(p0, p, r.layer, 0) && pointInsidePad(p1, p, r.layer, 0));
+    const sameVia = (netVias || []).some((v) => pointOnVia(p0, v, 0) && pointOnVia(p1, v, 0));
+    if (samePad || sameVia) {
+      const otherHitsSameAnchor = netRoutes.some((other, oi) => {
+        if (oi === ri || dropIndices.has(oi) || Number(other.layer) !== Number(r.layer)) return false;
+        return (other.points || []).some((q) => ptDist(q, p0) <= 0.05 || ptDist(q, p1) <= 0.05);
+      });
+      if (otherHitsSameAnchor) {
+        dropIndices.add(ri);
+        snapped++;
+      }
+    }
+  }
+  if (dropIndices.size) {
+    for (let ri = netRoutes.length - 1; ri >= 0; ri--) {
+      if (dropIndices.has(ri)) netRoutes.splice(ri, 1);
+    }
+  }
+
   for (let ri = 0; ri < netRoutes.length; ri++) {
     const r = netRoutes[ri];
     let guard = 0;
@@ -429,6 +456,98 @@ function snapMicroStubs(net, netRoutes, netVias, netPads, obstacles, opts) {
               }
             }
             if (fixed) break;
+          }
+          // 策略 M3（v5.9.1）：平行微错位台阶（dBefore === dAfter 且中间夹 <1mil 45° 短段，常见于 0.5mm=19.685mil 密脚与 5mil 网格对齐）
+          if (dBefore >= 0 && dStub >= 0 && dBefore === dAfter && turnSteps(dBefore, dStub) === 1) {
+            const u = unitVecOfDir(dBefore);
+            const perp = [-u[1], u[0]];
+            // M3a：前段或后段外侧还有非平行转折段时，平移单侧平行段直接拉直消除微错位（同步减少 2 个拐弯）
+            if (!fixed && i >= 2) {
+              const dPrev2 = dirIndexStrict(r.points[i - 1][0] - r.points[i - 2][0], r.points[i - 1][1] - r.points[i - 2][1]);
+              if (dPrev2 >= 0 && dPrev2 !== dBefore && ((dPrev2 + 4) & 7) !== dBefore && !isPinnedEndpoint(r.points[i - 1], r.layer, ri)) {
+                const inter = lineIntersect(r.points[i + 1], u, r.points[i - 2], unitVecOfDir(dPrev2));
+                if (inter && ptDist(inter, r.points[i - 1]) <= threshold * 2.5) {
+                  const cand = simplifyCollinearStrict(r.points.slice(0, i - 1).concat([inter], r.points.slice(i + 2)));
+                  if (validPolyline(cand, r.layer, r.widthMil)) {
+                    r.points = cand; snapped++; fixed = true; break;
+                  }
+                }
+              }
+            }
+            if (!fixed && i + 3 < r.points.length) {
+              const dNext2 = dirIndexStrict(r.points[i + 3][0] - r.points[i + 2][0], r.points[i + 3][1] - r.points[i + 2][1]);
+              if (dNext2 >= 0 && dNext2 !== dAfter && ((dNext2 + 4) & 7) !== dAfter && !isPinnedEndpoint(r.points[i + 2], r.layer, ri)) {
+                const inter = lineIntersect(r.points[i], u, r.points[i + 3], unitVecOfDir(dNext2));
+                if (inter && ptDist(inter, r.points[i + 2]) <= threshold * 2.5) {
+                  const cand = simplifyCollinearStrict(r.points.slice(0, i).concat([inter], r.points.slice(i + 3)));
+                  if (validPolyline(cand, r.layer, r.widthMil)) {
+                    r.points = cand; snapped++; fixed = true; break;
+                  }
+                }
+              }
+            }
+            // M3b：微错位紧邻未锁定的焊盘终点/起点时，若直线投影落点仍稳妥位于同一焊盘安全内区，直接直线入盘（更工整）
+            const safePadMargin = Math.max(0.5, num(r.widthMil, 6) * 0.5);
+            if (!fixed && i + 2 === r.points.length - 1) {
+              const endPt = r.points[i + 2];
+              if (!isPinnedEndpoint(endPt, r.layer, ri)) {
+                const projT = (endPt[0] - r.points[i - 1][0]) * u[0] + (endPt[1] - r.points[i - 1][1]) * u[1];
+                const projPt = [round3(r.points[i - 1][0] + u[0] * projT), round3(r.points[i - 1][1] + u[1] * projT)];
+                const padHit = (netPads || []).find((p) => pointInsidePad(endPt, p, r.layer, 0) && pointInsidePad(projPt, p, r.layer, safePadMargin));
+                if (padHit && ptDist(r.points[i - 1], projPt) >= threshold) {
+                  const cand = simplifyCollinearStrict(r.points.slice(0, i).concat([projPt]));
+                  if (validPolyline(cand, r.layer, r.widthMil)) {
+                    r.points = cand; snapped++; fixed = true; break;
+                  }
+                }
+              }
+            }
+            if (!fixed && i === 1) {
+              const startPt = r.points[0];
+              if (!isPinnedEndpoint(startPt, r.layer, ri)) {
+                const projT = (startPt[0] - r.points[i + 2][0]) * u[0] + (startPt[1] - r.points[i + 2][1]) * u[1];
+                const projPt = [round3(r.points[i + 2][0] + u[0] * projT), round3(r.points[i + 2][1] + u[1] * projT)];
+                const padHit = (netPads || []).find((p) => pointInsidePad(startPt, p, r.layer, 0) && pointInsidePad(projPt, p, r.layer, safePadMargin));
+                if (padHit && ptDist(projPt, r.points[i + 2]) >= threshold) {
+                  const cand = simplifyCollinearStrict([projPt].concat(r.points.slice(i + 2)));
+                  if (validPolyline(cand, r.layer, r.widthMil)) {
+                    r.points = cand; snapped++; fixed = true; break;
+                  }
+                }
+              }
+            }
+            // M3c：两端点均需精确保留（过孔/窄焊盘/支点）时，将微 45° 台阶拓宽为 ≥1.5mil 规范 45° S-jog
+            if (!fixed && (dBefore & 1) === 0) {
+              const P0 = r.points[i - 1], P3 = r.points[i + 2];
+              const dx = P3[0] - P0[0], dy = P3[1] - P0[1];
+              const along = dx * u[0] + dy * u[1];
+              const across = dx * perp[0] + dy * perp[1];
+              const absAcross = Math.abs(across);
+              if (absAcross > 1e-6 && along >= 4 * threshold + 2) {
+                const sign = across >= 0 ? 1 : -1;
+                for (const h of [1.5, 2.0, 2.5, 3.0]) {
+                  const dUp = h;
+                  const dDown = h - absAcross;
+                  if (dDown * Math.SQRT2 < threshold + 0.05) continue;
+                  const midLen = Math.max(threshold + 0.5, 2.0);
+                  const remain = along - dUp - midLen - dDown;
+                  if (remain < 2 * threshold + 0.4) continue;
+                  const preTarget = ptDist(P0, r.points[i]) - dUp - midLen * 0.5;
+                  const preLen = round3(Math.max(threshold + 0.2, Math.min(preTarget, remain - threshold - 0.2)));
+                  const postLen = round3(remain - preLen);
+                  if (preLen < threshold || postLen < threshold) continue;
+                  const q0 = [round3(P0[0] + u[0] * preLen), round3(P0[1] + u[1] * preLen)];
+                  const q1 = [round3(q0[0] + u[0] * dUp + perp[0] * sign * dUp), round3(q0[1] + u[1] * dUp + perp[1] * sign * dUp)];
+                  const q2 = [round3(q1[0] + u[0] * midLen), round3(q1[1] + u[1] * midLen)];
+                  const q3 = [round3(q2[0] + u[0] * dDown - perp[0] * sign * dDown), round3(q2[1] + u[1] * dDown - perp[1] * sign * dDown)];
+                  const cand = simplifyCollinearStrict(r.points.slice(0, i).concat([q0, q1, q2, q3], r.points.slice(i + 2)));
+                  if (validPolyline(cand, r.layer, r.widthMil)) {
+                    r.points = cand; snapped++; fixed = true; break;
+                  }
+                }
+                if (fixed) break;
+              }
+            }
           }
         }
       }
