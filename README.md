@@ -1,6 +1,6 @@
 # lceda-pro
 
-[![Version](https://img.shields.io/badge/version-5.9.0-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-5.9.2-blue.svg)](#)
 [![Runtime](https://img.shields.io/badge/runtime-Zero--Dependency%20Node.js-green.svg)](#前置条件)
 [![CLI](https://img.shields.io/badge/transport-Official%20lceda--pro%20CLI-orange.svg)](#核心设计原则与硬约束)
 [![Tools](https://img.shields.io/badge/tools-32-brightgreen.svg)](#)
@@ -180,7 +180,7 @@ MIT。包内含 yyy-skill（MIT，Copyright © 2026 shizhiyuan）衍生内容，
 ## v5.9 验证状态（如实标注）
 
 - 离线测试 51/53 通过，2 个 PowerShell 套件待 Windows 实机复验（UNMEASURED）；v5.8.1 基线 45/47。
-- STM32 实机重跑闭环尚在进行，相关结论 UNMEASURED，不作已签收宣称。
+- STM32 案例板（v5.9.2）实机闭环完成：64 器件 / 64 网络 / 0 飞线，官方 DRC 126 项全部通过，Gerber/BOM/PickPlace 已导出，证据见 [cases/stm32-v592](cases/stm32-v592/)。
 
 
 #嘉立创EDA AI生态热身赛
