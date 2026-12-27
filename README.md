@@ -1,13 +1,13 @@
 # lceda-pro
 
-[![Version](https://img.shields.io/badge/version-5.9.2-blue.svg)](#)
+[![Version](https://img.shields.io/badge/version-5.9.3-blue.svg)](#)
 [![Runtime](https://img.shields.io/badge/runtime-Zero--Dependency%20Node.js-green.svg)](#前置条件)
 [![CLI](https://img.shields.io/badge/transport-Official%20lceda--pro%20CLI-orange.svg)](#核心设计原则与硬约束)
-[![Tools](https://img.shields.io/badge/tools-32-brightgreen.svg)](#)
+[![Tools](https://img.shields.io/badge/tools-33-brightgreen.svg)](#)
 [![Review](https://img.shields.io/badge/board%20review-43%20items-brightgreen.svg)](#)
-[![Tests](https://img.shields.io/badge/v5.8.1%20tests-51%2F53%20passed-brightgreen.svg)](#验证状态)
+[![Tests](https://img.shields.io/badge/v5.9.3%20tests-51%2F53%20passed-brightgreen.svg)](#验证状态)
 
-**嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 32 个工具 + 45 个 Python 离线辅助工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、43 项审板、官方 DRC 与生产文件导出全流程。
+**嘉立创 EDA 专业版官方 CLI 驱动的 PCB / 原理图设计方法 Skill。** 33 个工具 + 45 个 Python 离线辅助工具，覆盖原理图抄画与自主设计、板框与叠层、智能布局、确定性布线、高速检查、工程计算、43 项审板、官方 DRC 与生产文件导出全流程。
 
 这是一套**设计方法**，不是无头执行插件：关键网（电源 / 地 / 大电流 / 开关 / 晶振 / 差分 / 高速 / 模拟）手工或骨架引导，普通信号网由自研确定性求解器生成候选并经硬拦截与人工确认后落盘；**不用官方自动布局 / 自动布线，不用 Freerouting**。所有结论按 **PASS / FAIL / UNMEASURED** 三档证据分级，未实测的不宣称通过。
 
@@ -82,7 +82,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 
 ---
 
-## 能力全景与工具清单（共 32 个工具 + 45 个 Python 离线辅助工具）
+## 能力全景与工具清单（共 33 个工具 + 45 个 Python 离线辅助工具）
 
 ### 1. 画布 / Source API 工具（20 个）
 
@@ -126,7 +126,7 @@ https://github.com/yuan666-yuan/lceda-pro-skill/releases/latest
 ```text
 skills/lceda-pro/
 ├── SKILL.md            # 统一入口：硬约束、路由表、闭环纪律
-├── tools.json / skill.yaml  # 机器可读工具清单（32 工具）
+├── tools.json / skill.yaml  # 机器可读工具清单（33 工具）
 ├── rules/              # 2/4 层规则档、设计规范、22 套叠层（官方口径种子）
 ├── scripts/
 │   ├── lceda-run.ps1   # 官方 CLI 运行器
@@ -195,7 +195,7 @@ MIT。包内含 yyy-skill（MIT，Copyright © 2026 shizhiyuan）衍生内容，
 
 ## v5.9 验证状态（如实标注）
 
-- 离线测试：v5.9.0 为 51/53 通过；v5.9.2 为 50/52 通过（2 个失败为 v5.9.0 既有问题），2 个 PowerShell 套件待 Windows 实机复验（UNMEASURED）；v5.8.1 基线 45/47。
+- 离线测试：v5.9.0 为 51/53 通过；v5.9.3 为 51/53 通过（2 个失败为 v5.9.0 既有问题），2 个 PowerShell 套件待 Windows 实机复验（UNMEASURED）；v5.8.1 基线 45/47。
 - STM32 案例板（v5.9.2）实机闭环完成：64 器件 / 64 网络 / 0 飞线，官方 DRC 126 项全部通过，Gerber/BOM/PickPlace 已导出，证据见 [cases/stm32-v592](cases/stm32-v592/)。
 
 
