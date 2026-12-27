@@ -21,6 +21,14 @@
 
 完整证据包（工程文件、板图、DRC 截图、Gerber、BOM、贴片坐标、运行报告）：[cases/stm32-v592](cases/stm32-v592/README-case.md)
 
+## 实机案例：墨芯阅读器四层板 AI 自动布局布线（v5.9.3）
+
+![墨芯阅读器 PCB3 布线完成](cases/moxin-v593/board_PCB3.png)
+
+同一原理图（立创开源广场「墨芯阅读器」开源项目，电路设计归原作者）下 AI 自动布局布线：4 层 100.0 × 65.0 mm，110 器件 / 74 网络，飞线 297 → 0；官方 DRC 8 大类全部 0 错误，43 项审板全部执行，Gerber / BOM / PickPlace 已导出。内层 GND/PWR 平面零信号线，USB 差分等长偏差 1.49 mil，424 条真实圆弧走线，天线四层净空，传感器热隔离岛。
+
+完整证据包（工程文件、板图、Gerber、BOM、贴片坐标、运行报告）：[cases/moxin-v593](cases/moxin-v593/README-case.md)
+
 ## 安装
 
 **方式一：克隆仓库**
