@@ -987,6 +987,10 @@ try {
           }
         }
       }
+    } else if (Array.isArray(r._emitSegs)) {
+      for (const seg of r._emitSegs) {
+        batchSegs.push({ net: r.net, cls, layer: r.layer, x1: seg.x1, y1: seg.y1, x2: seg.x2, y2: seg.y2, width: r.widthMil, routeIndex: r.index, source: 'batch' });
+      }
     } else {
       for (let k = 0; k + 1 < r.points.length; k += 1) {
         batchSegs.push({ net: r.net, cls, layer: r.layer, x1: r.points[k].x, y1: r.points[k].y, x2: r.points[k + 1].x, y2: r.points[k + 1].y, width: r.widthMil, routeIndex: r.index, source: 'batch' });
@@ -1033,6 +1037,122 @@ try {
       if (rel && rel.overlapMil >= minParLen && rel.centerGapMil < hs.width * factor3W - 0.1) {
         pushQ('crosstalk3W', hs.net, '高速线 ' + hs.net + ' 与 ' + nb.net + ' 在层 ' + hs.layer + ' 平行伴行 ' + round(rel.overlapMil) + 'mil 但中心距仅 ' + round(rel.centerGapMil, 1) + 'mil < 3W(' + round(hs.width * factor3W, 1) + 'mil)', { neighborNet: nb.net, overlapMil: round(rel.overlapMil, 1), centerGapMil: round(rel.centerGapMil, 1), target3WMil: round(hs.width * factor3W, 1) });
         break;
+      }
+    }
+  }
+  // 7) v5.9.3：同网冗余平行环路 / 重叠线段拦截（防 JTDO 平行四边形闭合环路漏网；地网豁免，电源网仅警告除非 forbidPowerLoop）
+  const sameNetLoopErrors = [];
+  {
+    const byNetLayer = new Map();
+    for (const s of allSegs) {
+      if (!s.net || s.fromArc || s.cls === 'ground') continue;
+      if (Math.hypot(s.x2 - s.x1, s.y2 - s.y1) < 0.05) continue;
+      const k = s.net + '|' + s.layer;
+      if (!byNetLayer.has(k)) byNetLayer.set(k, []);
+      byNetLayer.get(k).push(s);
+    }
+    const snapPtKey = (x, y) => Math.round(x * 2) / 2 + ',' + Math.round(y * 2) / 2;
+    for (const [key, segList] of byNetLayer.entries()) {
+      if (segList.length < 2 || !segList.some((s) => s.source === 'batch')) continue;
+      const [net, lyrStr] = key.split('|');
+      const layer = Number(lyrStr);
+      const cls = segList[0].cls || classifyNet(net);
+      const isPowerCls = cls === 'power' || cls === 'highCurrent' || cls === 'switching';
+      let overlapHit = false;
+      for (let i = 0; i < segList.length && !overlapHit; i += 1) {
+        for (let j = i + 1; j < segList.length; j += 1) {
+          const a = segList[i], b = segList[j];
+          if (a.source !== 'batch' && b.source !== 'batch') continue;
+          const rel = parallelOverlapAndGap(a, b);
+          if (rel && rel.centerGapMil <= 0.6 && rel.overlapMil > 1.0) {
+            overlapHit = true;
+            const detail = { kind: 'overlap', net, layer, overlapMil: round(rel.overlapMil, 2), routeIndices: [a.routeIndex, b.routeIndex].filter((x) => x != null) };
+            pushQ('sameNetLoop', net, '网络 ' + net + '（层 ' + layer + '）存在同网重叠走线（重叠 ' + round(rel.overlapMil, 1) + 'mil），请合并清理冗余线段', detail);
+            if (!isPowerCls || A.forbidPowerLoop === true) sameNetLoopErrors.push(detail);
+            break;
+          }
+        }
+      }
+      const ptsMap = new Map();
+      for (const s of segList) {
+        ptsMap.set(snapPtKey(s.x1, s.y1), [s.x1, s.y1]);
+        ptsMap.set(snapPtKey(s.x2, s.y2), [s.x2, s.y2]);
+      }
+      const ptsArr = Array.from(ptsMap.entries());
+      const adj = new Map();
+      const edgeSet = new Set();
+      const addE = (u, v) => {
+        if (u === v) return;
+        const ek = u < v ? u + '->' + v : v + '->' + u;
+        if (edgeSet.has(ek)) return;
+        edgeSet.add(ek);
+        if (!adj.has(u)) adj.set(u, []);
+        if (!adj.has(v)) adj.set(v, []);
+        adj.get(u).push(v);
+        adj.get(v).push(u);
+      };
+      for (const s of segList) {
+        const dx = s.x2 - s.x1, dy = s.y2 - s.y1, len = Math.hypot(dx, dy);
+        if (len < 0.05) continue;
+        const ux = dx / len, uy = dy / len;
+        const onSeg = [];
+        for (const [pk, pt] of ptsArr) {
+          if (pointSegDist(pt[0], pt[1], s.x1, s.y1, s.x2, s.y2) <= 0.6) {
+            const t = (pt[0] - s.x1) * ux + (pt[1] - s.y1) * uy;
+            if (t >= -0.6 && t <= len + 0.6) onSeg.push({ pk, t });
+          }
+        }
+        onSeg.sort((a, b) => a.t - b.t);
+        for (let m = 1; m < onSeg.length; m += 1) addE(onSeg[m - 1].pk, onSeg[m].pk);
+      }
+      const vis = new Set();
+      for (const st of adj.keys()) {
+        if (vis.has(st)) continue;
+        const stack = [st];
+        vis.add(st);
+        let V = 0, degSum = 0;
+        const sample = [];
+        while (stack.length) {
+          const u = stack.pop();
+          V += 1;
+          if (sample.length < 6) sample.push(u);
+          const nbs = adj.get(u) || [];
+          degSum += nbs.length;
+          for (const nb of nbs) if (!vis.has(nb)) { vis.add(nb); stack.push(nb); }
+        }
+        const E = degSum / 2;
+        if (E - V + 1 > 0) {
+          const detail = { kind: 'cycle', net, layer, cycleCount: E - V + 1, vertices: V, edges: E, sampleNodes: sample };
+          pushQ('sameNetLoop', net, '网络 ' + net + '（层 ' + layer + '）存在同网冗余闭合环路（' + (E - V + 1) + ' 处，如平行双路径/平行四边形），请删去多余分支', detail);
+          if (!isPowerCls || A.forbidPowerLoop === true) sameNetLoopErrors.push(detail);
+        }
+      }
+    }
+  }
+  // 8) v5.9.3：跨层正交准则（过孔能省则省，没办法换层须与邻层走线垂直正交，适配 2/4/6 层）
+  {
+    const dirCfg = (RT && RT.layerDirections) || {};
+    const sigLayers = (copperSet.size ? Array.from(copperSet) : [1, 2])
+      .filter((id) => String(dirCfg[String(id)] || '').toLowerCase() !== 'plane')
+      .sort((a, b) => a - b);
+    const adjPairs = new Set();
+    for (let i = 0; i + 1 < sigLayers.length; i += 1) adjPairs.add(sigLayers[i] + ':' + sigLayers[i + 1]);
+    const crossSeen = new Set();
+    const minCrossPar = num(RT.crossLayerParallelMinMil, 120);
+    for (const a of batchSegs) {
+      if (a.fromArc || a.cls === 'ground') continue;
+      if (Math.hypot(a.x2 - a.x1, a.y2 - a.y1) < minCrossPar) continue;
+      for (const b of allSegs) {
+        if (b === a || b.fromArc || b.cls === 'ground' || a.layer === b.layer) continue;
+        const pk = a.layer < b.layer ? a.layer + ':' + b.layer : b.layer + ':' + a.layer;
+        if (!adjPairs.has(pk)) continue;
+        const rel = parallelOverlapAndGap(a, b);
+        if (rel && rel.overlapMil >= minCrossPar && rel.centerGapMil <= 10) {
+          const ck = [a.net + '@' + a.layer, b.net + '@' + b.layer].sort().join('|');
+          if (crossSeen.has(ck)) continue;
+          crossSeen.add(ck);
+          pushQ('crossLayerParallel', a.net, '邻近信号层 ' + a.layer + '/' + b.layer + ' 上 ' + a.net + ' 与 ' + b.net + ' 同向平行重叠 ' + round(rel.overlapMil) + 'mil（横向错距 ' + round(rel.centerGapMil, 1) + 'mil）；换层应与邻层主方向正交垂直以防宽边耦合', { otherNet: b.net, layers: [a.layer, b.layer], overlapMil: round(rel.overlapMil, 1), lateralGapMil: round(rel.centerGapMil, 1) });
+        }
       }
     }
   }
@@ -1446,6 +1566,12 @@ try {
       '工程 Safe Spacing 矩阵预检未通过（短路 ' + engineeringClearance.shortCount + ' 处，间距违规 ' + engineeringClearance.clearanceCount + ' 处），已拒绝' + (dryRun ? '通过 dryRun' : '落线') + '；fab floor 通过不代表项目规则通过，请按 data.engineeringClearance.violations 修正',
       await snapshot(),
       { dryRun, clearance, engineeringClearance, drcAlignment, dryRunGate, quality, rules, geometry: { routes: routes.map((r) => ({ index: r.index, net: r.net, layer: r.layer, widthMil: r.widthMil, points: r.points })), vias } });
+  }
+  if (sameNetLoopErrors.length > 0 && A.allowSameNetLoop !== true) {
+    return fail('SAME_NET_LOOP_VIOLATION',
+      '检出 ' + sameNetLoopErrors.length + ' 处同网冗余闭合环路/重叠线段（如平行双路径/平行四边形），已拒绝' + (dryRun ? '通过 dryRun' : '落线') + '；请按 data.sameNetLoops 删除多余分支（如确需电源环路请显式传 allowSameNetLoop:true）',
+      await snapshot(),
+      { dryRun, sameNetLoops: sameNetLoopErrors, clearance, engineeringClearance, drcAlignment, dryRunGate, quality, rules });
   }
   if (A.strictQuality === true && qualityIssues.length > 0) {
     return fail('ROUTE_QUALITY_REJECTED', 'strictQuality=true 下检出 ' + qualityIssues.length + ' 项布线美学/高速回流缺陷（' + Object.keys(qualityByCat).join(',') + '），已拒绝落线，请先按 data.quality.issues 修正路径', await snapshot(), { clearance, engineeringClearance, drcAlignment, dryRunGate, quality, rules });

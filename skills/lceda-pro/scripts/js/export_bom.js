@@ -160,33 +160,98 @@ try {
     W.push('检查/创建输出目录失败（可能需要外部交互权限）：' + msgOf(e));
   }
 
-  const filterOptions = [{ property: 'Add into BOM', includeValue: 'yes' }, { property: 'Convert to PCB', includeValue: 'yes' }];
+  // v5.9.3 实机修复：
+  // 1) source:'schematic' 保持官方过滤（含 Convert to PCB=yes），且在当前焦停在 PCB 页导致 getBomFile 返回 null（而非抛错）时也自动激活原理图重试一次；
+  // 2) source:'pcb' 默认不传原理图专有的 Convert to PCB 过滤（在 Pro v4.1.140 会把 PCB 器件全滤空），并默认传完整分组列（含 Designator / Footprint / Value / LCSC Part）；
+  // 3) 落盘前校验非零字节；CSV 且有 arrayBuffer 时额外校验数据行数，防止 0 行空表假报成功。
+  const PCB_DEFAULT_STATS = ['No.', 'Quantity'];
+  const PCB_DEFAULT_PROPS = ['Designator', 'Footprint', 'Value', 'Comment', 'Device', 'Supplier Part', 'Supplier', 'Manufacturer', 'Manufacturer Part'];
+  const PCB_DEFAULT_COLS = [
+    { property: 'No.', title: 'No.', orderWeight: 100 },
+    { property: 'Quantity', title: 'Quantity', orderWeight: 90 },
+    { property: 'Designator', title: 'Designator', sort: 'asc', group: 'No', orderWeight: 80 },
+    { property: 'Footprint', title: 'Footprint', group: 'Yes', orderWeight: 70 },
+    { property: 'Value', title: 'Value', group: 'Yes', orderWeight: 60 },
+    { property: 'Comment', title: 'Comment', group: 'Yes', orderWeight: 50 },
+    { property: 'Device', title: 'Device', group: 'Yes', orderWeight: 40 },
+    { property: 'Supplier Part', title: 'LCSC Part', group: 'Yes', orderWeight: 30 },
+    { property: 'Supplier', title: 'Supplier', group: 'Yes', orderWeight: 20 },
+    { property: 'Manufacturer', title: 'Manufacturer', group: 'Yes', orderWeight: 10 },
+    { property: 'Manufacturer Part', title: 'Manufacturer Part', group: 'Yes', orderWeight: 5 },
+  ];
+  const defaultSchFilter = [{ property: 'Add into BOM', includeValue: 'yes' }, { property: 'Convert to PCB', includeValue: 'yes' }];
+  const filterOptions = A.filterOptions !== undefined ? A.filterOptions : (source === 'pcb' ? undefined : defaultSchFilter);
+  const templateArg = A.template !== undefined ? A.template : undefined;
+  const invokeGetBom = async () => {
+    if (source === 'pcb') {
+      if (A.useDefaultColumns === false) {
+        return await eda.pcb_ManufactureData.getBomFile(fileName, fileType, templateArg, filterOptions);
+      }
+      const stats = Array.isArray(A.statistics) ? A.statistics : PCB_DEFAULT_STATS;
+      const props = Array.isArray(A.property) ? A.property : PCB_DEFAULT_PROPS;
+      const cols = Array.isArray(A.columns) ? A.columns : PCB_DEFAULT_COLS;
+      return await eda.pcb_ManufactureData.getBomFile(fileName, fileType, templateArg, filterOptions, stats, props, cols);
+    }
+    if (Array.isArray(A.columns)) {
+      return await eda.sch_ManufactureData.getBomFile(fileName, fileType, templateArg, filterOptions, A.statistics, A.property, A.columns);
+    }
+    return await eda.sch_ManufactureData.getBomFile(fileName, fileType, templateArg, filterOptions);
+  };
   let bom = null;
   let lastErr = null;
+  let retriedAfterActivate = false;
+  if (source === 'pcb' && (!board.pcb || !board.pcb.uuid)) {
+    return fail('NO_PCB', 'Board 没有关联 PCB，无法从 PCB 导出 BOM', await snapshot());
+  }
   try {
-    if (source === 'pcb') {
-      if (!board.pcb || !board.pcb.uuid) return fail('NO_PCB', 'Board 没有关联 PCB，无法从 PCB 导出 BOM', await snapshot());
-      bom = await eda.pcb_ManufactureData.getBomFile(fileName, fileType, undefined, filterOptions);
-    } else {
-      bom = await eda.sch_ManufactureData.getBomFile(fileName, fileType, undefined, filterOptions);
-    }
+    bom = await invokeGetBom();
   } catch (e) {
     lastErr = e;
-    // 制造数据可能要求对应文档已激活：打开目标文档后重试一次
-    const uuid = source === 'pcb' ? board.pcb && board.pcb.uuid : board.schematic && board.schematic.uuid;
-    if (uuid && /DOCUMENT_NOT_ACTIVE|没有相关订阅|未激活|not active/i.test(msgOf(e))) {
-      W.push('BOM 接口要求文档激活，已打开目标文档后重试');
-      const activated = await ensureOpen(uuid, source === 'pcb' ? 'PCB' : '原理图图页');
-      if (activated) {
-        try {
-          bom = source === 'pcb'
-            ? await eda.pcb_ManufactureData.getBomFile(fileName, fileType, undefined, filterOptions)
-            : await eda.sch_ManufactureData.getBomFile(fileName, fileType, undefined, filterOptions);
-        } catch (e2) { lastErr = e2; }
-      }
+  }
+  // 制造数据接口可能因目标文档未激活而抛错或直接返回 null/undefined：激活目标文档后重试一次
+  const targetUuid = source === 'pcb' ? board.pcb && board.pcb.uuid : board.schematic && board.schematic.uuid;
+  const shouldRetryActivate = !bom && targetUuid && (!lastErr || /DOCUMENT_NOT_ACTIVE|没有相关订阅|未激活|not active/i.test(msgOf(lastErr)));
+  if (shouldRetryActivate) {
+    W.push('BOM 接口首次' + (lastErr ? '报错（需激活文档）' : '返回空（目标文档可能未激活）') + '，已打开目标文档后重试');
+    const activated = await ensureOpen(targetUuid, source === 'pcb' ? 'PCB' : '原理图图页');
+    if (activated) {
+      retriedAfterActivate = true;
+      lastErr = null;
+      try {
+        bom = await invokeGetBom();
+      } catch (e2) { lastErr = e2; }
     }
   }
-  if (!bom) return fail('EXPORT_FAILED', 'BOM 导出失败：' + (lastErr ? msgOf(lastErr) : '返回空'), await snapshot(), { source, fileType });
+  if (!bom) return fail('EXPORT_FAILED', 'BOM 导出失败：' + (lastErr ? msgOf(lastErr) : '返回空'), await snapshot(), { source, fileType, retriedAfterActivate });
+  if (typeof bom.size === 'number' && bom.size <= 0) {
+    return fail('EXPORT_FAILED', 'BOM 导出为空文件（0 字节），拒绝落盘并判失败', await snapshot(), { source, fileType, file: { name: bom.name || null, size: bom.size } });
+  }
+
+  let dataRows = null;
+  if (fileType === 'csv' && typeof bom.arrayBuffer === 'function') {
+    try {
+      const buf = await bom.arrayBuffer();
+      const u8 = new Uint8Array(buf);
+      const isUtf16Le = u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xfe;
+      const dec = new TextDecoder(isUtf16Le ? 'utf-16le' : 'utf-8');
+      const text = dec.decode(isUtf16Le ? u8.slice(2) : u8);
+      const nonEmptyLines = text.replace(/\r\n/g, '\n').split('\n').filter((l) => l.trim().length > 0);
+      dataRows = Math.max(0, nonEmptyLines.length - 1);
+      if (dataRows === 0) {
+        let compCount = 0;
+        try {
+          if (source === 'pcb' && eda.pcb_PrimitiveComponent && typeof eda.pcb_PrimitiveComponent.getAll === 'function') {
+            compCount = ((await eda.pcb_PrimitiveComponent.getAll()) || []).length;
+          } else if (eda.sch_PrimitiveComponent && typeof eda.sch_PrimitiveComponent.getAll === 'function') {
+            compCount = ((await eda.sch_PrimitiveComponent.getAll('part', true)) || []).length;
+          }
+        } catch (e) { /* ignore */ }
+        if (compCount > 0) {
+          return fail('EMPTY_BOM', '导出的 CSV BOM 仅有表头、0 行器件数据（当前文档存在 ' + compCount + ' 个器件，请检查过滤条件或改用 source:"pcb"/激活对应文档）', await snapshot(), { source, fileType, dataRows: 0, componentCount: compCount });
+        }
+      }
+    } catch (e) { W.push('校验 CSV BOM 行数失败：' + msgOf(e)); }
+  }
 
   let outName = (bom.name || (fileName + '.' + fileType)).replace(/^.*[\\/]/, '');
   if (!new RegExp('\\.' + fileType + '$', 'i').test(outName)) outName += '.' + fileType;
@@ -199,7 +264,7 @@ try {
   if (fileType === 'csv') W.push('csv 内容为带 BOM(FF FE) 的 UTF-16LE 制表符分隔文本，按 UTF-16LE + Tab 解析');
 
   const analysis = await analyzeLoadedSchematicComponents();
-  return ok(await snapshot(), { source, fileType, file: { name: outName, size: bom.size }, savedPath: fullPath, exists, dirReady, analysis }, 'BOM 已导出：' + fullPath);
+  return ok(await snapshot(), { source, fileType, file: { name: outName, size: bom.size }, savedPath: fullPath, exists, dirReady, retriedAfterActivate, verification: { attempted: true, size: bom.size, dataRows }, analysis }, 'BOM 已导出：' + fullPath);
 } catch (e) {
   return fail(codeOf(e), msgOf(e), await snapshot());
 }

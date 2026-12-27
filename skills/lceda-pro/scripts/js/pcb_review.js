@@ -730,12 +730,45 @@ try {
         if (Math.min(pw, ph) < target - 0.5) return true;
         return pads.some((q) => q !== p && q.comp === p.comp && Math.hypot(q.x - p.x, q.y - p.y) > 0.5 && Math.hypot(q.x - p.x, q.y - p.y) < target + fabMinClear * 2);
       };
-      const isFinePitchNeckDown = (net, s, target) => {
-        const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
-        if (s.width < neckMin - 0.05 || len > neckMaxLen + 0.05) return false;
-        return pads.some((p) => p.net === net && p.box && padIsFinePitch(p, target) && (
+      // v5.9.3：支持密脚多段短颈缩链（如 0.5mm 脚引出 + 45° 短折进过孔，总长 <= neckMaxLen 且起点落于密脚焊盘）
+      const allValidFinePitchNeckChains = (net, narrowList, target) => {
+        if (!narrowList.length) return false;
+        if (narrowList.some((s) => s.width < neckMin - 0.05)) return false;
+        const finePads = pads.filter((p) => p.net === net && p.box && padIsFinePitch(p, target));
+        if (!finePads.length) return false;
+        const touchesFinePad = (s) => finePads.some((p) =>
           pointInBox({ x: s.x1, y: s.y1 }, p.box, 4) || pointInBox({ x: s.x2, y: s.y2 }, p.box, 4)
-        ));
+        );
+        const segsConnected = (a, b) => {
+          if (a.layer !== b.layer) return false;
+          const ptsA = [[a.x1, a.y1], [a.x2, a.y2]], ptsB = [[b.x1, b.y1], [b.x2, b.y2]];
+          for (const [ax, ay] of ptsA) {
+            for (const [bx, by] of ptsB) {
+              if (Math.hypot(ax - bx, ay - by) <= 2.5) return true;
+            }
+          }
+          return false;
+        };
+        const visited = new Array(narrowList.length).fill(false);
+        for (let i = 0; i < narrowList.length; i += 1) {
+          if (visited[i]) continue;
+          const stack = [i];
+          visited[i] = true;
+          const comp = [];
+          while (stack.length) {
+            const cur = stack.pop();
+            comp.push(narrowList[cur]);
+            for (let j = 0; j < narrowList.length; j += 1) {
+              if (!visited[j] && segsConnected(narrowList[cur], narrowList[j])) {
+                visited[j] = true;
+                stack.push(j);
+              }
+            }
+          }
+          const chainLen = comp.reduce((acc, s) => acc + Math.hypot(s.x2 - s.x1, s.y2 - s.y1), 0);
+          if (chainLen > neckMaxLen + 0.05 || !comp.some(touchesFinePad)) return false;
+        }
+        return true;
       };
       for (const [net, info] of byNet) {
         const cls = classifyNet(net);
@@ -744,8 +777,7 @@ try {
         if (info.minWidth < target - 0.05) {
           const narrowList = info.narrowSegs.filter((s) => s.width < target - 0.05);
           const allValidNeck = !belowFab && (cls === 'power' || cls === 'ground')
-            && narrowList.length > 0
-            && narrowList.every((s) => isFinePitchNeckDown(net, s, target));
+            && allValidFinePitchNeckChains(net, narrowList, target);
           const sev = belowFab ? 'error' : (allValidNeck ? 'warning' : (cls !== 'signal' && cls !== 'lowSpeed' ? 'error' : 'warning'));
           const finding = {
             category: 'traceWidth', severity: sev,
@@ -929,7 +961,7 @@ try {
     }
   } catch (e) { addFinding({ category: 'checkError', severity: 'error', check: 'analogGround', message: '模拟地/数字地桥接检查失败：' + msgOf(e) }); }
 
-  // ---------- 4b) 分类禁布器件下方（支持 antenna/crystal/inductor 分层策略） ----------
+  // ---------- 4b) 分类禁布器件下方（支持 antenna/crystal/inductor 分层策略；v5.9.3 innerBodyOnly 精准口径） ----------
   try {
     if (enabled('keepout')) {
       const cats = KO.categories && isObj(KO.categories) ? KO.categories : null;
@@ -940,21 +972,81 @@ try {
             if (catName === 'mountingHole') continue;
             if (cfg && matchAny(cfg.patterns, des)) {
               const ls = cfg.layers === 'all' ? (activeCopper.length ? activeCopper : [1, 2]) : (Array.isArray(cfg.layers) ? cfg.layers.map(layerIdOf).filter((x) => x != null) : [1, 2]);
-              return { category: catName, margin: num(cfg.marginMil, legacyMargin), layers: new Set(ls) };
+              return {
+                category: catName,
+                margin: num(cfg.marginMil, legacyMargin),
+                layers: new Set(ls),
+                innerBodyOnly: cfg.innerBodyOnly === true,
+                padGapMil: num(cfg.padGapMil, cfg.innerBodyOnly === true ? 6 : 0),
+              };
             }
           }
         }
         if (KO.componentPatterns && KO.componentPatterns.length && matchAny(KO.componentPatterns, des)) {
           const ls = Array.isArray(KO.layers) ? KO.layers.map(layerIdOf).filter((x) => x != null) : [1, 2];
-          return { category: 'legacy', margin: legacyMargin, layers: new Set(ls) };
+          return { category: 'legacy', margin: legacyMargin, layers: new Set(ls), innerBodyOnly: false, padGapMil: 0 };
         }
         return null;
+      };
+      // 读取画布上已显式建立的 KEEPOUT_<des>_* 区域框（v5.9.3：innerBodyOnly 优先按真实禁布区校核，不再盲目外扩 15mil 误报）
+      const explicitKeepoutsByComp = new Map();
+      if (eda.pcb_PrimitiveRegion && typeof eda.pcb_PrimitiveRegion.getAll === 'function') {
+        const regs = (await eda.pcb_PrimitiveRegion.getAll().catch(() => [])) || [];
+        for (const r of regs) {
+          try {
+            const rn = String((r.getState_RegionName && r.getState_RegionName()) || '');
+            const m = rn.match(/^KEEPOUT_([^_]+)_/i);
+            if (!m) continue;
+            const lyr = num(r.getState_Layer && r.getState_Layer(), 0);
+            let rbox = null;
+            const polyObj = (r.getState_ComplexPolygon && r.getState_ComplexPolygon()) || (r.getState_Polygon && r.getState_Polygon()) || null;
+            const src = polyObj && typeof polyObj.getSource === 'function' ? polyObj.getSource() : (Array.isArray(polyObj) ? polyObj : null);
+            if (Array.isArray(src) && String(src[0]).toUpperCase() === 'R' && src.length >= 5) {
+              const rx = Number(src[1]), rTop = Number(src[2]), rw = Number(src[3]), rh = Number(src[4]);
+              if ([rx, rTop, rw, rh].every(isFinite) && rw > 0 && rh > 0) {
+                rbox = { minX: rx, maxX: rx + rw, minY: rTop - rh, maxY: rTop };
+              }
+            }
+            if (!rbox && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+              const rid = r.getState_PrimitiveId && r.getState_PrimitiveId();
+              if (rid) {
+                const b = await eda.pcb_Primitive.getPrimitivesBBox([rid]).catch(() => null);
+                if (b && b.maxX > b.minX && b.maxY > b.minY) rbox = b;
+              }
+            }
+            if (rbox && lyr) {
+              const desKey = m[1];
+              if (!explicitKeepoutsByComp.has(desKey)) explicitKeepoutsByComp.set(desKey, new Map());
+              explicitKeepoutsByComp.get(desKey).set(lyr, rbox);
+            }
+          } catch (e) { /* ignore single region */ }
+        }
+      }
+      const innerBodyFallbackBox = (compBox, ownPads) => {
+        if (!ownPads.length) return compBox;
+        let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity;
+        for (const p of ownPads) {
+          if (!p.box) continue;
+          if (p.box.minX < pMinX) pMinX = p.box.minX;
+          if (p.box.maxX > pMaxX) pMaxX = p.box.maxX;
+          if (p.box.minY < pMinY) pMinY = p.box.minY;
+          if (p.box.maxY > pMaxY) pMaxY = p.box.maxY;
+        }
+        if (!(pMinX < pMaxX && pMinY < pMaxY)) return compBox;
+        const symSpan = (a0, a1, b0, b1) => {
+          const pc = (a0 + a1) / 2, ph = (a1 - a0) / 2;
+          const sh = Math.min(pc - b0, b1 - pc);
+          const half = Math.max(ph, sh > ph ? sh : ph);
+          return [Math.max(b0, pc - half), Math.min(b1, pc + half)];
+        };
+        const [minX, maxX] = symSpan(pMinX, pMaxX, compBox.minX, compBox.maxX);
+        const [minY, maxY] = symSpan(pMinY, pMaxY, compBox.minY, compBox.maxY);
+        return { minX, maxX, minY, maxY };
       };
       for (const c of comps) {
         if (!c.box) continue;
         const pol = resolveKoPolicy(c.designator);
         if (!pol) continue;
-        const box = { minX: c.box.minX - pol.margin, minY: c.box.minY - pol.margin, maxX: c.box.maxX + pol.margin, maxY: c.box.maxY + pol.margin };
         const ownPads = pads.filter((p) => p.comp === c.designator && p.box);
         const ownNets = new Set(ownPads.map((p) => p.net).filter(Boolean));
         const touchesOwnPad = (s) => ownPads.some((p) => pointInBox({ x: s.x1, y: s.y1 }, p.box, 2) || pointInBox({ x: s.x2, y: s.y2 }, p.box, 2));
@@ -975,19 +1067,28 @@ try {
             Math.hypot(s.x1 - pt.x, s.y1 - pt.y) <= 2 || Math.hypot(s.x2 - pt.x, s.y2 - pt.y) <= 2
           ));
         };
+        const explicitLayers = explicitKeepoutsByComp.get(c.designator) || null;
+        const defaultBox = pol.innerBodyOnly
+          ? innerBodyFallbackBox(c.box, ownPads)
+          : { minX: c.box.minX - pol.margin, minY: c.box.minY - pol.margin, maxX: c.box.maxX + pol.margin, maxY: c.box.maxY + pol.margin };
+        const boxForLayer = (lyr) => (pol.innerBodyOnly && explicitLayers && explicitLayers.has(lyr)) ? explicitLayers.get(lyr) : defaultBox;
         const hitSegs = [];
         for (const s of segs) {
           if (pol.layers.size && !pol.layers.has(s.layer)) continue;
           if (isOwnExitStub(s)) continue;
-          if (segIntersectsBox(s, box)) hitSegs.push(s);
+          if (segIntersectsBox(s, boxForLayer(s.layer))) hitSegs.push(s);
         }
-        const hitVias = viaPts.filter((v) => pointInBox(v, box, 2) && !ownPads.some((p) => pointInBox(v, p.box, 2)));
+        const viaCheckBoxes = pol.innerBodyOnly && explicitLayers && explicitLayers.size
+          ? Array.from(explicitLayers.values())
+          : [defaultBox];
+        const hitVias = viaPts.filter((v) => viaCheckBoxes.some((vb) => pointInBox(v, vb, 1)) && !ownPads.some((p) => pointInBox(v, p.box, 2)));
         if (hitSegs.length || hitVias.length) {
+          const usedMargin = pol.innerBodyOnly ? 0 : pol.margin;
           addFinding({
-            category: 'keepout', severity: 'error', component: c.designator, keepoutCategory: pol.category, marginMil: pol.margin,
+            category: 'keepout', severity: 'error', component: c.designator, keepoutCategory: pol.category, marginMil: usedMargin, innerBodyOnly: pol.innerBodyOnly,
             traceSegments: hitSegs.length, vias: hitVias.length,
             samples: hitSegs.slice(0, 3).map((s) => ({ net: s.net, layer: s.layer, x1: round(s.x1), y1: round(s.y1), x2: round(s.x2), y2: round(s.y2) })).concat(hitVias.slice(0, 2).map((v) => ({ net: v.net, via: true, x: round(v.x), y: round(v.y) }))),
-            message: '禁布器件 ' + c.designator + '(' + pol.category + ') 下方有 ' + hitSegs.length + ' 段走线、' + hitVias.length + ' 个过孔（放宽 ' + pol.margin + 'mil）。',
+            message: '禁布器件 ' + c.designator + '(' + pol.category + ') 下方有 ' + hitSegs.length + ' 段走线、' + hitVias.length + ' 个过孔（' + (pol.innerBodyOnly ? '内本体净空' : '放宽 ' + pol.margin + 'mil') + '）。',
           });
         }
       }
@@ -1643,6 +1744,41 @@ try {
           } else if (list.length >= 5 && (totLen / list.length) < 65) {
             addFinding({ category: 'routeNeatness', severity: 'warning', subType: 'stairStep', net, layer, segments: list.length, avgSegMil: round(totLen / list.length, 1), message: '网络 ' + net + '（层 ' + layer + '）由 ' + list.length + ' 段碎折线组成锯齿阶梯状（均长 ' + round(totLen / list.length, 1) + 'mil），建议化简为单次 45° 折线' });
           }
+        }
+      }
+      // v5.9.3：邻层正交走线检查（过孔能省则省，没办法换层则与邻近信号层垂直正交，适配 2/4/6 层）
+      const dirCfg = (RT && RT.layerDirections) || {};
+      const sigLayers = (activeCopper.length ? activeCopper : [1, 2])
+        .filter((id) => String(dirCfg[String(id)] || '').toLowerCase() !== 'plane')
+        .sort((a, b) => a - b);
+      const adjPairs = new Set();
+      for (let i = 0; i + 1 < sigLayers.length; i += 1) adjPairs.add(sigLayers[i] + ':' + sigLayers[i + 1]);
+      const minCrossPar = num(RV.crossLayerParallelMinMil, num(RT && RT.crossLayerParallelMinMil, 120));
+      const nonGndSegs = segs.filter((s) => classifyNet(s.net) !== 'ground' && Math.hypot(s.x2 - s.x1, s.y2 - s.y1) >= minCrossPar);
+      const crossSeen = new Set();
+      for (let i = 0; i < nonGndSegs.length; i += 1) {
+        const a = nonGndSegs[i];
+        const ax = a.x2 - a.x1, ay = a.y2 - a.y1, lenA = Math.hypot(ax, ay);
+        const da = segDeg(ax, ay), ux = ax / lenA, uy = ay / lenA;
+        for (let j = i + 1; j < nonGndSegs.length; j += 1) {
+          const b = nonGndSegs[j];
+          if (a.layer === b.layer) continue;
+          const pk = a.layer < b.layer ? a.layer + ':' + b.layer : b.layer + ':' + a.layer;
+          if (!adjPairs.has(pk)) continue;
+          const bx = b.x2 - b.x1, by = b.y2 - b.y1;
+          const db = segDeg(bx, by);
+          if (Math.min(angDiff(da, db), angDiff((da + 180) % 360, db)) > 15) continue;
+          const t1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy, t2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
+          const ov = Math.min(lenA, Math.max(t1, t2)) - Math.max(0, Math.min(t1, t2));
+          if (ov < minCrossPar) continue;
+          const midBx = (b.x1 + b.x2) / 2, midBy = (b.y1 + b.y2) / 2;
+          const lateral = Math.abs((midBx - a.x1) * (-uy) + (midBy - a.y1) * ux);
+          if (lateral > 10) continue;
+          const ck = [a.net + '@' + a.layer, b.net + '@' + b.layer].sort().join('|');
+          if (crossSeen.has(ck)) continue;
+          crossSeen.add(ck);
+          routingMetrics.crossLayerParallelHits = (routingMetrics.crossLayerParallelHits || 0) + 1;
+          addFinding({ category: 'routeNeatness', severity: 'warning', subType: 'crossLayerParallel', nets: [a.net, b.net], layers: [a.layer, b.layer], overlapMil: round(ov, 1), lateralGapMil: round(lateral, 1), message: '邻近信号层 ' + a.layer + '/' + b.layer + ' 上 ' + a.net + ' 与 ' + b.net + ' 同向平行重叠 ' + round(ov) + 'mil（横向距 ' + round(lateral, 1) + 'mil），换层走线应与邻层正交垂直以防宽边串扰' });
         }
       }
     }

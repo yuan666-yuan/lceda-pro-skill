@@ -112,30 +112,121 @@ function padBoxOf(pad) {
   const pg = padGeometry(pad);
   return pg.valid ? pg.bbox : null;
 }
+function padMetaOf(pad, compLayer) {
+  const pg = padGeometry(pad);
+  if (!pg.valid || !pg.bbox) return null;
+  let layerIds = Array.isArray(pg.layerIds) && pg.layerIds.length ? pg.layerIds.map(Number).filter(Number.isFinite) : [];
+  if (!layerIds.length) {
+    try {
+      const l = pad && typeof pad.getState_Layer === 'function' ? Number(pad.getState_Layer()) : NaN;
+      if (Number.isFinite(l)) layerIds = [l];
+    } catch (e) { /* ignore */ }
+  }
+  if (!layerIds.length) layerIds = [num(compLayer, 1)];
+  const isThroughHole = pg.isThroughHole === true || layerIds.includes(12) || layerIds.length > 1 || num(pg.holeDiameter, 0) > 0;
+  return { box: pg.bbox, layerIds, isThroughHole };
+}
+function unionBoxes(boxes) {
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  for (const b of boxes || []) {
+    if (!b) continue;
+    if (b.minX < minX) minX = b.minX;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  return minX < maxX && minY < maxY ? { minX, maxX, minY, maxY } : null;
+}
+// 对称裁剪包络：器件本体通常关于焊盘中心线对称，而位号丝印偏居一侧；
+// 取焊盘跨度与 box 对称半宽的较大值，既保住宽壳晶振（X1）本体宽度，又自动剥离偏置丝印。
+function symmetricBodySpan(pMin, pMax, bMin, bMax) {
+  const pc = (pMin + pMax) / 2;
+  const pHalf = Math.max(0, (pMax - pMin) / 2);
+  if (!Number.isFinite(bMin) || !Number.isFinite(bMax) || bMax <= bMin) return [pMin, pMax];
+  const symHalf = Math.min(pc - bMin, bMax - pc);
+  const half = Math.max(pHalf, symHalf > pHalf ? symHalf : pHalf);
+  return [Math.max(bMin, pc - half), Math.min(bMax, pc + half)];
+}
+function componentBodyBox(box, padBoxes) {
+  const u = unionBoxes(padBoxes);
+  if (!u) return box;
+  const [minX, maxX] = symmetricBodySpan(u.minX, u.maxX, box.minX, box.maxX);
+  const [minY, maxY] = symmetricBodySpan(u.minY, u.maxY, box.minY, box.maxY);
+  return { minX, maxX, minY, maxY };
+}
 
 // 把禁布矩形收缩到「本体」范围，让器件自己的焊盘留在禁布区外，避免路由器连不上焊盘。
-// v5.9.2：支持 innerBodyOnly 与 padGapMil —— 对晶振/电感等 2 端器件，焊盘内侧再退让 padGapMil（默认 6mil）
-// 且非焊盘两侧不外扩，严格只扣在两焊盘之间的器件内本体，彻底避免官方 DRC 报 Prohibited Region vs Track 拦截器件自身出线。
+// v5.9.3 修复：
+//   - 2 脚器件（电感 L1/L2、插件晶振 X1 等）直接按两焊盘主轴（|dx|>=|dy| 判左右，否则判上下）精确取两焊盘内侧夹缝，
+//     彻底杜绝含丝印外框把横放 2 脚电感错判为上下焊盘而在器件上下画出细长禁布条的实机 bug；
+//   - 3+ 脚器件按焊盘联合包络做归一化边判定，不受丝印外框与长宽比干扰；
+//   - 非安装层无本器件焊盘时（如 SMD 电感底面），innerBodyOnly 直接使用对称器件本体包络（不外扩、不偏移）。
 function keepoutBoxFor(box, padBoxes, margin, excludePads, opts) {
   const o = opts || {};
   const padGap = Math.max(0, num(o.padGapMil, 0));
   const innerBodyOnly = o.innerBodyOnly === true;
   if (excludePads === false || !padBoxes || !padBoxes.length) {
+    if (innerBodyOnly) {
+      const bb = o.bodyBox || box;
+      return { left: bb.minX, right: bb.maxX, bottom: bb.minY, top: bb.maxY, excludePads: false, innerBodyOnly: true, padGapMil: padGap };
+    }
     return { left: box.minX - margin, right: box.maxX + margin, bottom: box.minY - margin, top: box.maxY + margin, excludePads: false };
   }
-  let left = box.minX, right = box.maxX, bottom = box.minY, top = box.maxY;
+  const validPads = padBoxes.filter(Boolean);
+  if (!validPads.length) {
+    if (innerBodyOnly) {
+      const bb = o.bodyBox || box;
+      return { left: bb.minX, right: bb.maxX, bottom: bb.minY, top: bb.maxY, excludePads: false, innerBodyOnly: true, padGapMil: padGap };
+    }
+    return { left: box.minX - margin, right: box.maxX + margin, bottom: box.minY - margin, top: box.maxY + margin, excludePads: false };
+  }
+  const padUnion = unionBoxes(validPads) || box;
+  const sideMargin = innerBodyOnly ? 0 : margin;
+
+  // 2 脚器件：按两焊盘中心连线主轴直接取内侧夹缝，免疫丝印外框与封装长宽比
+  if (validPads.length === 2) {
+    const p0 = validPads[0], p1 = validPads[1];
+    const c0x = (p0.minX + p0.maxX) / 2, c0y = (p0.minY + p0.maxY) / 2;
+    const c1x = (p1.minX + p1.maxX) / 2, c1y = (p1.minY + p1.maxY) / 2;
+    const dx = Math.abs(c1x - c0x), dy = Math.abs(c1y - c0y);
+    let left, right, bottom, top;
+    if (dx >= dy) {
+      const pL = c0x <= c1x ? p0 : p1, pR = c0x <= c1x ? p1 : p0;
+      left = pL.maxX + padGap;
+      right = pR.minX - padGap;
+      const [sy0, sy1] = symmetricBodySpan(padUnion.minY, padUnion.maxY, box.minY, box.maxY);
+      bottom = innerBodyOnly ? sy0 : Math.min(box.minY, sy0) - sideMargin;
+      top = innerBodyOnly ? sy1 : Math.max(box.maxY, sy1) + sideMargin;
+    } else {
+      const pB = c0y <= c1y ? p0 : p1, pT = c0y <= c1y ? p1 : p0;
+      bottom = pB.maxY + padGap;
+      top = pT.minY - padGap;
+      const [sx0, sx1] = symmetricBodySpan(padUnion.minX, padUnion.maxX, box.minX, box.maxX);
+      left = innerBodyOnly ? sx0 : Math.min(box.minX, sx0) - sideMargin;
+      right = innerBodyOnly ? sx1 : Math.max(box.maxX, sx1) + sideMargin;
+    }
+    if (right - left < 2 || top - bottom < 2) {
+      return { left, right, bottom, top, excludePads: true, innerBodyOnly, padGapMil: padGap, skip: true, reason: 'pads-collapse' };
+    }
+    return { left, right, bottom, top, excludePads: true, innerBodyOnly, padGapMil: padGap };
+  }
+
+  // 3+ 脚或单脚器件：以对称器件本体 / 焊盘联合包络为参照，按归一化比例判边，不受丝印偏置影响
+  const ref = innerBodyOnly ? componentBodyBox(box, validPads) : box;
+  let left = ref.minX, right = ref.maxX, bottom = ref.minY, top = ref.maxY;
   const sides = { left: false, right: false, top: false, bottom: false };
-  const cx = (box.minX + box.maxX) / 2, cy = (box.minY + box.maxY) / 2;
-  const tol = Math.max(1, Math.min(box.maxX - box.minX, box.maxY - box.minY) * 0.05);
-  for (const pb of padBoxes) {
-    if (!pb) continue;
+  const refW = Math.max(1, padUnion.maxX - padUnion.minX);
+  const refH = Math.max(1, padUnion.maxY - padUnion.minY);
+  const cx = (padUnion.minX + padUnion.maxX) / 2, cy = (padUnion.minY + padUnion.maxY) / 2;
+  const tolX = Math.max(1, refW * 0.08), tolY = Math.max(1, refH * 0.08);
+  for (const pb of validPads) {
     const pcx = (pb.minX + pb.maxX) / 2, pcy = (pb.minY + pb.maxY) / 2;
-    if (Math.abs(pcx - cx) < tol && Math.abs(pcy - cy) < tol) continue; // 中心焊盘（如散热盘）不收缩本体
+    if (Math.abs(pcx - cx) < tolX && Math.abs(pcy - cy) < tolY) continue; // 中心焊盘（如散热盘）不收缩本体
     const d = [
-      { side: 'left', v: pcx - box.minX },
-      { side: 'right', v: box.maxX - pcx },
-      { side: 'bottom', v: pcy - box.minY },
-      { side: 'top', v: box.maxY - pcy },
+      { side: 'left', v: (pcx - padUnion.minX) / refW },
+      { side: 'right', v: (padUnion.maxX - pcx) / refW },
+      { side: 'bottom', v: (pcy - padUnion.minY) / refH },
+      { side: 'top', v: (padUnion.maxY - pcy) / refH },
     ].sort((a, b) => a.v - b.v);
     const side = d[0].side;
     sides[side] = true;
@@ -147,7 +238,6 @@ function keepoutBoxFor(box, padBoxes, margin, excludePads, opts) {
   if (right - left < 2 || top - bottom < 2) {
     return { left, right, bottom, top, excludePads: true, innerBodyOnly, padGapMil: padGap, skip: true, reason: 'pads-collapse' };
   }
-  const sideMargin = innerBodyOnly ? 0 : margin;
   return {
     left: sides.left ? left : left - sideMargin,
     right: sides.right ? right : right + sideMargin,
@@ -582,28 +672,51 @@ try {
       let box = null;
       try { box = await eda.pcb_Primitive.getPrimitivesBBox([c.getState_PrimitiveId()]); } catch (e) { W.push('读取禁铺器件包围盒失败 ' + designator + '：' + msgOf(e)); }
       if (!box) continue;
+      let padMetas = [];
       let padBoxes = [];
-      if (pol.excludePads) {
-        padBoxes = rawPads.map(padBoxOf).filter(Boolean);
+      if (pol.excludePads || pol.innerBodyOnly) {
+        padMetas = rawPads.map((rp) => padMetaOf(rp, compLayer)).filter(Boolean);
+        padBoxes = padMetas.map((pm) => pm.box);
         if (rawPads.length > padBoxes.length) {
           W.push('禁布器件 ' + designator + ' 有 ' + (rawPads.length - padBoxes.length) + '/' + rawPads.length + ' 个焊盘几何读不到真实尺寸，未使用默认尺寸替代');
         }
       }
-      let kb = keepoutBoxFor(box, padBoxes, pol.margin, pol.excludePads, { innerBodyOnly: pol.innerBodyOnly, padGapMil: pol.padGapMil });
-      if (kb.skip) {
-        if (pol.allowPadCover) {
-          kb = { left: box.minX - pol.margin, right: box.maxX + pol.margin, bottom: box.minY - pol.margin, top: box.maxY + pol.margin, excludePads: false, fallback: 'pads-collapse' };
-        } else {
-          keepoutsSkipped.push({ designator, category: pol.category, reason: kb.reason, padCount: padBoxes.length });
-          W.push('禁布器件 ' + designator + '(' + pol.category + ') 排除焊盘后无净空本体（' + kb.reason + '），已跳过以免遮盖焊盘');
-          continue;
-        }
+      const bodyBox = componentBodyBox(box, padBoxes);
+      const baseKb = keepoutBoxFor(box, padBoxes, pol.margin, pol.excludePads, { innerBodyOnly: pol.innerBodyOnly, padGapMil: pol.padGapMil, bodyBox });
+      if (!pol.innerBodyOnly && baseKb.skip && !pol.allowPadCover) {
+        keepoutsSkipped.push({ designator, category: pol.category, reason: baseKb.reason, padCount: padBoxes.length });
+        W.push('禁布器件 ' + designator + '(' + pol.category + ') 排除焊盘后无净空本体（' + baseKb.reason + '），已跳过以免遮盖焊盘');
+        continue;
       }
-      const left = kb.left, top = kb.top, w = Math.max(1, kb.right - kb.left), h = Math.max(1, kb.top - kb.bottom);
+      let anyLayerValid = false;
       for (const L of pol.layers) {
         if (activeLayers.length && !activeLayers.includes(L.id)) { W.push('禁铺层 ' + L.name + ' 未启用，跳过 ' + designator); continue; }
         const rTypes = (L.id === compLayer) ? pol.mountingRuleTypes : pol.otherRuleTypes;
         if (!Array.isArray(rTypes) || !rTypes.length) continue;
+        // v5.9.3：仅对启用 innerBodyOnly 的电感/晶振按层区分安装面与背面——
+        // 安装面与通孔层严格排除本层焊盘（取两焊盘间内本体），SMD 背面无本器件焊盘时直接覆盖对称器件本体正下方；
+        // 非 innerBodyOnly（legacy/antenna 等）维持整器件统一口径，确保 pads-collapse 跨层一致跳过。
+        const layerPadBoxes = (pol.innerBodyOnly && pol.excludePads)
+          ? padMetas.filter((pm) => pm.isThroughHole || pm.layerIds.includes(L.id)).map((pm) => pm.box)
+          : padBoxes;
+        let kb;
+        if (pol.innerBodyOnly && pol.excludePads && !layerPadBoxes.length && padMetas.length && L.id !== compLayer) {
+          kb = Object.assign(keepoutBoxFor(box, [], pol.margin, false, { innerBodyOnly: true, padGapMil: 0, bodyBox }), { excludePads: true, underBodyOppositeLayer: true });
+        } else if (pol.innerBodyOnly && pol.excludePads && layerPadBoxes.length !== padBoxes.length) {
+          kb = keepoutBoxFor(box, layerPadBoxes, pol.margin, true, { innerBodyOnly: true, padGapMil: pol.padGapMil, bodyBox });
+        } else {
+          kb = baseKb;
+        }
+        if (kb.skip) {
+          if (pol.allowPadCover) {
+            kb = { left: box.minX - pol.margin, right: box.maxX + pol.margin, bottom: box.minY - pol.margin, top: box.maxY + pol.margin, excludePads: false, fallback: 'pads-collapse' };
+          } else {
+            keepoutsSkipped.push({ designator, category: pol.category, layer: L.name, layerId: L.id, reason: kb.reason, padCount: layerPadBoxes.length });
+            continue;
+          }
+        }
+        anyLayerValid = true;
+        const left = kb.left, top = kb.top, w = Math.max(1, kb.right - kb.left), h = Math.max(1, kb.top - kb.bottom);
         const name = 'KEEPOUT_' + designator + '_' + L.name;
         const key = name + '@' + L.id;
         const hitUnnamed = unnamedBoxes.find((u) => u.layer === L.id
@@ -613,15 +726,18 @@ try {
         if (refreshSkill && hitUnnamed && !dryRun && typeof eda.pcb_PrimitiveRegion.delete === 'function') {
           try { writeAttempted = true; await eda.pcb_PrimitiveRegion.delete([hitUnnamed.id]); keepoutsRemoved.push({ id: hitUnnamed.id, name: '(unnamed-match:' + name + ')', layer: L.id }); } catch (e) { writeUncertain = true; W.push('清理匹配禁布区失败 ' + name + '：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
         }
-        if (dryRun) { keepoutsCreated.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, ruleTypes: rTypes, dryRun: true, excludePads: kb.excludePads, padCount: padBoxes.length }); continue; }
+        if (dryRun) { keepoutsCreated.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, ruleTypes: rTypes, dryRun: true, excludePads: kb.excludePads, padCount: layerPadBoxes.length }); continue; }
         try {
           const poly = eda.pcb_MathPolygon.createPolygon(['R', left, top, w, h, 0, 0]);
           writeAttempted = true;
           const reg = await eda.pcb_PrimitiveRegion.create(L.id, poly, rTypes, name, 0, false);
-          keepoutsCreated.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, ruleTypes: rTypes, id: reg && reg.getState_PrimitiveId ? reg.getState_PrimitiveId() : null, excludePads: kb.excludePads, padCount: padBoxes.length, fallback: kb.fallback || null });
+          keepoutsCreated.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, ruleTypes: rTypes, id: reg && reg.getState_PrimitiveId ? reg.getState_PrimitiveId() : null, excludePads: kb.excludePads, padCount: layerPadBoxes.length, fallback: kb.fallback || null });
           existingKey.add(key);
           if (!reg) { writeUncertain = true; W.push('创建禁铺区返回空 ' + name + '：变更结果 unknown，禁止盲目重试'); }
         } catch (e) { writeUncertain = true; keepoutsSkipped.push({ designator, category: pol.category, layer: L.name, layerId: L.id, name, error: msgOf(e) }); W.push('创建禁铺区失败 ' + name + '：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); }
+      }
+      if (!anyLayerValid && baseKb.skip) {
+        W.push('禁布器件 ' + designator + '(' + pol.category + ') 排除焊盘后无净空本体（' + baseKb.reason + '），已跳过以免遮盖焊盘');
       }
     }
   }
