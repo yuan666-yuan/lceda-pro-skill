@@ -392,6 +392,11 @@
     "crosstalkParallelMinMil": 70,
     "busRiverMaxBundle": 6,
     "gndPourChannelMinMil": 20,
+    "preferParametricRiver": true,
+    "preferThroughHoleLayerSwap": true,
+    "forbidSameNetLoop": true,
+    "crossLayerOrthogonal": true,
+    "crossLayerParallelMinMil": 120,
     "layerDirections": {
       "1": "H",
       "2": "V",

@@ -400,6 +400,10 @@
     "busRiverMaxBundle": 5,
     "gndPourChannelMinMil": 28,
     "preferParametricRiver": true,
+    "preferThroughHoleLayerSwap": true,
+    "forbidSameNetLoop": true,
+    "crossLayerOrthogonal": true,
+    "crossLayerParallelMinMil": 120,
     "layerDirections": {
       "1": "H",
       "2": "V"
