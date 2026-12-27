@@ -1,7 +1,7 @@
 {
   "skill": "lceda-pro",
-  "version": "5.9.2",
-  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.9.2 河道优先与实机零错闭环版）：32 个零依赖工具（23 画布/Source API + 9 离线 Node）+ 45 个可选离线 Python 辅助脚本与 43 项审板；融合 v3.3/v5.1 实机美学经验，新增参数化平行河道与孤立 GND 搜索库 route_river_kit.js、过孔实时连通刷新（消幽灵开路）、内本体禁布防切出线、独立安装孔避让与 THT 12 层修复。",
+  "version": "5.9.3",
+  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.9.3 实机精修与河道工具化版）：33 个零依赖工具（23 画布/Source API + 10 离线 Node）+ 45 个可选离线 Python 辅助脚本与 43 项审板；修复 2 脚电感/晶振内本体禁布几何与 PCB BOM 导出缺陷，新增正式声明式河道工具 pcb_river_route、同网环路拦截、过孔能省则省/邻层正交校验与密脚多段颈缩识别。",
   "transport": {
     "cli": "lceda-pro",
     "sessionCommand": "lceda-pro open --path <project> --headless",
@@ -1751,6 +1751,25 @@
       }
     },
     {
+      "name": "pcb_river_route",
+      "script": "scripts/js/pcb_river_route.js",
+      "description": "声明式平行河道与孤立 SMD GND 搜孔离线生成器（零依赖 Node，不碰画布、禁官方自动布线）：自动读取 pcb_inspect/pcb_route_plan 焊盘坐标（U2.41 -> J1.5），生成等距 45° 平行河道并执行 0.01mil 连续几何校验、同网环路拦截、邻层正交检查与起终点连通校验，输出 pcb_route 候选载荷。",
+      "canvasRequired": false,
+      "runtime": "node-offline",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": { "type": "object", "description": "pcb_inspect 或 pcb_route_plan 快照（也可经 --inspect 传入）" },
+          "rivers": { "type": "array", "description": "声明式平行河道配置数组（支持 U2.41 焊盘引用或 [x,y]）" },
+          "manualRoutes": { "type": "array", "description": "T1 手工关键网路径（支持焊盘引用）" },
+          "manualVias": { "type": "array", "description": "手工过孔坐标列表" },
+          "isolatedGndPads": { "type": "array", "description": "需自动搜孔的孤立 SMD GND 焊盘列表" },
+          "options": { "type": "object", "description": "minGapMil/holeToHoleMil/edgeGapMil/checkEndpoints/checkSameNetLoops/checkCrossLayerOrthogonal" }
+        },
+        "additionalProperties": true
+      }
+    },
+    {
       "name": "export_netlist",
       "script": "scripts/js/export_netlist.js",
       "description": "通过官方 pcb/sch_ManufactureData.getNetlistFile 导出并校验网表；exists=true 且 size>0 才成功，失败给 UNMEASURED 与手动导出路径。netlistType 枚举值包内无实机核实依据，标 UNMEASURED（netlistTypeStatus）。",
@@ -1832,6 +1851,8 @@
       "CANVAS_API_UNAVAILABLE",
       "IMPORT_FAILED",
       "EXPORT_FAILED",
+      "EMPTY_BOM",
+      "SAME_NET_LOOP_VIOLATION",
       "SAVE_FAILED",
       "SOURCE_ERROR",
       "EXECUTION_ERROR",

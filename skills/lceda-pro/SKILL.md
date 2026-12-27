@@ -1,39 +1,38 @@
 ---
 name: lceda-pro
 author: yuan666-yuan
-description: "嘉立创 EDA 自动化；零依赖 Node 32 工具 + 45 Python 辅助，43 项审板。禁官方自动布局/布线；关键网手工，单调总线优先平行河道，杂线走求解器+dryRun确认。v5.9.2：河道优先+过孔实时刷新+内本体禁布+独立螺孔避让。"
+description: "嘉立创 EDA 自动化；零依赖 Node 33 工具 + 45 Python 辅助，43 项审板。禁官方自动布局/布线；关键网手工，单调总线走 pcb_river_route，杂线走求解器+dryRun确认。v5.9.3：省孔正交+环路拦截+真内本体禁布+PCB BOM可靠导出。"
 ---
 
-# 嘉立创 EDA 专业版自动化（官方 lceda-pro CLI · v5.9.2）
+# 嘉立创 EDA 专业版自动化（官方 lceda-pro CLI · v5.9.3）
 
-本 Skill 仅通过官方 `lceda-pro` CLI（`doctor / open / invoke / session / mode / doc / format`）与**零依赖 Node 脚本**操作原理图/PCB；**禁止**第三方桥接、GUI 点击与鼠标自动化。主流程不依赖 Python；`scripts/*.py` 为可选离线分析/审计辅助（缺 Python 时优雅降级）。
+本 Skill 仅通过官方 `lceda-pro` CLI（`doctor / open / invoke / session / mode / doc / format`）与**零依赖 Node 脚本**操作原理图/PCB；**禁止**第三方桥接与 GUI 点击。主流程不依赖 Python；`scripts/*.py` 为可选离线辅助（缺 Python 优雅降级）。
 
 > **硬性边界与强制约束**
-> 1. **双模式边界**：**抄画**忠实原图与指定料，不确定项必问用户并过 `spec_draft_validate.js` 清零 `uncertain`；**自主设计**先确认架构/选型/成本（`references/component-cost.md`）再建图，禁编造料号参数。
-> 2. **禁用官方自动布局/自动布线**：严禁 `autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`。布局用 `pcb_place`；关键网手工；单调总线优先 `scripts/lib/route_river_kit.js` 平行河道；仅杂线用 `pcb_route_solve` 候选，须 `pcb_route dryRun:true` + 人工确认再落线。
-> 3. **规格从板读取**：用 `pcb_inspect`/`pcb_route_plan` 读板框/叠层；无板框先 `pcb_board_setup` dryRun 计划。
+> 1. **双模式边界**：**抄画**忠实原图与指定料，不确定项必问用户并过 `spec_draft_validate.js` 清零 `uncertain`；**自主设计**先确认架构/选型/成本（`references/component-cost.md`）再建图，禁编造料号。
+> 2. **禁用官方自动布局/布线**：严禁 `autoLayout`/`autoRouting`/`startAutoRouting`/`ULTRA_FAST`。布局用 `pcb_place`；关键网手工；单调总线用 `pcb_river_route`（底层 `scripts/lib/route_river_kit.js`）；仅杂线用 `pcb_route_solve` 候选，须 `pcb_route dryRun:true` + 人工确认落线。
+> 3. **规格从板读取**：用 `pcb_inspect`/`pcb_route_plan` 读板框/叠层；无板框先 `pcb_board_setup` dryRun。
 > 4. **确认、备份与冻结**：改板前先只读 `plan` 确认，`implement` 自动备份；禁擅改冻结器件/丝印/坐标，多地网（`GND`/`PGND`/`AGND`）严禁跨网混缝。
-> 5. **冲突裁决与超时语义**：用户指令 > 本 `SKILL.md` > 参考规范；落盘超时或无可靠回读一律 `outcome:"unknown"`、`retryAllowed:false`，禁自动重试，须先只读回读核对。
+> 5. **冲突裁决与超时语义**：用户指令 > 本 `SKILL.md` > 参考规范；落盘超时或无可靠回读一律 `outcome:"unknown"`、`retryAllowed:false`，禁自动重试，先只读回读。
 
 ---
 
 ## 1. 前置检查（开干前跑一次）
 
 ```powershell
-# 一键检查 Node / lceda-pro CLI / 工具清单一致性
+# 环境/清单自检与实机接入检查
 node scripts/js/skill_doctor.js --text
-# 实机操作前再核对运行中的客户端与模式
 lceda-pro doctor
 lceda-pro mode query
 ```
 
-> v5.6 doctor 判据：退出码 0、`ok`/`connected`/`versionMatch` 为 true 且 `resultChannel` 不为 false；缺字段不算成功。
+> doctor 判据：退出码 0、`ok`/`connected`/`versionMatch` 为 true 且 `resultChannel != false`。
 
 | 前置条件 | 要求 | 不满足时 |
 |---|---|---|
-| 客户端版本 | 桌面版 ≥ v4.1.70（`addNetFlag` 需 ≥ v4.1.83，`getStackup` 需 ≥ v4.1.93） | 请用户升级，不自行安装 |
-| 运行模式 | 原理图 Source API 在线可用；**PCB 画布工具要求 `OFFLINE` / `HALF_OFFLINE`** | 请用户切离线/半离线并重启 |
-| 文件权限 | 客户端开启「外部交互 / 文件导出」 | 请用户在客户端设置中开启 |
+| 客户端版本 | 桌面版 ≥ v4.1.70（`addNetFlag` ≥ v4.1.83，`getStackup` ≥ v4.1.93） | 请用户升级 |
+| 运行模式 | 原理图在线可用；**PCB 画布要求 `OFFLINE` / `HALF_OFFLINE`** | 切离线/半离线并重启 |
+| 文件权限 | 开启「外部交互 / 文件导出」 | 客户端设置中开启 |
 
 ---
 
@@ -45,7 +44,7 @@ lceda-pro mode query
 | **自主设计原理图 / 选型控本** | `sch_probe_parts` → 方案确认 → `sch_from_spec`（`-Headless`）→ `run_drc(sch)` | `references/pre-design-ledger.md`、`references/schematic-rules.md`、`references/component-cost.md`、`references/electrical-audit.md` |
 | **看参考图抄画原理图** | `spec_draft_validate.js` → `sch_probe_parts` → `sch_from_spec`（`-Headless`） | `references/schematic-from-image.md`、`references/schematic-copy.md` |
 | **端到端 PCB（布局→布线→铺铜→审板→导出）** | `scripts/lceda-pcb-e2e.ps1`（两阶段 `plan` / `implement`） | `references/batch-routing.md`、`references/tools-reference.md`、`references/layout.md` |
-| **分批工整布线（河道优先 + A\* 兜底）** | `pcb_route_plan`（`-OutFile -Summary`）→ 单调总线用 `scripts/lib/route_river_kit.js` → 零散杂线用 `pcb_route_solve.js` → `pcb_route` | `references/batch-routing.md`、`references/routing-guidelines.md` |
+| **分批工整布线（河道优先 + A\* 兜底）** | `pcb_route_plan`（`-OutFile -Summary`）→ 单调总线用 `pcb_river_route.js`（自动解析焊盘坐标）→ 零散杂线用 `pcb_route_solve.js` → `pcb_route` | `references/batch-routing.md`、`references/routing-guidelines.md` |
 | **工程计算（线宽/过孔/阻抗/间距/热/PDN）** | `node scripts/js/pcb_calc.js <cmd>`（`stackups`；`z0/zdiff --stackup`） | `references/engineering-calc.md`、`references/stackup-2-6.md`、`references/jlc-stackup-impedance.md` |
 | **离线走线门禁（RT-13 斜线 / 3W 间距）** | `node scripts/js/pcb_route_gate.js <file.json>` | `references/quality-gates.md`、`references/routing-guidelines.md` |
 | **同网弱接头 / 残尾 / 孤立过孔审计** | `node scripts/js/pcb_junction_audit.js <file.json>` 或 `pcb_review`（含第 37/38 项） | `references/tools-reference.md`、`references/quality-gates.md` |
@@ -53,10 +52,10 @@ lceda-pro mode query
 | **交付验收 / 功率 / 开尔文 / 四方对账 / SHA-256** | `node scripts/js/pcb_delivery_check.js <snap.json> --export-dir <dir> --write-manifest <file>` | `references/manufacturing-signoff.md`、`references/power-modules.md`、`references/kelvin-sensing.md`、`references/dfm.md` |
 | **开工分诊 / 续跑 / 跨会话改板状态** | 先只读 `pcb_inspect`→`pcb_route_plan` 判阶段；已有原理图不重画；维护设计记录与恢复检查点 | `references/start-and-resume.md`、`references/verification-ladder.md`、`references/design-record.md` |
 | **高速总线 / SDRAM / 差分对 / 时钟 / EMC / 多层** | `pcb_route_solve.js`（`busGroups` + `allowBusGroup:true`）+ `highspeed_check.js` / `pcb_review` | `references/multilayer-design-rules.md`、`references/memory.md`、`references/interfaces.md`、`references/emi-emc.md` |
-| **外部桥接（SPICE / 实铜 LVS / SI·PI·热）** | 无内建引擎：现有工具导出对接文件，外部工具跑，结果按格式回读校验（UNMEASURED） | `references/external-bridges.md` |
+| **外部桥接（SPICE / LVS / SI·PI·热）** | 无内建引擎：导出对接文件，外部工具跑完按格式回读校验（UNMEASURED） | `references/external-bridges.md` |
 | **实机端到端回归测试** | `scripts/lceda-e2e-regression.ps1 -Project <样板> -BaselineFile <基线>` | `references/e2e-regression.md` |
 | **上电就烧 / 新板排查** | 只读诊断，**不运行改板工具** | `references/bringup-troubleshooting.md`、`references/pcb-design-pitfalls.md` |
-| **查 eda.* API / 工程源格式** | 高频查 `references/_quick-reference.md`；生僻 API / 源格式直接现查 `lceda-pro doc api --search <词>` / `lceda-pro doc format --search <词>` | `references/_quick-reference.md`、`references/api.md`、`guide/cli-for-ai.md` |
+| **查 eda.* API / 源格式** | 高频查 `references/_quick-reference.md`；生僻项现查 `lceda-pro doc api/format --search <词>` | `references/_quick-reference.md`、`references/api.md`、`guide/cli-for-ai.md` |
 
 ---
 
@@ -71,19 +70,20 @@ lceda-pro mode query
 
 【阶段二：分阶段确认落盘】（自动备份，单会话复用；每阶段停下报指标看画布）
   ① 示范核心：pcb_rules → pcb_pour(keepout内本体) → 晶振(0孔对称)+粗电源地+1组主河道 → 停下确认
-  ② 河道与杂线：单调总线优先 route_river_kit.js 平行河道 → 杂线 pcb_route_solve → pcb_route(dryRun→confirmed，自动 via.modify 实时刷新) → 停下确认
-  ③ 铺铜接地：pcb_pour(pour) → pcb_stitch(自动刷新+独立螺孔避让) → 孤立SMD地用 solveIsolatedGndPads 补孔 → rebuild
+  ② 河道与杂线：单调总线用 `pcb_river_route`（自动锚定焊盘+环路/正交校验）→ 杂线 `pcb_route_solve` → `pcb_route`(dryRun→confirmed，自动 via.modify 刷新) → 停下确认
+  ③ 铺铜接地：pcb_pour(pour) → pcb_stitch(自动刷新+螺孔避让) → 孤立SMD地用 `pcb_river_route` 补孔 → rebuild
   ④ 终检交付：pcb_review(43项) → run_drc(pcb) → [均通过+签核+四方对账] → export_gerber/bom/pnp
 ```
 
-### 3.2 工整布线与提速铁律（v5.9.2 三级路由）
+### 3.2 工整布线与提速铁律（v5.9.3 省孔正交 + 三级路由）
 
 1. **单会话 + 摘要落盘**：复用 `-Session -KeepSession`；`pcb_inspect`/`pcb_route_plan` 用 `-OutFile -Summary`；大参数走 `-ArgsFile`，重跑用 `onlyMissing:true`。
-2. **三级布线（河道为主，A\* 仅兜底）**：
-   - **T1 关键网手工**：晶振 0 孔等长对称；2 层电源推荐 `5V 24–28mil` / `3V3 20–24mil`（密脚颈缩 `10–12mil`）/ SMD 地扇出 `16–18mil`。
-   - **T2 单调河道（禁直喂 A\*）**：MCU→排针等无交叉总线用 `scripts/lib/route_river_kit.js`（≥3W、统一 45° 倒角、组间留 `28–30mil` 顶层地通道、跨电源整排错位短跳线≤220mil、0.01mil 校验）。
+2. **省孔与邻层正交铁律（2/4/6 层通用）**：**过孔能省则省**（优先借通孔焊盘免费换层、单调总线 0 孔直达），**迫不得已换层时须与邻近信号层正交垂直**；`pcb_route`/`pcb_river_route` 自动拦截同网冗余闭合环路并告警邻层平行重叠。
+3. **三级布线（河道为主，A\* 仅兜底）**：
+   - **T1 关键网手工**：晶振 0 孔等长对称；2 层电源 `5V 24–28mil` / `3V3 20–24mil`（密脚颈缩 `10–12mil`）/ SMD 地扇出 `16–18mil`。
+   - **T2 单调河道（禁直喂 A\*）**：MCU→排针等无交叉总线用 `pcb_river_route.js`（自动查焊盘、≥3W、统一 45° 倒角、组间 `28–30mil` 顶层地通道、错位跳线≤220mil、0.01mil+端点校验）。
    - **T3 杂线补刀**：仅跨区杂线走 `pcb_route_solve`（≤2 孔/网，`viaClearanceStrict` 默认开；降档：先开 `multiStrategy` → 放宽 `viaClearanceStrict` → 降线宽/间距）。
-3. **分步停顿 + 先探测后建图**：陌生料号先 `sch_probe_parts`；严格按「示范核心 → 河道/杂线 → 铺铜 DRC」分段停下来看图确认，禁一口气闷头全跑完。
+4. **分步停顿 + 先探测后建图**：陌生料号先 `sch_probe_parts`；按「示范核心 → 河道/杂线 → 铺铜 DRC」分段停下来看图确认，禁闷头全跑完。
 
 ### 3.3 常用执行命令
 
@@ -91,7 +91,7 @@ lceda-pro mode query
 
 ---
 
-## 4. 工具速查表（`tools.json` 为机器可读权威，共 32 个）
+## 4. 工具速查表（`tools.json` 为机器可读权威，共 33 个）
 
 ### 4.1 画布 / Source API 工具（23 个，经 `lceda-run.ps1` / `lceda-pro invoke` 执行）
 
@@ -99,7 +99,7 @@ lceda-pro mode query
 |---|---|---|
 | `create_project` / `add_component` / `wire_schematic` | 建工程、放器件、连线 | `ok`、`project` |
 | `sch_probe_parts` | 并发探测 UUID/封装/引脚名 | `summary.found`、`missing`、`pinSummary` |
-| `sch_from_spec` | 按 JSON 建图（零碰撞门禁+功能框+网表核对+多页拆分/A3自适应/多单元/连接契约/独立几何校验，文字框估算 UNMEASURED） | `verification.netlist.ok`、`verification.contract`、`verification.geometryCheck`、`collisionReport`、`blocks` |
+| `sch_from_spec` | 按 JSON 建图（零碰撞/功能框/网表/多页/A3/多单元/连接契约/独立几何校验，文字框 UNMEASURED） | `verification.netlist.ok`、`verification.contract`、`verification.geometryCheck`、`collisionReport`、`blocks` |
 | `sync_to_pcb` | 原理图同步 PCB + 前后差异报告 | `ok`、`diff`、`warnings` |
 | `pcb_inspect` | 只读事实底稿（板框/铜厚/飞线/下限） | `boardSpec`、`rats.total` |
 | `pcb_board_setup` | 板框/叠层/规则/板级禁布计划（默认 dryRun） | `outlineStages`、`readback`、`outcome`、`keepoutPlan` |
@@ -108,37 +108,38 @@ lceda-pro mode query
 | `pcb_rules` / `pcb_diffpair` | 同步规则/等长组/差分对定义 | `created`、`conflicts`、`failed` |
 | `pcb_route` | 线/孔/`fills[]`+散热孔（`onlyMissing`/`suggestedFix`） | `dryRunGate`、`engineeringClearance`、`remaining.realRats`、`outcome` |
 | `pcb_pour` / `pcb_stitch` | 分级禁布/铺铜/重算 + 单地缝合（防混缝） | `created/skipped`、`counts.byMode` |
-| `pcb_review` | 43 项体检（含弱接头/残尾/高速 3 项/跨分割参考面/酸角/爬电间隙/散热孔/阻抗突变） | `passed`、`failedCategories` |
+| `pcb_review` | 43 项体检（弱接头/残尾/高速 3 项/跨分割/酸角/爬电/散热孔/阻抗突变/邻层正交） | `passed`、`failedCategories` |
 | `run_drc` | 官方终检（不可替代） | `data.pcb.pass`、`failedItems` |
 | `export_gerber` / `export_bom` / `export_pnp` / `export_netlist` / `export_step` / `export_pdf` | 官方生产/网表/STEP/PDF 导出 | `savedPath`、`exists`、`file.size`、`manualExportPath` |
 
-### 4.2 零依赖离线 Node 工具（9 个，`node scripts/js/<tool>.js`）
+### 4.2 零依赖离线 Node 工具（10 个，`node scripts/js/<tool>.js`）
 
 | 工具 | 作用 |
 |---|---|
-| `skill_doctor` | 检测 Node/`lceda-pro` CLI/清单一致性（v5.6：运行中编辑器优先、`--live --strict`） |
-| `pcb_route_solve` | A*+协商拥塞+逃逸+蛇形；差分耦合/BGA逃逸/river/gloss 候选（默认关）；`multiStrategy` 默认关，密集板显式开（只产候选） |
-| `pcb_calc` | 15 项 IPC-2221/2141/2221B 工程计算器（`stackups`/`--stackup` 叠层预设） |
+| `skill_doctor` | 检测 Node/`lceda-pro` CLI/清单一致性（运行中编辑器优先、`--live --strict`） |
+| `pcb_river_route` | 声明式平行河道与孤立 GND 搜孔（查焊盘坐标、0.01mil/环路/正交/端点校验，输出 `pcb_route` JSON） |
+| `pcb_route_solve` | A*+拥塞+逃逸+蛇形；差分/BGA/river/gloss/multiStrategy 默认关（只产候选） |
+| `pcb_calc` | 15 项 IPC-2221/2141/2221B 工程计算器（`stackups`/`--stackup`） |
 | `highspeed_check` | 高速总线离线检查（`busLength` / `diffPairHighSpeed` / `clockNet`） |
 | `pcb_route_gate` | RT-13 斜线统计与 3W 平行间距离线质量门禁 |
-| `pcb_junction_audit` | 同网弱接头（圆头擦边细颈）、悬空残尾、重复回头线与孤立过孔离线审计（独立于 DRC） |
-| `pcb_delivery_check` | 交付验收 + 功率 IPC-2221 + 开尔文 + 泪滴 + BOM/CPL/原生/DNP 四方对账 + SHA-256 清单 |
-| `inspect_to_inventory` | `pcb_inspect` / `pcb_route_plan` → `snapshot/place/inventory` JSON 桥接转换 |
-| `spec_draft_validate` | 草稿结构/PinMux/电源引脚完整性校验（无引脚功能数据标 UNMEASURED） |
+| `pcb_junction_audit` | 同网弱接头、悬空残尾、重复回头线与孤立过孔离线审计 |
+| `pcb_delivery_check` | 交付验收 + 功率/开尔文/泪滴 + BOM/CPL/原生/DNP 四方对账 + SHA-256 清单 |
+| `inspect_to_inventory` | `pcb_inspect` / `pcb_route_plan` → `snapshot/place/inventory` 桥接转换 |
+| `spec_draft_validate` | 草稿结构/PinMux/电源引脚完整性校验（缺数据标 UNMEASURED） |
 
 ### 4.3 JS / Python 分工表
 
 | 运行时 | 职责边界 | 权威性与降级 |
 |---|---|---|
-| **JS（32 工具，`scripts/js/*.js`）** | 全部 EDA API 交互、布线求解、落盘门禁、43 项审板、IPC/阻抗计算与交付对账 | **唯一主流程权威**（零依赖 Node） |
-| **Python（45 脚本，`scripts/*.py`）** | 离线 `.epro2` 分析、风格整理、DRC 分诊、Gerber 清单、BOM 对比、PDF 提取与布局辅助 | 可选离线辅助；无 Python 优雅降级；重叠脚本以 JS 为准（全量 45/45 见 `references/js-python-division.md`） |
+| **JS（33 工具，`scripts/js/*.js`）** | 全部 EDA API 交互、河道/布线求解、落盘门禁、43 项审板、IPC 计算与交付对账 | **主流程唯一权威**（零依赖 Node） |
+| **Python（45 脚本，`scripts/*.py`）** | 离线 `.epro2` 分析、风格整理、DRC 分诊、Gerber/BOM/PDF 辅助 | 可选离线辅助；缺 Python 降级；重叠以 JS 为准（`references/js-python-division.md`） |
 
 ---
 
 ## 5. 返回判定与证据纪律
 
-1. **两层判定**：先看 CLI 信封 `ok`，再看业务 `value.ok`，成功也须复核上表必看字段。
-2. **三档结论**：区分 **已验证**（附证据）、**未执行**、**未确认**；未跑 `run_drc` 不得宣称 DRC 通过，DRC=0 不等于工整/SI 通过。
+1. **两层判定**：先看 CLI 信封 `ok`，再看业务 `value.ok`，成功须复核上表必看字段。
+2. **三档结论**：区分 **已验证**（附证据）、**未执行**、**未确认**；未跑 `run_drc` 不得宣称通过，DRC=0 ≠ 工整/SI 通过。
 3. **超时/未确认**：`REQUEST_TIMEOUT` 先 `session abort` 再重开；`partial`/`unknown`/`not_in_source`/`stale` 均属 UNMEASURED。
 
 | 输出 | 能证明 | 不能证明 |

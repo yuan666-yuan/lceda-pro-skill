@@ -11,14 +11,14 @@
 
 | 组件 | 要求 | 说明与降级边界 |
 |---|---|---|
-| **Node.js** | ≥ 18（已于 `v26.14.0` 离线实测） | **核心必需**。32 个主工具（23 个 EDA 画布/Source API 工具 + 9 个离线 Node 工具）均为零第三方 npm 依赖。 |
+| **Node.js** | ≥ 18（已于 `v26.14.0` 离线实测） | **核心必需**。33 个主工具（23 个 EDA 画布/Source API 工具 + 10 个离线 Node 工具）均为零第三方 npm 依赖。 |
 | **嘉立创 EDA 专业版桌面端** | ≥ v4.1.70（`addNetFlag` ≥ v4.1.83，`getStackup` ≥ v4.1.93） | 实机操作必需；PCB 画布工具要求 `OFFLINE` 或 `HALF_OFFLINE` 模式并开启外部交互/导出权限。 |
-| **Python 3.x（可选）** | Python 3.x（实测 `Python 3.14.10`） | **仅用于 `scripts/` 下 45 个离线分析/风格/审计/布局辅助 `.py` 脚本与测试**。**无 Python 时，全部 32 个 JS 主工具与完整原理图/PCB 自动化主流程 100% 正常运行**，仅离线 Python 辅助脚本降级为不可用。 |
+| **Python 3.x（可选）** | Python 3.x（实测 `Python 3.14.10`） | **仅用于 `scripts/` 下 45 个离线分析/风格/审计/布局辅助 `.py` 脚本与测试**。**无 Python 时，全部 33 个 JS 主工具与完整原理图/PCB 自动化主流程 100% 正常运行**，仅离线 Python 辅助脚本降级为不可用。 |
 | **可选 Python 三方库** | `shapely>=2`（用于 4 个几何/铜区审查 `.py`）、`pypdf`（用于 `layout_datasheet.py`） | 未安装时其余纯标准库 `.py` 脚本正常运行，需 Shapely 的 4 个脚本及其测试自动跳过/不可用。 |
 
 ## JS / Python 分工概览
 
-- **JS 主工具链（32 个，`scripts/js/*.js`）**：负责全部嘉立创 EDA API 交互、确定性布线求解、落盘干跑门禁、43 项审板、IPC/阻抗计算与交付四方对账——**主流程唯一权威**。
+- **JS 主工具链（33 个，`scripts/js/*.js`）**：负责全部嘉立创 EDA API 交互、声明式河道生成与确定性布线求解、落盘干跑门禁、43 项审板、IPC/阻抗计算与交付四方对账——**主流程唯一权威**。
 - **Python 离线辅助链（45 个，`scripts/*.py`）**：负责 `.epro2` 原生流离线分析、布局/走线风格审阅、DRC 分诊、Gerber 清单核对、BOM 现金流对比、PDF 手册提取与交叉校验。完整 45/45 分工、输入输出及重叠裁决见 [references/js-python-division.md](references/js-python-division.md)。
 
 ## 快速开始
