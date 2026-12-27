@@ -371,7 +371,279 @@ function verify45Angles(routes, tolDeg = 0.25) {
   return errors;
 }
 
-// ---------- 0.01mil 精确连续几何批量 DRC 校验器（v3.3 + v5.1 同源） ----------
+// ---------- 同网冗余平行环路 / 重叠线段检测（v5.9.3：防 JTDO 平行四边形闭合环路漏网） ----------
+function isGroundNetName(net) {
+  return /^(GND|AGND|DGND|PGND|GNDA|GNDD|SGND|CGND|FGND|VSS|0V)(\b|_|$)/i.test(String(net || ''));
+}
+function isPowerNetName(net) {
+  return /^(VCC|VDD|VBAT|VIN|VBUS|VSYS|VOUT|VCORE|\+?3V3|\+?5V|\+?12V|\+?24V|\+?1V8|\+?2V5|PWR|AVDD|DVDD|PVDD|VDDA|VDDD|VREF)(\b|_|$)/i.test(String(net || ''));
+}
+function collinearOverlapMil(a, b) {
+  const dx1 = a.x2 - a.x1, dy1 = a.y2 - a.y1, len1 = Math.hypot(dx1, dy1);
+  const dx2 = b.x2 - b.x1, dy2 = b.y2 - b.y1, len2 = Math.hypot(dx2, dy2);
+  if (len1 < 0.1 || len2 < 0.1) return null;
+  const ux = dx1 / len1, uy = dy1 / len1;
+  const vx = dx2 / len2, vy = dy2 / len2;
+  const cross = Math.abs(ux * vy - uy * vx);
+  if (cross > 0.025) return null; // > ~1.4 deg
+  const perp1 = Math.abs((b.x1 - a.x1) * (-uy) + (b.y1 - a.y1) * ux);
+  const perp2 = Math.abs((b.x2 - a.x1) * (-uy) + (b.y2 - a.y1) * ux);
+  const gap = Math.max(perp1, perp2);
+  const t1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy;
+  const t2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
+  const ov = Math.min(len1, Math.max(t1, t2)) - Math.max(0, Math.min(t1, t2));
+  return { gapMil: gap, overlapMil: ov };
+}
+
+function detectSameNetLoops(routes, existingLines, opts = {}) {
+  const errors = [];
+  const warnings = [];
+  const allowPowerLoop = opts.forbidPowerLoop !== true;
+  const byKey = new Map();
+  const pushSeg = (seg) => {
+    if (!seg || !seg.net || isGroundNetName(seg.net)) return;
+    if (Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) < 0.05) return;
+    const key = seg.net + '|' + seg.layer;
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(seg);
+  };
+  for (let ri = 0; ri < (routes || []).length; ri++) {
+    const r = routes[ri];
+    const pts = r && r.points || [];
+    const lyr = num(r && r.layer, 1);
+    const net = String(r && r.net || '');
+    for (let i = 1; i < pts.length; i++) {
+      pushSeg({ net, layer: lyr, x1: pts[i - 1][0], y1: pts[i - 1][1], x2: pts[i][0], y2: pts[i][1], ri, source: 'batch' });
+    }
+  }
+  for (const ex of existingLines || []) {
+    if (!ex || !ex.net) continue;
+    pushSeg({
+      net: String(ex.net), layer: num(ex.layer, 1),
+      x1: num(ex.x1, ex.sx), y1: num(ex.y1, ex.sy), x2: num(ex.x2, ex.ex), y2: num(ex.y2, ex.ey),
+      ri: -1, source: 'existing',
+    });
+  }
+
+  for (const [key, segList] of byKey.entries()) {
+    if (segList.length < 2) continue;
+    const split = key.split('|');
+    const net = split[0], layer = Number(split[1]);
+    if (!segList.some((s) => s.source === 'batch')) continue;
+    const isPwr = isPowerNetName(net);
+    const emit = (item) => {
+      if (isPwr && allowPowerLoop) warnings.push(item);
+      else errors.push(item);
+    };
+
+    // 1) 同网同层共线重叠段（例如两条路径重合了同一段出线）
+    const seenOverlap = new Set();
+    for (let i = 0; i < segList.length; i++) {
+      for (let j = i + 1; j < segList.length; j++) {
+        const a = segList[i], b = segList[j];
+        if (a.source !== 'batch' && b.source !== 'batch') continue;
+        const ov = collinearOverlapMil(a, b);
+        if (ov && ov.gapMil <= 0.6 && ov.overlapMil > 1.0) {
+          const okKey = net + '@' + layer + ':' + i + ':' + j;
+          if (!seenOverlap.has(okKey)) {
+            seenOverlap.add(okKey);
+            emit({
+              type: 'same-net-overlap-seg', net, layer,
+              overlapMil: snap(ov.overlapMil, 2),
+              routeIndices: [a.ri, b.ri].filter((x) => x >= 0),
+            });
+          }
+        }
+      }
+    }
+
+    // 2) T 型节点切分 + 无向图圈秩检测（E - V + C > 0 即存在闭合环路，如平行四边形双路径）
+    const vKey = (x, y) => Math.round(x * 2) / 2 + ',' + Math.round(y * 2) / 2;
+    const allPts = new Map();
+    for (const s of segList) {
+      allPts.set(vKey(s.x1, s.y1), [s.x1, s.y1]);
+      allPts.set(vKey(s.x2, s.y2), [s.x2, s.y2]);
+    }
+    const ptsArr = Array.from(allPts.entries());
+    const adj = new Map();
+    const edgeSet = new Set();
+    const addEdge = (u, v) => {
+      if (u === v) return;
+      const ek = u < v ? u + '->' + v : v + '->' + u;
+      if (edgeSet.has(ek)) return;
+      edgeSet.add(ek);
+      if (!adj.has(u)) adj.set(u, []);
+      if (!adj.has(v)) adj.set(v, []);
+      adj.get(u).push(v);
+      adj.get(v).push(u);
+    };
+    for (const s of segList) {
+      const dx = s.x2 - s.x1, dy = s.y2 - s.y1, len = Math.hypot(dx, dy);
+      if (len < 0.05) continue;
+      const ux = dx / len, uy = dy / len;
+      const onSeg = [];
+      for (const [k, pt] of ptsArr) {
+        const d = ptSegDist(pt[0], pt[1], s.x1, s.y1, s.x2, s.y2);
+        if (d <= 0.6) {
+          const t = (pt[0] - s.x1) * ux + (pt[1] - s.y1) * uy;
+          if (t >= -0.6 && t <= len + 0.6) onSeg.push({ k, t });
+        }
+      }
+      onSeg.sort((a, b) => a.t - b.t);
+      for (let m = 1; m < onSeg.length; m++) addEdge(onSeg[m - 1].k, onSeg[m].k);
+    }
+    // 找连通分量并计算环数（E - V + 1 > 0）
+    const visited = new Set();
+    for (const start of adj.keys()) {
+      if (visited.has(start)) continue;
+      const stack = [start];
+      visited.add(start);
+      const compNodes = [];
+      let degSum = 0;
+      while (stack.length) {
+        const u = stack.pop();
+        compNodes.push(u);
+        const nbs = adj.get(u) || [];
+        degSum += nbs.length;
+        for (const nb of nbs) {
+          if (!visited.has(nb)) { visited.add(nb); stack.push(nb); }
+        }
+      }
+      const V = compNodes.length;
+      const E = degSum / 2;
+      const cycles = E - V + 1;
+      if (cycles > 0) {
+        emit({
+          type: 'same-net-redundant-loop', net, layer,
+          cycleCount: cycles, vertices: V, edges: E,
+          sampleNodes: compNodes.slice(0, 6),
+        });
+      }
+    }
+  }
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+// ---------- 跨层正交校验（v5.9.3：过孔能省则省，没办法换层则邻层垂直走线，适配 2/4/6 层） ----------
+function checkCrossLayerOrthogonality(routes, existingLines, opts = {}) {
+  const minOverlap = num(opts.crossLayerMinOverlapMil, 120);
+  const maxGap = num(opts.crossLayerMaxLateralGapMil, 10);
+  const maxAngleDiff = num(opts.crossLayerParallelAngleDeg, 15);
+  let pairs = Array.isArray(opts.adjacentSignalPairs) && opts.adjacentSignalPairs.length ? opts.adjacentSignalPairs : null;
+  if (!pairs) {
+    const sigLayers = Array.isArray(opts.signalLayers) && opts.signalLayers.length >= 2
+      ? opts.signalLayers.map(Number).filter(Number.isFinite)
+      : [1, 2];
+    pairs = [];
+    for (let i = 0; i + 1 < sigLayers.length; i++) pairs.push([sigLayers[i], sigLayers[i + 1]]);
+  }
+  const pairSet = new Set(pairs.map(([a, b]) => (a < b ? a + ':' + b : b + ':' + a)));
+  const batchSegs = [];
+  for (let ri = 0; ri < (routes || []).length; ri++) {
+    const r = routes[ri];
+    const net = String(r && r.net || '');
+    if (!net || isGroundNetName(net)) continue;
+    const lyr = num(r && r.layer, 1);
+    const pts = r && r.points || [];
+    for (let i = 1; i < pts.length; i++) {
+      batchSegs.push({ net, layer: lyr, x1: pts[i - 1][0], y1: pts[i - 1][1], x2: pts[i][0], y2: pts[i][1], ri, source: 'batch' });
+    }
+  }
+  const allSegs = batchSegs.slice();
+  for (const ex of existingLines || []) {
+    if (!ex || !ex.net || isGroundNetName(ex.net)) continue;
+    allSegs.push({
+      net: String(ex.net), layer: num(ex.layer, 1),
+      x1: num(ex.x1, ex.sx), y1: num(ex.y1, ex.sy), x2: num(ex.x2, ex.ex), y2: num(ex.y2, ex.ey),
+      ri: -1, source: 'existing',
+    });
+  }
+  const warnings = [];
+  const seen = new Set();
+  for (let i = 0; i < batchSegs.length; i++) {
+    const a = batchSegs[i];
+    const ax = a.x2 - a.x1, ay = a.y2 - a.y1, lenA = Math.hypot(ax, ay);
+    if (lenA < minOverlap) continue;
+    const ux = ax / lenA, uy = ay / lenA;
+    for (let j = 0; j < allSegs.length; j++) {
+      const b = allSegs[j];
+      if (a === b || a.layer === b.layer) continue;
+      const pk = a.layer < b.layer ? a.layer + ':' + b.layer : b.layer + ':' + a.layer;
+      if (!pairSet.has(pk)) continue;
+      const bx = b.x2 - b.x1, by = b.y2 - b.y1, lenB = Math.hypot(bx, by);
+      if (lenB < minOverlap) continue;
+      const cosA = Math.abs((ax * bx + ay * by) / (lenA * lenB));
+      const angDeg = Math.acos(Math.min(1, cosA)) * 180 / Math.PI;
+      if (angDeg > maxAngleDiff) continue;
+      const t1 = (b.x1 - a.x1) * ux + (b.y1 - a.y1) * uy;
+      const t2 = (b.x2 - a.x1) * ux + (b.y2 - a.y1) * uy;
+      const ov = Math.min(lenA, Math.max(t1, t2)) - Math.max(0, Math.min(t1, t2));
+      if (ov < minOverlap) continue;
+      const midBx = (b.x1 + b.x2) / 2, midBy = (b.y1 + b.y2) / 2;
+      const lateral = Math.abs((midBx - a.x1) * (-uy) + (midBy - a.y1) * ux);
+      if (lateral > maxGap) continue;
+      const dedup = [a.net + '@' + a.layer, b.net + '@' + b.layer].sort().join('|');
+      if (seen.has(dedup)) continue;
+      seen.add(dedup);
+      warnings.push({
+        type: 'cross-layer-parallel',
+        nets: [a.net, b.net],
+        layers: [a.layer, b.layer],
+        overlapMil: snap(ov, 1),
+        lateralGapMil: snap(lateral, 1),
+        angleDiffDeg: snap(angDeg, 1),
+      });
+    }
+  }
+  return warnings;
+}
+
+// ---------- 走线起终点连通锚定校验（v5.9.3：离线防 PB2 式 20mil 坐标手误断头） ----------
+function verifyRouteEndpoints(board, routes, vias, opts = {}) {
+  const tol = num(opts.endpointTolMil, 2.0);
+  const pads = ((board && board.pads) || []).map(normalizePad);
+  const existLines = ((board && board.lines) || []).map((l) => ({
+    net: String(l.net || ''), layer: num(l.layer, 1),
+    x1: num(l.x1, l.sx), y1: num(l.y1, l.sy), x2: num(l.x2, l.ex), y2: num(l.y2, l.ey),
+  }));
+  const allVias = ((board && board.vias) || []).concat(vias || []).map((v) => ({
+    net: String(v.net || ''), x: num(v.x, 0), y: num(v.y, 0),
+    r: num(v.diameterMil, num(v.diameter, 20)) / 2,
+  }));
+  const allBatchSegs = [];
+  for (let ri = 0; ri < (routes || []).length; ri++) {
+    const r = routes[ri];
+    const pts = r && r.points || [];
+    const lyr = num(r && r.layer, 1);
+    const net = String(r && r.net || '');
+    for (let i = 1; i < pts.length; i++) {
+      allBatchSegs.push({ net, layer: lyr, x1: pts[i - 1][0], y1: pts[i - 1][1], x2: pts[i][0], y2: pts[i][1], ri });
+    }
+  }
+  const errors = [];
+  for (let ri = 0; ri < (routes || []).length; ri++) {
+    const r = routes[ri];
+    const pts = r && r.points || [];
+    if (pts.length < 2) continue;
+    const net = String(r.net || ''), lyr = num(r.layer, 1);
+    const ends = [{ end: 'start', pt: pts[0] }, { end: 'end', pt: pts[pts.length - 1] }];
+    for (const e of ends) {
+      const [px, py] = e.pt;
+      const hitPad = pads.some((p) => p.net === net && (p.isThroughHole || p.layerIds.includes(lyr)) && ptBoxDist(px, py, p.box) <= tol);
+      if (hitPad) continue;
+      const hitVia = allVias.some((v) => v.net === net && Math.hypot(px - v.x, py - v.y) <= v.r + tol);
+      if (hitVia) continue;
+      const hitOtherRoute = allBatchSegs.some((s) => s.ri !== ri && s.net === net && s.layer === lyr && ptSegDist(px, py, s.x1, s.y1, s.x2, s.y2) <= tol);
+      if (hitOtherRoute) continue;
+      const hitExistLine = existLines.some((l) => l.net === net && l.layer === lyr && ptSegDist(px, py, l.x1, l.y1, l.x2, l.y2) <= tol);
+      if (hitExistLine) continue;
+      errors.push({ type: 'detached-endpoint', net, layer: lyr, routeIndex: ri, end: e.end, point: [snap(px, 2), snap(py, 2)] });
+    }
+  }
+  return errors;
+}
+
+// ---------- 0.01mil 精确连续几何批量 DRC 校验器（v3.3 + v5.1 同源 + v5.9.3 环路/跨层正交/端点校验） ----------
 function verifyBatchGeometry(board, routes, vias, opts = {}) {
   const minGap = num(opts.minGapMil, 6.0);
   const holeToHoleMil = num(opts.holeToHoleMil, 12.0);
@@ -518,6 +790,23 @@ function verifyBatchGeometry(board, routes, vias, opts = {}) {
     if (cnt > signalMaxVias && !/^(3V3|5V|VCC|VDD|GND)/i.test(net)) {
       warnings.push({ type: 'via-budget', net, vias: cnt, limit: signalMaxVias });
     }
+  }
+
+  // v5.9.3：同网冗余平行环路/重边拦截 + 邻层正交走线告警 + 可选端点连通校验
+  if (opts.checkSameNetLoops !== false) {
+    const loopRes = detectSameNetLoops(routes, existLines, { forbidPowerLoop: opts.forbidPowerLoop === true });
+    if (opts.allowSameNetLoop === true) {
+      for (const e of loopRes.errors) warnings.push(e);
+    } else {
+      for (const e of loopRes.errors) errors.push(e);
+    }
+    for (const w of loopRes.warnings) warnings.push(w);
+  }
+  if (opts.checkCrossLayerOrthogonal !== false) {
+    for (const w of checkCrossLayerOrthogonality(routes, existLines, opts)) warnings.push(w);
+  }
+  if (opts.checkEndpoints === true) {
+    for (const e of verifyRouteEndpoints(board, routes, vias, opts)) errors.push(e);
   }
 
   return {
@@ -704,6 +993,9 @@ module.exports = {
   segBoxDist,
   buildParallelRiver,
   verify45Angles,
+  detectSameNetLoops,
+  checkCrossLayerOrthogonality,
+  verifyRouteEndpoints,
   verifyBatchGeometry,
   solveIsolatedGndPads,
 };
