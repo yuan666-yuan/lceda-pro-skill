@@ -29,6 +29,14 @@
 
 完整证据包（工程文件、板图、Gerber、BOM、贴片坐标、运行报告）：[cases/moxin-v593](cases/moxin-v593/README-case.md)
 
+## 实机案例：工业 IO 控制板许愿式自主设计（v5.9.4）
+
+![工业 IO 控制板布线完成](cases/industrial-io-v594/board.png)
+
+一句话需求，AI 自主完成原理图设计、选型、布局、布线与制造文件导出：STM32F407 主控、24V 转 5V/3.3V、双隔离 RS485、CAN、8 路光耦隔离输入、4 路继电器输出。4 层 100 × 80 mm，176 器件 / 115 网络，飞线 0，官方 DRC strict 0 错误，保存-重开幂等复核 diff 全 0，隔离带铜距全层实测，176/176 器件含立创料号。
+
+完整证据包（板图、BOM、贴片坐标、Gerber、终检报告）：[cases/industrial-io-v594](cases/industrial-io-v594/README.md)
+
 ## 安装
 
 **方式一：克隆仓库**
