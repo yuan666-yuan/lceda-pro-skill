@@ -4,7 +4,7 @@
 
 | 运行时 | 职责边界 | 权威性 | 缺失时行为 |
 |---|---|---|---|
-| **Node.js (JS，零依赖)** | 全部 32 个主工具：嘉立创 EDA API 交互（23 个画布/Source API）、确定性布线求解（`pcb_route_solve.js`）、落盘门禁（`pcb_route.js` / `pcb_route_gate.js`）、43 项审板（`pcb_review.js`）、工程计算（`pcb_calc.js`）、交付四方对账（`pcb_delivery_check.js`） | **主流程唯一权威** | 必需（Node.js ≥ 18） |
+| **Node.js (JS，零依赖)** | 全部 39 个主工具：嘉立创 EDA API 交互（29 个画布/Source API，含 `pcb_fanout` / `pcb_tidy_silk` / `pcb_teardrop`）、确定性布线求解（`pcb_route_solve.js`）、河道路由（`pcb_river_route.js`）、落盘门禁（`pcb_route.js` / `pcb_route_gate.js`）、43 项审板（`pcb_review.js`）、工程计算（`pcb_calc.js`）、交付四方对账（`pcb_delivery_check.js`） | **主流程唯一权威** | 必需（Node.js ≥ 18） |
 | **Python 3.x（可选辅助）** | 离线只读分析、`.epro2` 原生流几何解析、布线/布局风格审计、离线布局实验、BOM 现金流对比、PDF 数据手册提取、单元测试（共 45 个 `.py`） | 离线辅助与交叉校验；不直接写 EDA 画布 | 优雅降级：JS 主流程 100% 可用，Python 辅助不可用 |
 
 > **重叠口径裁决**：凡与 `scripts/js/*.js` 功能重叠的 `.py` 脚本，一律以 JS 版本为权威，禁止两边各算一套；已废弃的 `.py` 在文件头显式标注 `DEPRECATED (v5.9)` 并说明替代者，仅作交叉校验或回归保留。

@@ -214,3 +214,27 @@ if (wires.length) await eda.sch_PrimitiveWire.delete(wires.map(w => w.getState_P
 - 需要把端口 y 间距拉大到 30 以上时，就只能用阶梯走线，务必按 B7 逐条验证交叉点。
 - **相邻引脚各接电源/地标志**（间距 10）：标志符号高约 20，必然互相压住。让**上方引脚向下引出、下方引脚向上引出**即可错开。
 - **模块框及标题压到图元**：重叠检查只覆盖普通器件的包围盒。放大导出预览，检查框线与引脚线头、位号、数值和标题的间距。优先调整框和标题，保留器件位置及电气连线。创建接口和样式见 [功能分区框](schematic-rules.md#功能分区框)。
+
+## F. LCEDA Pro v4.1.x 五大实板血泪坑（v6.0 固化防护）
+
+以下 5 条均来自 HPM5E EtherCAT 4 层 212 件板与工业 IO 4 隔离域 4 层 176 件板实机踩坑，v6.0 已在工具层固化自动防护，人工编写一次性脚本时也必须严格遵守：
+
+### F1 僵尸 `beginCommandGroup` 导致“假保存成功 + 重开整板回滚”
+- **现象**：某次脚本调用 `commitCommandGroup` 时误传了组名字符串而非返回的 `groupId`（或脚本中途抛错未 `abort`），客户端底层遗留未提交的 `apigroup-*` 事务；随后 70 批 `pcb_route` 虽然遇到 `CONFLICT` 仍继续画线，且 `pcb_Document.save()` **虚假返回 `true`**；一旦关闭并重开 PCB（如 `pcb_reload_check`），整板数千条线与铺铜瞬间归零回滚。
+- **正确做法**：所有写入工具通过 `scripts/lib/command_group_guard.js` 严格保存并提交 `g.groupId`；遇到 `CONFLICT` 立即硬报错中断（绝不降级为 warning 续写）；`commitCommandGroup` 失败直接报错；`pcb_reload_check` 在 `closeDocument()` 前先做事务探针，检出残留未提交事务立即拒关防毁板。
+
+### F2 板框 `getPrimitivesBBox` 含线宽半宽 `+lineWidth/2` 偏移
+- **现象**：在 BoardOutline（Layer 11）用 6 mil 线宽画出精确 `100×80 mm`（`3937×3149.6 mil`）板框，但 `getPrimitivesBBox` 返回的外包络比中心线各边大 `3 mil`（宽高各多 `6 mil`），导致 `pcb_board_setup` 误判超差并留下双层重叠板框。
+- **正确做法**：`pcb_board_setup` 同时核对原始包络与扣减线宽外扩后的中心包络（`min(rawErr, strokeAdjustedErr)`），记录 `strokeWidthMil` 与 `strokeAdjusted`，确认匹配后安全清理旧板框。
+
+### F3 系统默认 DRC 规则配置只读锁死 `saveRuleConfiguration`
+- **现象**：直接调用 `pcb_Drc.saveRuleConfiguration(cfg, 'default', true)` 修改系统内置规则配置返回 `false` / 拒绝写入，差分对等长公差或间距规则写不进去。
+- **正确做法**：不要原地覆盖内置默认配置；先克隆为自定义配置名，调用 `saveRuleConfiguration(cfg, customName, true)` 再 `overwriteCurrentRuleConfiguration(customName)` 切为当前配置（v6.0 `pcb_diffpair` 已内置此流程）。
+
+### F4 导出路径含 `.xxx` 隐藏目录段被安全策略静默拦截
+- **现象**：向 `C:/Users/.../.gemini/...`、`.../.cache/...` 等含点开头目录段导出 Gerber/BOM/CPL/STEP/PDF/工程副本/PNG 时，`sys_FileManager.saveFile` 失败或静默无文件。
+- **正确做法**：所有生产与预览导出目录一律放在常规非点目录（如 `D:/work/exports/` 或工程目录 `exports/`）；v6.0 全部 8 个 `export_*` 工具已前置拦截 `/(?:^|\/)\.[^\/]+/` 并返回 `EXPORT_DOT_DIR_FORBIDDEN`。
+
+### F5 `export_bom` / `export_pnp` 默认产出 UTF-16LE BOM + Tab 分隔 CSV
+- **现象**：嘉立创 EDA 专业版导出的 BOM/CPL `.csv` 实际编码常为 `UTF-16LE`（`FF FE` BOM）且以 `\t` 分隔，若直接 `fs.readFileSync(path, 'utf8')` 按逗号拆分会得到乱码或 0 器件，导致交付对账失效。
+- **正确做法**：解析 EDA 导出表格前先检测 BOM（`FF FE` → `utf16le`、`FE FF` → 字节交换 `utf16le`、`EF BB BF` → 去 BOM `utf8`）并自动嗅探首行分隔符（`\t` / `,` / `;`）；v6.0 `pcb_delivery_check.js` 已内置 `readTextAutoEncoding` + `detectDelimiter`。
