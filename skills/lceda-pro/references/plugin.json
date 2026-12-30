@@ -1,0 +1,13 @@
+{
+  "name": "lceda-pro",
+  "displayName": "LCEDA Pro (嘉立创 EDA 专业版)",
+  "version": "6.0.0",
+  "author": "yuan666-yuan",
+  "logo": "assets/logo.svg",
+  "description": "嘉立创 EDA 专业版自动化插件包（v6.0 终版定型）：零依赖 Node 39 工具（29 画布/Source API + 10 离线 Node）+ 45 Python 离线辅助 + 43 项审板；新增 command_group 事务护栏、pcb_fanout / pcb_tidy_silk / pcb_teardrop、多隔离区自定义铺铜/缝合与粗电源铜皮条、双间距求解与原理图网格/标注/PNG预览，根治 HPM5E/工控板实板暴露的全部 v4.1.x 陷阱。",
+  "suggestedPrompts": [
+    "帮我跑一下 lceda-pro 的环境自检（skill_doctor）",
+    "读取当前打开的嘉立创 EDA 专业版 PCB 信息并做审板检查",
+    "根据需求设计原理图方案并给出选型与成本建议"
+  ]
+}
