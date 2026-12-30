@@ -886,7 +886,8 @@ async function createOutline(outline, oldOutline, capabilities) {
       polygon = eda.pcb_MathPolygon.createPolygon(rSource);
     }
     if (!polygon) { result.error = 'createPolygon 返回 undefined'; return result; }
-    created = await eda.pcb_PrimitivePolyline.create('', 11, polygon, num(A.lineWidthMil, 6), false);
+    const strokeWidthMil = num(A.lineWidthMil, 6);
+    created = await eda.pcb_PrimitivePolyline.create('', 11, polygon, strokeWidthMil, false);
     result.writePerformed = true; result.partialWrite = true;
     if (!created) { result.error = 'Polyline.create 返回 undefined'; return result; }
     result.writeStatus = 'PASS';
@@ -908,9 +909,19 @@ async function createOutline(outline, oldOutline, capabilities) {
     result.readback.bbox = cleanBBox(box);
     const boxReadable = box && ['minX', 'minY', 'maxX', 'maxY'].every((key) => typeof box[key] === 'number' && Number.isFinite(box[key]));
     if (!boxReadable) { result.error = '创建后 bbox 缺失或字段非有限数字'; return result; }
-    result.readback.maxBBoxErrorMil = round(Math.max(
+    // v6.0 修复：LCEDA Pro v4.1.x 的 getPrimitivesBBox 返回折线含半线宽（±lineWidthMil/2）的外包络，
+    // 例如 6mil 线宽会在四边各外扩 3mil，导致旧版 0.5mil 误差门禁必然假失败；同时兼容中心线与含线宽两种返回口径。
+    const halfStroke = strokeWidthMil / 2;
+    const rawBBoxErrorMil = round(Math.max(
       Math.abs(box.minX - outline.bbox.minX), Math.abs(box.minY - outline.bbox.minY),
       Math.abs(box.maxX - outline.bbox.maxX), Math.abs(box.maxY - outline.bbox.maxY)), 6);
+    const strokeAdjustedErrorMil = round(Math.max(
+      Math.abs((box.minX + halfStroke) - outline.bbox.minX), Math.abs((box.minY + halfStroke) - outline.bbox.minY),
+      Math.abs((box.maxX - halfStroke) - outline.bbox.maxX), Math.abs((box.maxY - halfStroke) - outline.bbox.maxY)), 6);
+    result.readback.rawBBoxErrorMil = rawBBoxErrorMil;
+    result.readback.strokeWidthMil = strokeWidthMil;
+    result.readback.strokeAdjusted = strokeAdjustedErrorMil < rawBBoxErrorMil;
+    result.readback.maxBBoxErrorMil = Math.min(rawBBoxErrorMil, strokeAdjustedErrorMil);
     if (result.readback.layer !== 11 || result.readback.closed !== true || result.readback.maxBBoxErrorMil > result.readback.toleranceMil) {
       if (result.readback.maxBBoxErrorMil > result.readback.toleranceMil) result.readbackStatus = 'FAIL';
       result.error = '板框回读未通过：需要 11 层、闭合且 bbox 误差 <= ' + result.readback.toleranceMil + 'mil';

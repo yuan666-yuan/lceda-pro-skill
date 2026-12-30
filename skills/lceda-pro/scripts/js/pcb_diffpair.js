@@ -188,15 +188,63 @@ try {
     } catch (e) { failed.push({ ...req, name, error: msgOf(e) }); }
   }
 
+  // v6.0：可选协议级差分等长公差配置（绕开 Pro v4.1.x 系统预设只读锁：克隆并保存为自定义配置再激活）
+  const PROTOCOL_TOL_MM = { 'usb-fs': 10, 'can': 10, 'rs485': 10, 'usb-hs': 1.27, 'rgmii': 2.0, 'ethercat': 2.0, 'mii': 5.0 };
+  let requestedTolMm = (typeof A.lengthToleranceMm === 'number' && isFinite(A.lengthToleranceMm) && A.lengthToleranceMm > 0) ? A.lengthToleranceMm : null;
+  if (requestedTolMm == null && typeof A.protocol === 'string') {
+    const pk = A.protocol.trim().toLowerCase();
+    if (PROTOCOL_TOL_MM[pk] != null) requestedTolMm = PROTOCOL_TOL_MM[pk];
+  }
+  let toleranceUpdate = null;
+  if (requestedTolMm != null) {
+    const customConfigName = String(A.customRuleConfigName || 'Custom_DiffPair_Rules').trim();
+    if (dryRun) {
+      toleranceUpdate = { requestedMm: requestedTolMm, customConfigName, dryRun: true, applied: false };
+    } else if (typeof eda.pcb_Drc.getCurrentRuleConfiguration === 'function' && typeof eda.pcb_Drc.overwriteCurrentRuleConfiguration === 'function') {
+      try {
+        const cfg = await eda.pcb_Drc.getCurrentRuleConfiguration();
+        const cloned = JSON.parse(JSON.stringify(cfg || {}));
+        let patchedCount = 0;
+        const patchDiffObj = (obj) => {
+          if (!obj || typeof obj !== 'object') return;
+          for (const k of Object.keys(obj)) {
+            const v = obj[k];
+            if (/tolerance|maxLengthDiff|lengthDiff/i.test(k) && typeof v === 'number') {
+              obj[k] = requestedTolMm;
+              patchedCount += 1;
+            } else if (v && typeof v === 'object') {
+              patchDiffObj(v);
+            }
+          }
+        };
+        if (cloned.DifferentialPair || cloned['Differential Pair'] || cloned.HighSpeed) {
+          patchDiffObj(cloned.DifferentialPair || cloned['Differential Pair'] || cloned.HighSpeed);
+        }
+        if (typeof eda.pcb_Drc.saveRuleConfiguration === 'function') {
+          await eda.pcb_Drc.saveRuleConfiguration(cloned, customConfigName, true).catch((e) => { W.push('saveRuleConfiguration(' + customConfigName + '): ' + msgOf(e)); });
+        }
+        const ov = await eda.pcb_Drc.overwriteCurrentRuleConfiguration(cloned);
+        toleranceUpdate = { requestedMm: requestedTolMm, customConfigName, patchedFields: patchedCount, applied: ov !== false };
+      } catch (e) {
+        W.push('更新差分等长公差失败：' + msgOf(e));
+        toleranceUpdate = { requestedMm: requestedTolMm, customConfigName, applied: false, error: msgOf(e) };
+      }
+    } else {
+      W.push('当前客户端缺少 getCurrentRuleConfiguration/overwriteCurrentRuleConfiguration，无法自动写入差分等长公差');
+      toleranceUpdate = { requestedMm: requestedTolMm, applied: false, reason: 'API_UNAVAILABLE' };
+    }
+  }
+
   let saved = null;
-  if (!dryRun && created.length && A.save !== false) {
+  if (!dryRun && (created.length || (toleranceUpdate && toleranceUpdate.applied)) && A.save !== false) {
     try { saved = await eda.pcb_Document.save(); } catch (e) { W.push('保存 PCB 失败：' + msgOf(e)); }
   }
 
   const data = {
     pcb: { board: board.name, uuid: pcbUuid },
     dryRun, created, skippedExisting, conflicts, invalid, failed,
-    existingBefore: existing.length, existingAfter: existing.length + created.length, saved,
+    existingBefore: existing.length, existingAfter: existing.length + created.length,
+    toleranceUpdate, saved,
     profileDiffPairs: defs,
     notes: [
       '差分对定义是 PCB 的 DRC 配置，不是走线；用户规则禁用自动布线，成对/等长需 AI 用显式 pcb_route 路线自己画。',

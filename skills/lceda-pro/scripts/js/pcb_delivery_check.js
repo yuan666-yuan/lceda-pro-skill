@@ -24,7 +24,50 @@ function sha256File(filePath) {
   return hash.digest('hex');
 }
 
-function parseCsvLine(line) {
+// v6.0：自动识别 UTF-16LE (FF FE) / UTF-16BE (FE FF) / UTF-8 BOM (EF BB BF) 编码
+// 兼容嘉立创 EDA export_bom / export_pnp 实际导出的「UTF-16LE + Tab 分隔 .csv」文件。
+function readTextAutoEncoding(filePath) {
+  const buf = fs.readFileSync(filePath);
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+    return buf.slice(2).toString('utf16le');
+  }
+  if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buf.length - 2);
+    for (let i = 2; i + 1 < buf.length; i += 2) {
+      swapped[i - 2] = buf[i + 1];
+      swapped[i - 1] = buf[i];
+    }
+    return swapped.toString('utf16le');
+  }
+  if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+    return buf.slice(3).toString('utf8');
+  }
+  // 无 BOM 但含大量 0x00 字节的 UTF-16LE 启发式兜底
+  const sampleLen = Math.min(buf.length, 256);
+  let zeroOdd = 0;
+  for (let i = 1; i < sampleLen; i += 2) if (buf[i] === 0) zeroOdd += 1;
+  if (sampleLen >= 16 && zeroOdd >= sampleLen / 4) return buf.toString('utf16le');
+  return buf.toString('utf8').replace(/^\uFEFF/, '');
+}
+
+function detectDelimiter(headerLine) {
+  let tabs = 0, commas = 0, semis = 0, inQ = false;
+  for (let i = 0; i < headerLine.length; i++) {
+    const ch = headerLine[i];
+    if (ch === '"') inQ = !inQ;
+    else if (!inQ) {
+      if (ch === '\t') tabs++;
+      else if (ch === ',') commas++;
+      else if (ch === ';') semis++;
+    }
+  }
+  if (tabs >= 1 && tabs >= commas) return '\t';
+  if (semis > commas && commas === 0) return ';';
+  return ',';
+}
+
+function parseCsvLine(line, delimiter) {
+  const sep = delimiter || ',';
   const out = [];
   let cur = '', inQ = false;
   for (let i = 0; i < line.length; i++) {
@@ -32,7 +75,7 @@ function parseCsvLine(line) {
     if (ch === '"') {
       if (inQ && line[i + 1] === '"') { cur += '"'; i++; }
       else inQ = !inQ;
-    } else if (ch === ',' && !inQ) {
+    } else if (ch === sep && !inQ) {
       out.push(cur.trim()); cur = '';
     } else {
       cur += ch;
@@ -42,19 +85,20 @@ function parseCsvLine(line) {
   return out;
 }
 
-// 从 BOM / CPL CSV 提取位号集合（支持单行多逗号位号 "R1,R2,R3" 与 DNP 标记列）
+// 从 BOM / CPL CSV 提取位号集合（支持 UTF-16LE/UTF-8、Tab/逗号分隔、单行多逗号位号 "R1,R2,R3" 与 DNP 标记列）
 function extractDesignatorsFromCsv(filePath, isBom) {
-  const raw = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  const raw = readTextAutoEncoding(filePath);
   const lines = raw.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) return { designators: [], dnp: [], rows: 0 };
-  const headers = parseCsvLine(lines[0]).map((h) => h.toLowerCase());
+  const delimiter = detectDelimiter(lines[0]);
+  const headers = parseCsvLine(lines[0], delimiter).map((h) => h.toLowerCase());
   const desIdx = headers.findIndex((h) => /designator|ref|位号|comment_ref/.test(h));
   const dnpIdx = headers.findIndex((h) => /dnp|mount|populate|贴片|不贴|status/.test(h));
   const idx = desIdx >= 0 ? desIdx : 0;
   const designators = new Set();
   const dnp = new Set();
   for (let i = 1; i < lines.length; i++) {
-    const cols = parseCsvLine(lines[i]);
+    const cols = parseCsvLine(lines[i], delimiter);
     const cell = cols[idx] || '';
     const tokens = cell.split(/[\s,;，；]+/).map((s) => s.trim()).filter((s) => /^[A-Za-z]+[0-9A-Za-z_]*$/.test(s));
     const dnpVal = dnpIdx >= 0 ? String(cols[dnpIdx] || '') : '';
@@ -64,7 +108,7 @@ function extractDesignatorsFromCsv(filePath, isBom) {
       else designators.add(t);
     }
   }
-  return { designators: Array.from(designators).sort(), dnp: Array.from(dnp).sort(), rows: lines.length - 1 };
+  return { designators: Array.from(designators).sort(), dnp: Array.from(dnp).sort(), rows: lines.length - 1, delimiter };
 }
 
 function extractGeometry(raw) {
@@ -331,7 +375,7 @@ function runDeliveryCheck(input, opts) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { runDeliveryCheck, extractGeometry, extractDesignatorsFromCsv, sha256File, runDeliverySoftGates };
+  module.exports = { runDeliveryCheck, extractGeometry, extractDesignatorsFromCsv, readTextAutoEncoding, detectDelimiter, sha256File, runDeliverySoftGates };
 }
 
 if (require.main === module) {

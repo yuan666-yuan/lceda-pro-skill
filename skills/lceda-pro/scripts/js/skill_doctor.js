@@ -1,5 +1,5 @@
-// lceda-pro skill / skill_doctor.js (v5.3) — 环境与工具链自检（零依赖 Node）
-// 一次性检测：Node.js / lceda-pro CLI / Python（识别 Windows Store 占位程序）/ 可选依赖 / 清单版本。
+// lceda-pro skill / skill_doctor.js (v6.0) — 环境与工具链自检（零依赖 Node）
+// 一次性检测：Node.js / lceda-pro CLI / Python（识别 Windows Store 占位程序 + 常见安装目录探测）/ 可选依赖 / 清单版本。
 // 用法：
 //   node scripts/js/skill_doctor.js
 //   node scripts/js/skill_doctor.js --text
@@ -75,49 +75,95 @@ function evaluateDoctor(exitCode, rawOrObj) {
   };
 }
 
-function checkPython() {
+function scanCommonWindowsPythons(rootsOverride) {
+  if (process.platform !== 'win32' && !Array.isArray(rootsOverride)) return [];
+  const roots = Array.isArray(rootsOverride) ? rootsOverride : [
+    'D:\\',
+    'C:\\',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Programs', 'Python') : null,
+    process.env.ProgramFiles || 'C:\\Program Files',
+  ].filter(Boolean);
+  const found = [];
+  for (const root of roots) {
+    try {
+      if (!fs.existsSync(root)) continue;
+      const entries = fs.readdirSync(root, { withFileTypes: true });
+      const pyDirs = entries
+        .filter((d) => d.isDirectory() && /^Python3\d+$/i.test(d.name))
+        .map((d) => ({ name: d.name, ver: parseInt(d.name.replace(/^Python/i, ''), 10) || 0 }))
+        .sort((a, b) => b.ver - a.ver);
+      for (const d of pyDirs) {
+        const exe = path.join(root, d.name, 'python.exe');
+        if (fs.existsSync(exe)) found.push({ name: 'python', path: exe, source: 'common-dir' });
+      }
+    } catch (e) { /* ignore unreadable root */ }
+  }
+  return found;
+}
+
+function checkPython(opts) {
+  const o = opts || {};
   const out = {
     available: false,
     executable: null,
     version: null,
     isStoreStub: false,
+    storeStubInPath: false,
+    source: null,
     shapely: false,
     pypdf: false,
     note: '',
     nodeAlternatives: ['pcb_calc.js', 'pcb_route_gate.js', 'pcb_delivery_check.js', 'highspeed_check.js', 'inspect_to_inventory.js', 'spec_draft_validate.js'],
   };
   const cands = [];
-  for (const name of ['python', 'python3', 'py']) {
-    for (const p of whichAll(name)) cands.push({ name, path: p });
+  const seen = new Set();
+  const pushCand = (c) => {
+    const key = String(c.path || '').replace(/\\/g, '/').toLowerCase();
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    cands.push(c);
+  };
+  if (Array.isArray(o.candidates)) {
+    for (const c of o.candidates) pushCand(c);
+  } else {
+    for (const name of ['python', 'python3', 'py']) {
+      for (const p of whichAll(name)) pushCand({ name, path: p, source: 'PATH' });
+    }
+    for (const c of scanCommonWindowsPythons(o.commonRoots)) pushCand(c);
   }
   if (!cands.length) {
     out.note = '未检测到 Python（本 Skill 已全量切换零依赖 Node 工具，无需 Python）。';
     return out;
   }
+  const execFn = typeof o.runSafe === 'function' ? o.runSafe : runSafe;
   for (const c of cands) {
     const norm = c.path.replace(/\\/g, '/');
     if (/WindowsApps\/python3?\.exe$/i.test(norm)) {
-      out.executable = norm;
+      if (!out.executable) out.executable = norm;
       out.isStoreStub = true;
+      out.storeStubInPath = true;
       continue;
     }
     const verArgs = c.name === 'py' ? ['-3', '--version'] : ['--version'];
-    const r = runSafe(c.path, verArgs, 4000);
+    const r = execFn(c.path, verArgs, 4000);
     const txt = (r.stdout + ' ' + r.stderr).trim();
     const m = txt.match(/Python\s+(\d+\.\d+\.\d+)/i);
     if (r.ok && m) {
       out.available = true;
       out.isStoreStub = false;
       out.executable = norm;
+      out.source = c.source || 'PATH';
       out.version = m[1];
       const modArgs = (c.name === 'py' ? ['-3'] : []).concat(['-c', 'import importlib.util as u; print(int(bool(u.find_spec("shapely"))), int(bool(u.find_spec("pypdf"))))']);
-      const mr = runSafe(c.path, modArgs, 4000);
+      const mr = execFn(c.path, modArgs, 4000);
       const mm = mr.stdout.match(/(\d)\s+(\d)/);
       if (mr.ok && mm) {
         out.shapely = mm[1] === '1';
         out.pypdf = mm[2] === '1';
       }
-      out.note = 'Python ' + out.version + ' 可用' + (!out.shapely ? '（缺少可选依赖 shapely，部分几何脚本将 skip）' : '');
+      out.note = 'Python ' + out.version + ' 可用（' + out.source + '）'
+        + (out.storeStubInPath ? ' [PATH 中存在 WindowsApps 占位程序，已自动回退真实路径]' : '')
+        + (!out.shapely ? '（缺少可选依赖 shapely，部分几何脚本将 skip）' : '');
       return out;
     }
   }
@@ -224,7 +270,7 @@ function runDoctor(opts) {
 }
 
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { runDoctor, checkPython, checkLceda, checkManifest, evaluateDoctor, runningEditorPaths };
+  module.exports = { runDoctor, checkPython, scanCommonWindowsPythons, checkLceda, checkManifest, evaluateDoctor, runningEditorPaths };
 }
 
 if (require.main === module) {
