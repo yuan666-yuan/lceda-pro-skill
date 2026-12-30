@@ -3,12 +3,13 @@
 # 宿主 Agent 通过 SKILL.md 的 YAML frontmatter 发现技能；本文件是同一份元数据的机器可读清单。
 name: lceda-pro
 author: yuan666-yuan
-version: 5.9.3
+version: 6.0.0
 description: >-
-  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v5.9.3 实机精修与河道工具化版）：
-  禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 33 个零依赖 Node 工具（23 画布/Source API + 10 离线 Node）、
-  45 个可选 Python 离线辅助脚本与 43 项审板。v5.9.3 经 STM32 实板 0-DRC 与全套制造导出打磨：修复 2 脚电感/晶振内本体禁布几何、
-  修复 PCB 页 BOM 空表/返回空不重试、正式注册声明式河道工具 pcb_river_route、新增同网环路拦截与 2/4/6 层邻层正交检查、优化密脚多段颈缩与内本体禁布审板口径。
+  嘉立创 EDA 专业版官方 lceda-pro CLI 端到端 PCB/原理图自动化、工程审查与知识库（v6.0 终版定型）：
+  禁用官方 autoLayout/autoRouting/startAutoRouting/ULTRA_FAST；含 39 个零依赖 Node 工具（29 画布/Source API + 10 离线 Node）、
+  45 个可选 Python 离线辅助脚本与 43 项审板。v6.0 融合 HPM5E EtherCAT 4 层板与工业 IO 4 隔离域 4 层板实板血泪复盘：
+  新增 command_group 事务护栏与重载探针、pcb_fanout / pcb_tidy_silk / pcb_teardrop、隔离区 customPours/clipPolygons/powerStrips、
+  双间距求解矩阵、原理图自动网格/标注/PNG 预览，根治板框线宽回读、UTF-16LE BOM/CPL、多边形焊盘、L8 电感误报与隐藏目录导出限制。
 entry: SKILL.md
 toolsFile: tools.json
 
@@ -563,6 +564,129 @@ tools:
         graphPageConfig: { type: array }
         board: { type: string }
 
+  - name: export_project
+    script: scripts/js/export_project.js
+    runtime: lceda-invoke
+    description: 通过官方 sys_FileManager.getProjectFile 只读导出工程副本（.epro2/.eprj2）并校验落盘
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [outputDir]
+      properties:
+        outputDir: { type: string }
+        fileName: { type: string }
+        extension: { type: string, default: epro2 }
+
+  - name: export_board_image
+    script: scripts/js/export_board_image.js
+    runtime: lceda-invoke
+    description: 通过官方 zoomToAllPrimitives + getCurrentRenderedAreaImage 只读导出 PCB 或原理图图页渲染图 PNG
+    inputSchema:
+      type: object
+      additionalProperties: false
+      required: [outputDir]
+      properties:
+        outputDir: { type: string }
+        fileName: { type: string }
+        target: { type: string, enum: [pcb, schematic], default: pcb }
+        page: { type: [string, integer] }
+        board: { type: string }
+        zoom: { type: boolean, default: true }
+        waitMs: { type: integer, default: 400 }
+        allowDotDir: { type: boolean, default: false }
+
+  - name: pcb_reload_check
+    script: scripts/js/pcb_reload_check.js
+    runtime: lceda-invoke
+    description: 保存→关闭→重开 PCB 的图元计数与飞线幂等复核工具（只读，含僵尸事务探针，可选复跑官方 DRC）
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        saveBeforeClose: { type: boolean, default: true }
+        waitAfterReopenMs: { type: integer, default: 800 }
+        runDrc: { type: boolean, default: false }
+        strict: { type: boolean, default: true }
+        recoverCommandGroup: { type: string, enum: [commit, rollback, abort] }
+
+  - name: pcb_fanout
+    script: scripts/js/pcb_fanout.js
+    runtime: lceda-invoke
+    description: v6.0 多层板 SMD 电源/GND 批量正交扇出与 EPAD 散热过孔阵列（12/20→8/16 自动降档、clipPolygons/excludeZones、零 viaOnPad）
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        nets: { type: array }
+        components: { type: array }
+        excludeComponents: { type: array }
+        holeMil: { type: number, default: 12 }
+        diameterMil: { type: number, default: 20 }
+        fallbackHoleMil: { type: number, default: 8 }
+        fallbackDiameterMil: { type: number, default: 16 }
+        traceWidthMil: { type: number, default: 10 }
+        clearanceMil: { type: number, default: 6 }
+        epadThermalVias: { type: boolean, default: true }
+        epadPitchMil: { type: number, default: 48 }
+        clipPolygons: { type: array }
+        excludeZones: { type: array }
+        dryRun: { type: boolean, default: true }
+        confirmed: { type: boolean, default: false }
+        autoConfirm: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        recoverCommandGroup: { type: string, enum: [commit, rollback, abort] }
+        profile: { type: object }
+
+  - name: pcb_tidy_silk
+    script: scripts/js/pcb_tidy_silk.js
+    runtime: lceda-invoke
+    description: v6.0 布线收尾独立丝印整理与 Layer 3/4 焊盘裁剪模块框/接口电压标注（严格 13 参 PCB_PrimitiveString.create）
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        tidyDesignators: { type: boolean, default: true }
+        hideValues: { type: boolean, default: true }
+        minFontSizeMil: { type: number, default: 32 }
+        minLineWidthMil: { type: number, default: 5 }
+        padClearanceMil: { type: number, default: 6 }
+        boxes: { type: array }
+        labels: { type: array }
+        clearPrefix: { type: boolean, default: false }
+        dryRun: { type: boolean, default: true }
+        confirmed: { type: boolean, default: false }
+        autoConfirm: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        recoverCommandGroup: { type: string, enum: [commit, rollback, abort] }
+        profile: { type: object }
+
+  - name: pcb_teardrop
+    script: scripts/js/pcb_teardrop.js
+    runtime: lceda-invoke
+    description: v6.0 布线清零飞线后整板 DRC 安全梯形泪滴生成工具（跳过 <14mil 密脚与禁铜区，过 Safe Spacing 校验并重算铺铜）
+    inputSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        board: { type: string }
+        nets: { type: array }
+        excludeNets: { type: array }
+        minPadWidthMil: { type: number, default: 14 }
+        minClearanceMil: { type: number }
+        includeVias: { type: boolean, default: true }
+        includePads: { type: boolean, default: true }
+        allowWithOpenRats: { type: boolean, default: false }
+        rebuildPour: { type: boolean, default: true }
+        dryRun: { type: boolean, default: true }
+        confirmed: { type: boolean, default: false }
+        autoConfirm: { type: boolean, default: false }
+        save: { type: boolean, default: true }
+        recoverCommandGroup: { type: string, enum: [commit, rollback, abort] }
+        profile: { type: object }
+
 errorContract:
   cliLayer: '顶层 ok=false → 桥接/会话/脚本失败；读 error.code'
   businessLayer: 'value.ok=false → 业务未达成；读 value.code / value.message / value.project'
@@ -592,6 +716,12 @@ errorContract:
     - EXPORT_FAILED
     - EMPTY_BOM
     - SAME_NET_LOOP_VIOLATION
+    - RELOAD_LOSS_DETECTED
+    - COMMAND_GROUP_CONFLICT
+    - COMMAND_GROUP_COMMIT_FAILED
+    - OPEN_COMMAND_GROUP_DETECTED
+    - EXPORT_DOT_DIR_FORBIDDEN
+    - OPEN_RATLINES_EXIST
     - SAVE_FAILED
     - POUR_DISABLED
     - NO_COMPONENTS

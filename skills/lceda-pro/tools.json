@@ -1,7 +1,7 @@
 {
   "skill": "lceda-pro",
-  "version": "5.9.3",
-  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v5.9.3 实机精修与河道工具化版）：33 个零依赖工具（23 画布/Source API + 10 离线 Node）+ 45 个可选离线 Python 辅助脚本与 43 项审板；修复 2 脚电感/晶振内本体禁布几何与 PCB BOM 导出缺陷，新增正式声明式河道工具 pcb_river_route、同网环路拦截、过孔能省则省/邻层正交校验与密脚多段颈缩识别。",
+  "version": "6.0.0",
+  "description": "嘉立创EDA专业版官方 lceda-pro CLI 资深 PCB 端到端自动化工具清单（v6.0 终版定型）：39 个零依赖工具（29 画布/Source API + 10 离线 Node）+ 45 个可选离线 Python 辅助脚本与 43 项审板；新增 command_group 事务护栏与重载探针、pcb_fanout / pcb_tidy_silk / pcb_teardrop、自定义隔离区铺铜/裁剪缝合/powerStrips、双间距矩阵求解与原理图自动对齐/标注/PNG预览，修复板框线宽回读、UTF-16LE BOM/CPL、多边形焊盘与 L8 电感误报、隐藏目录导出拦截等全部实板缺陷。",
   "transport": {
     "cli": "lceda-pro",
     "sessionCommand": "lceda-pro open --path <project> --headless",
@@ -735,6 +735,26 @@
           "tidySilkscreen": {
             "type": "boolean",
             "description": "布局后自动规整位号丝印：避让裸露焊盘、隐藏冗长 Value、统一 0°/90° 阅读方向并消除归属歧义（默认 true）"
+          },
+          "allowEdgeOverhang": {
+            "type": "boolean",
+            "default": false,
+            "description": "v6.0：允许板边连接器（USB-C/RJ45/TF/HDMI 等）合法超出板框 edgeOverhangMaxMil"
+          },
+          "edgeOverhangMaxMil": {
+            "type": "number",
+            "default": 80,
+            "description": "允许的板边连接器外探最大距离 mil"
+          },
+          "edgeOverhangPatterns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "自定义允许外探的连接器位号/封装正则"
+          },
+          "recoverCommandGroup": {
+            "type": "string",
+            "enum": ["commit", "rollback", "abort"],
+            "description": "v6.0：检测到未提交挂起事务时的显式恢复动作（默认直接硬拦截）"
           }
         },
         "additionalProperties": false
@@ -850,6 +870,19 @@
           "autoDetect": {
             "type": "boolean",
             "description": "启用基于命名规范的自动差分对发现（默认跟 profile.netPatterns.autoDetectDiffPairs）"
+          },
+          "lengthToleranceMm": {
+            "type": "number",
+            "description": "v6.0：可选差分对等长公差 mm（如 USB-FS 2.5 / CAN 5.0 / EtherCAT 1.27）；写入自定义规则配置（不修改只读系统默认配置）"
+          },
+          "protocol": {
+            "type": "string",
+            "enum": ["usb-fs", "usb-hs", "can", "rs485", "rgmii", "ethercat"],
+            "description": "v6.0：按接口协议自动选取推荐等长公差"
+          },
+          "customRuleConfigName": {
+            "type": "string",
+            "description": "v6.0：自定义规则配置名称（当系统默认配置只读时另存并设为当前）"
           }
         },
         "additionalProperties": false
@@ -1046,6 +1079,16 @@
             "type": "integer",
             "default": 0,
             "description": "过孔类型（0=通孔 THROUGH）"
+          },
+          "powerStrips": {
+            "type": "array",
+            "description": "v6.0：声明式粗电源铜皮条 [{net, layer, widthMil, points:[[x,y],...], chamferMil?}]，自动展开为八角倒角 pcb_PrimitiveFill 并过完整 Safe Spacing 门禁",
+            "items": { "type": "object" }
+          },
+          "recoverCommandGroup": {
+            "type": "string",
+            "enum": ["commit", "rollback", "abort"],
+            "description": "v6.0：检测到残留未提交事务时的显式恢复动作"
           }
         }
       },
@@ -1201,6 +1244,16 @@
             "type": "boolean",
             "default": true,
             "description": "重建前自动清理旧 KEEPOUT_* 区域（绝不碰用户自定义区域）"
+          },
+          "customPours": {
+            "type": "array",
+            "description": "v6.0：任意多边形/矩形自定义分岛铺铜 [{net, layer, rect:[x1,y1,x2,y2]|points:[[x,y],...], priority?, fillMethod?, preserveSilos?, insetMil?}]，支持多隔离地/分岛电源平面",
+            "items": { "type": "object" }
+          },
+          "recoverCommandGroup": {
+            "type": "string",
+            "enum": ["commit", "rollback", "abort"],
+            "description": "v6.0：检测到残留未提交事务时的显式恢复动作"
           }
         },
         "additionalProperties": false
@@ -1258,7 +1311,14 @@
                 "diffPairHighSpeed",
                 "clockNet",
                 "capBody",
-                "parallelSpacing"
+                "parallelSpacing",
+                "weakJunction",
+                "danglingStub",
+                "splitPlaneCrossing",
+                "acidTrap",
+                "creepageClearance",
+                "thermalViaDensity",
+                "impedanceDiscontinuity"
               ]
             },
             "description": "默认 profile.review.checks 全部"
@@ -1377,6 +1437,26 @@
             "type": "object",
             "description": "局部覆盖 rules/design-profile*.json"
           },
+          "clipPolygons": {
+            "type": "array",
+            "description": "v6.0：限定缝合孔仅落在指定多边形/矩形区域内（多隔离域必备）",
+            "items": { "type": ["array", "object"] }
+          },
+          "excludeZones": {
+            "type": "array",
+            "description": "v6.0：禁止落孔的排除多边形/矩形列表（隔离沟/高压区/禁布区）",
+            "items": { "type": ["array", "object"] }
+          },
+          "allowWithOpenRats": {
+            "type": "boolean",
+            "default": false,
+            "description": "v6.0：允许在存在未布通飞线时继续执行 perimeter/grid/returnVia 缝合"
+          },
+          "recoverCommandGroup": {
+            "type": "string",
+            "enum": ["commit", "rollback", "abort"],
+            "description": "v6.0：检测到残留未提交事务时的显式恢复动作"
+          },
           "netClass": {
             "type": "object",
             "description": "显式网名分类覆盖；可映射 lowSpeed 并同步 SKILL_LOW_SPEED"
@@ -1476,6 +1556,26 @@
           "profile": {
             "type": "object",
             "description": "局部覆盖 rules/design-profile*.json"
+          },
+          "clipPolygons": {
+            "type": "array",
+            "description": "v6.0：限定缝合孔仅落在指定多边形/矩形区域内（多隔离域必备）",
+            "items": { "type": ["array", "object"] }
+          },
+          "excludeZones": {
+            "type": "array",
+            "description": "v6.0：禁止落孔的排除多边形/矩形列表（隔离沟/高压区/禁布区）",
+            "items": { "type": ["array", "object"] }
+          },
+          "allowWithOpenRats": {
+            "type": "boolean",
+            "default": false,
+            "description": "v6.0：允许在存在未布通飞线时继续执行 perimeter/grid/returnVia 缝合"
+          },
+          "recoverCommandGroup": {
+            "type": "string",
+            "enum": ["commit", "rollback", "abort"],
+            "description": "v6.0：检测到残留未提交事务时的显式恢复动作"
           }
         },
         "additionalProperties": false
@@ -1828,6 +1928,153 @@
         "additionalProperties": false
       },
       "runtime": "lceda-invoke"
+    },
+    {
+      "name": "export_project",
+      "script": "scripts/js/export_project.js",
+      "description": "通过官方 sys_FileManager.getProjectFile 只读导出当前工程副本（.epro2/.eprj2）并校验落盘存在且非零，不修改原工程。",
+      "canvasRequired": false,
+      "inputSchema": {
+        "type": "object",
+        "required": ["outputDir"],
+        "properties": {
+          "outputDir": { "type": "string", "description": "绝对输出目录" },
+          "fileName": { "type": "string", "description": "导出文件名（省略默认 ProPrj_<工程名>）" },
+          "extension": { "type": "string", "default": "epro2", "description": "缺省扩展名" }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "export_board_image",
+      "script": "scripts/js/export_board_image.js",
+      "description": "通过官方 dmt_EditorControl.zoomToAllPrimitives + getCurrentRenderedAreaImage 只读导出当前 PCB 或原理图图页（target='pcb'|'schematic'）渲染视图 PNG 截图并校验落盘存在且非零。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "required": ["outputDir"],
+        "properties": {
+          "outputDir": { "type": "string", "description": "绝对输出目录（禁止包含 .开头的隐藏目录段，除非 allowDotDir:true）" },
+          "fileName": { "type": "string", "description": "导出图片名（默认 board_<PCB名>.png 或 sch_<页名>.png）" },
+          "target": { "type": "string", "enum": ["pcb", "schematic"], "default": "pcb", "description": "v6.0：截图目标（pcb 或 schematic）" },
+          "page": { "type": ["string", "integer"], "description": "v6.0：target='schematic' 时指定图页名/UUID/1-based 页码" },
+          "board": { "type": "string" },
+          "zoom": { "type": "boolean", "default": true, "description": "截图前先 zoomToAllPrimitives" },
+          "waitMs": { "type": "integer", "minimum": 100, "maximum": 3000, "default": 400 },
+          "allowDotDir": { "type": "boolean", "default": false }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_reload_check",
+      "script": "scripts/js/pcb_reload_check.js",
+      "description": "保存 → 关闭标签 → 重开 PCB → 计数与飞线前后比对的幂等性复核工具（只读不改图元）；v6.0 在 closeDocument 前探查是否存在未提交的僵尸 commandGroup，防整板静默回滚；可选复跑官方 DRC。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": { "type": "string" },
+          "saveBeforeClose": { "type": "boolean", "default": true },
+          "waitAfterReopenMs": { "type": "integer", "minimum": 200, "maximum": 5000, "default": 800 },
+          "runDrc": { "type": "boolean", "default": false },
+          "strict": { "type": "boolean", "default": true },
+          "recoverCommandGroup": { "type": "string", "enum": ["commit", "rollback", "abort"] }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_fanout",
+      "script": "scripts/js/pcb_fanout.js",
+      "description": "v6.0 多层板 SMD 电源/GND 批量正交自动扇出与 EPAD 散热过孔阵列工具：沿焊盘长轴外侧严格正交引出 ≥ halfLong+vr+3.5mil（零 viaOnPad），12/20→8/16 自动降档、支持 clipPolygons/excludeZones 与完整 Safe Spacing 校验，内置 command_group 护栏与 via.modify 连通刷新。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": { "type": "string" },
+          "nets": { "type": "array", "items": { "type": "string" }, "description": "待扇出网络列表（省略时自动选取未连通的电源/地 SMD 焊盘）" },
+          "components": { "type": "array", "items": { "type": "string" }, "description": "仅对指定位号列表扇出" },
+          "excludeComponents": { "type": "array", "items": { "type": "string" } },
+          "holeMil": { "type": "number", "default": 12 },
+          "diameterMil": { "type": "number", "default": 20 },
+          "fallbackHoleMil": { "type": "number", "default": 8 },
+          "fallbackDiameterMil": { "type": "number", "default": 16 },
+          "traceWidthMil": { "type": "number", "default": 10 },
+          "clearanceMil": { "type": "number", "default": 6 },
+          "epadThermalVias": { "type": "boolean", "default": true, "description": "自动识别 ≥100×100mil EPAD 散热焊盘并生成热过孔阵列" },
+          "epadPitchMil": { "type": "number", "default": 48 },
+          "clipPolygons": { "type": "array", "items": { "type": ["array", "object"] } },
+          "excludeZones": { "type": "array", "items": { "type": ["array", "object"] } },
+          "dryRun": { "type": "boolean", "default": true },
+          "confirmed": { "type": "boolean", "default": false },
+          "autoConfirm": { "type": "boolean", "default": false },
+          "save": { "type": "boolean", "default": true },
+          "recoverCommandGroup": { "type": "string", "enum": ["commit", "rollback", "abort"] },
+          "profile": { "type": "object" }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_tidy_silk",
+      "script": "scripts/js/pcb_tidy_silk.js",
+      "description": "v6.0 布线收尾独立丝印整理与模块框/标识标注工具：批量重排位号避让全部焊盘/过孔/高密度丝印，并在 Top/Bottom Silkscreen（Layer 3/4）绘制按焊盘自动裁剪的模块边框与电压/接口文字标注（严格 13 参 PCB_PrimitiveString.create，fontFamily 非空）。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": { "type": "string" },
+          "tidyDesignators": { "type": "boolean", "default": true },
+          "hideValues": { "type": "boolean", "default": true },
+          "minFontSizeMil": { "type": "number", "default": 32 },
+          "minLineWidthMil": { "type": "number", "default": 5 },
+          "padClearanceMil": { "type": "number", "default": 6 },
+          "boxes": { "type": "array", "items": { "type": "object" }, "description": "模块分组框 [{x1,y1,x2,y2,layer?,lineWidthMil?,label?,labelPosition?,fontSizeMil?}]" },
+          "labels": { "type": "array", "items": { "type": "object" }, "description": "独立接口/电压丝印标注 [{text,x,y,layer?,fontSizeMil?,lineWidthMil?,rotation?,fontFamily?}]" },
+          "clearPrefix": { "type": "boolean", "default": false },
+          "dryRun": { "type": "boolean", "default": true },
+          "confirmed": { "type": "boolean", "default": false },
+          "autoConfirm": { "type": "boolean", "default": false },
+          "save": { "type": "boolean", "default": true },
+          "recoverCommandGroup": { "type": "string", "enum": ["commit", "rollback", "abort"] },
+          "profile": { "type": "object" }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
+    },
+    {
+      "name": "pcb_teardrop",
+      "script": "scripts/js/pcb_teardrop.js",
+      "description": "v6.0 布线收尾整板安全梯形泪滴工具：严格在清零飞线后运行（有残余飞线默认硬拦截防密脚过早堵死），自动跳过 <14mil 密脚与禁铜区，过完整 Safe Spacing 异网碰撞校验并自动 rebuildAllCopperRegions。",
+      "canvasRequired": true,
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "board": { "type": "string" },
+          "nets": { "type": "array", "items": { "type": "string" } },
+          "excludeNets": { "type": "array", "items": { "type": "string" } },
+          "minPadWidthMil": { "type": "number", "default": 14, "description": "跳过短边小于此值的密脚焊盘" },
+          "minClearanceMil": { "type": "number" },
+          "includeVias": { "type": "boolean", "default": true },
+          "includePads": { "type": "boolean", "default": true },
+          "allowWithOpenRats": { "type": "boolean", "default": false, "description": "存在未连通飞线时强制允许补泪滴（默认 false 硬拦截）" },
+          "rebuildPour": { "type": "boolean", "default": true },
+          "dryRun": { "type": "boolean", "default": true },
+          "confirmed": { "type": "boolean", "default": false },
+          "autoConfirm": { "type": "boolean", "default": false },
+          "save": { "type": "boolean", "default": true },
+          "recoverCommandGroup": { "type": "string", "enum": ["commit", "rollback", "abort"] },
+          "profile": { "type": "object" }
+        },
+        "additionalProperties": false
+      },
+      "runtime": "lceda-invoke"
     }
   ],
   "errorContract": {
@@ -1853,6 +2100,12 @@
       "EXPORT_FAILED",
       "EMPTY_BOM",
       "SAME_NET_LOOP_VIOLATION",
+      "RELOAD_LOSS_DETECTED",
+      "COMMAND_GROUP_CONFLICT",
+      "COMMAND_GROUP_COMMIT_FAILED",
+      "OPEN_COMMAND_GROUP_DETECTED",
+      "EXPORT_DOT_DIR_FORBIDDEN",
+      "OPEN_RATLINES_EXIST",
       "SAVE_FAILED",
       "SOURCE_ERROR",
       "EXECUTION_ERROR",
