@@ -58,9 +58,9 @@ function normalizeType(value) {
     .replace(/([a-z])([A-Z])/g, '$1 $2')
     .trim().toLowerCase().replace(/[^a-z]/g, '');
   if (['track', 'tracks', 'trace', 'traces', 'line', 'lines', 'wire'].includes(compact)) return 'track';
-  if (['pad', 'pads'].includes(compact)) return 'pad';
+  if (['pad', 'pads', 'smdpad', 'smdpads', 'surfacepad'].includes(compact)) return 'pad';
   if (['via', 'vias'].includes(compact)) return 'via';
-  if (['throughhole', 'throughholes', 'tht', 'pth', 'platedthroughhole'].includes(compact)) return 'throughHole';
+  if (['throughhole', 'throughholes', 'tht', 'pth', 'platedthroughhole', 'thpad', 'thpads', 'throughholepad', 'thruholepad'].includes(compact)) return 'throughHole';
   return null;
 }
 
@@ -238,12 +238,77 @@ function parseSafeSpacingMatrix(cfg) {
     }
   }
 
-  walk(safeRoot, null, 'Spacing[Safe Spacing]', 0, null);
+  let activeProfile = null;
+
+  function mapProTableHeader(label) {
+    if (typeof label !== 'string') return null;
+    const s = label.trim().toLowerCase().replace(/\s+/g, ' ');
+    // 严格区分 Pro 表格里的 "Track"(电气走线) 与 "Line"(图元/丝印线条)，避免 Line 规则覆盖 Track-Track
+    if (s === 'track' || s === 'tracks' || s === '导线' || s === '走线') return 'track';
+    if (s === 'smd pad' || s === 'smd pads' || s === 'pad' || s === '贴片焊盘') return 'pad';
+    if (s === 'th pad' || s === 'th pads' || s === 'through-hole pad' || s === 'through hole pad' || s === '插件焊盘' || s === '通孔焊盘') return 'throughHole';
+    if (s === 'via' || s === 'vias' || s === '过孔') return 'via';
+    return null;
+  }
+
+  function parseProTableProfile(prof, path) {
+    if (!isObject(prof) || !Array.isArray(prof.row) || !Array.isArray(prof.column) || !isObject(prof.tables)) return false;
+    const unit = normalizeUnit(prof.unit || prof.units || prof.u);
+    if (!unit) {
+      unmapped.push({ path: path + '.unit', reason: 'UNSUPPORTED_UNIT' });
+      return true;
+    }
+    const tableEntries = Object.entries(prof.tables).filter(([, t]) => isObject(t) && Array.isArray(t.content));
+    if (!tableEntries.length) return true;
+    const enabledTables = tableEntries.filter(([, t]) => t.status === 1);
+    const selectedTables = enabledTables.length ? enabledTables : tableEntries.filter(([, t]) => t.status !== 0);
+    for (const [tKey, tbl] of (selectedTables.length ? selectedTables : tableEntries)) {
+      const content = tbl.content;
+      for (let r = 0; r < content.length && r < prof.row.length; r += 1) {
+        const rowArr = content[r];
+        if (!Array.isArray(rowArr)) continue;
+        const rType = mapProTableHeader(prof.row[r]);
+        if (!rType) continue;
+        for (let c = 0; c < rowArr.length && c < prof.column.length; c += 1) {
+          const cType = mapProTableHeader(prof.column[c]);
+          if (!cType) continue;
+          const pair = canonicalPair(rType, cType);
+          if (pair) record(pair, rowArr[c], unit, path + '.tables.' + tKey + '.content[' + r + '][' + c + ']');
+        }
+      }
+    }
+    return true;
+  }
+
+  // v5.9.4：兼容嘉立创 EDA Pro v4.1.x 实机 Safe Spacing 下三角矩阵
+  // （例：Spacing["Safe Spacing"].copperThickness1oz = { unit:"mm", isSetDefault:true, row:[...], column:[...], tables:{"1":{status:1, content:[[...]]}} }）
+  // 存在多个铜厚档位时优先仅采纳 isSetDefault===true 的激活档位，避免 2oz 档位覆盖 1oz 默认值。
+  let handledProTables = false;
+  if (isObject(safeRoot)) {
+    if (Array.isArray(safeRoot.row) && Array.isArray(safeRoot.column) && isObject(safeRoot.tables)) {
+      parseProTableProfile(safeRoot, 'Spacing[Safe Spacing]');
+      activeProfile = safeRoot.editName || 'Safe Spacing';
+      handledProTables = true;
+    } else {
+      const tableProfiles = Object.entries(safeRoot).filter(([, v]) => isObject(v) && Array.isArray(v.row) && Array.isArray(v.column) && isObject(v.tables));
+      if (tableProfiles.length) {
+        const defaults = tableProfiles.filter(([, v]) => v.isSetDefault === true);
+        const chosen = defaults.length ? defaults : tableProfiles;
+        for (const [pKey, prof] of chosen) {
+          parseProTableProfile(prof, 'Spacing[Safe Spacing].' + pKey);
+        }
+        if (chosen.length === 1) activeProfile = chosen[0][1].editName || chosen[0][0];
+        handledProTables = true;
+      }
+    }
+  }
+
+  if (!handledProTables) walk(safeRoot, null, 'Spacing[Safe Spacing]', 0, null);
   const missingPairs = SPACING_PAIRS.filter((pair) => !hasOwn(values, pair));
   if (missingPairs.length) {
     return unalignedResult(values, missingPairs, unmapped, 'Safe Spacing 缺少 ' + missingPairs.length + ' 对：' + missingPairs.join(', '));
   }
-  return {
+  const out = {
     aligned: true,
     status: 'ALIGNED',
     reason: null,
@@ -253,6 +318,8 @@ function parseSafeSpacingMatrix(cfg) {
     unit: 'mil',
     unmapped,
   };
+  if (activeProfile) out.activeProfile = activeProfile;
+  return out;
 }
 
 function requiredClearance(matrix, a, b) {
@@ -648,14 +715,15 @@ function normalizeKeepouts(list, defaultLayers) {
   return out;
 }
 
-// 规则类型：5=禁布线(track)，6=禁过孔(via)，7=禁铺铜(pour)；未指定 ruleTypes 时默认全禁
+// 规则类型：5=禁布线(track)，6=禁过孔(via)，7=禁铺铜(pour)，8=禁填充/实心区域(fill/teardrop)；未指定 ruleTypes 时默认全禁
 function keepoutAppliesTo(nk, kind, layer) {
   if (!nk) return false;
   if (layer != null && Array.isArray(nk.layers) && nk.layers.length && !nk.layers.includes(Number(layer))) return false;
   if (!Array.isArray(nk.ruleTypes) || !nk.ruleTypes.length) return true;
   if (kind === 'track') return nk.ruleTypes.includes(5) || nk.ruleTypes.includes(1);
   if (kind === 'via') return nk.ruleTypes.includes(5) || nk.ruleTypes.includes(6) || nk.ruleTypes.includes(1);
-  if (kind === 'pour' || kind === 'fill') return nk.ruleTypes.includes(7) || nk.ruleTypes.includes(1);
+  if (kind === 'fill') return nk.ruleTypes.includes(7) || nk.ruleTypes.includes(8) || nk.ruleTypes.includes(1);
+  if (kind === 'pour') return nk.ruleTypes.includes(7) || nk.ruleTypes.includes(1);
   return true;
 }
 
@@ -787,6 +855,7 @@ function checkViaKeepouts(via, keepouts, clearanceMil) {
 module.exports = {
   SPACING_PAIRS,
   parseSafeSpacingMatrix,
+  readDrcSafeSpacing: parseSafeSpacingMatrix,
   requiredClearance,
   partitionRatlines,
   mapDrcViolations,

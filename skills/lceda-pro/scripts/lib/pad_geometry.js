@@ -181,15 +181,41 @@ function padGeometry(pad, opts) {
     });
   }
 
+  const tryFallbackBBox = (shapeName) => {
+    if (!o.fallbackBBox || typeof o.fallbackBBox !== 'object') return null;
+    const fb = o.fallbackBBox;
+    const fMinX = finiteNum(fb.minX), fMaxX = finiteNum(fb.maxX), fMinY = finiteNum(fb.minY), fMaxY = finiteNum(fb.maxY);
+    if (fMinX === null || fMaxX === null || fMinY === null || fMaxY === null || !(fMaxX > fMinX && fMaxY > fMinY)) return null;
+    return {
+      valid: true,
+      reason: null,
+      shape: shapeName || 'FALLBACK_BBOX',
+      x: px,
+      y: py,
+      width: fMaxX - fMinX,
+      height: fMaxY - fMinY,
+      rotation,
+      bbox: { minX: fMinX, minY: fMinY, maxX: fMaxX, maxY: fMaxY },
+      layer: rawLayer,
+      layerIds,
+      isThroughHole,
+      raw: g,
+    };
+  };
+
   if (!g || (typeof g !== 'object')) {
+    const fb = tryFallbackBBox('FALLBACK_BBOX');
+    if (fb) return fb;
     return invalidResult('EMPTY_PAD_STATE', {
       x: px, y: py, rotation, layer: rawLayer, layerIds, isThroughHole, raw: g,
     });
   }
 
-  // 1) EasyEDA Pro V4.1.128+ 数组形状：['RECT', w, h, ...], ['OVAL', w, h], ['ELLIPSE', d] / ['ELLIPSE', w, h]
+  // 1) EasyEDA Pro V4.1.128+ 数组形状：['RECT', w, h, ...], ['OVAL', w, h], ['ELLIPSE', d], ['POLYGON', ...]/['POLY', ...]
   if (Array.isArray(g)) {
     if (g.length < 2) {
+      const fb = tryFallbackBBox(g[0] ? String(g[0]).trim().toUpperCase() : 'FALLBACK_BBOX');
+      if (fb) return fb;
       return invalidResult('EMPTY_PAD_ARRAY', {
         x: px, y: py, rotation, layer: rawLayer, layerIds, isThroughHole, raw: g,
       });
@@ -197,12 +223,100 @@ function padGeometry(pad, opts) {
     const shape = String(g[0] == null ? '' : g[0]).trim().toUpperCase();
     let rawW = null;
     let rawH = null;
+    let polygonBBox = null;
     if (shape === 'RECT' || shape === 'OVAL' || shape === 'SLOT') {
       rawW = parseNum(g[1]);
       rawH = g.length >= 3 ? parseNum(g[2]) : null;
     } else if (shape === 'ELLIPSE' || shape === 'CIRCLE' || shape === 'ROUND') {
       rawW = parseNum(g[1]);
       rawH = g.length >= 3 && g[2] !== null && g[2] !== undefined ? parseNum(g[2]) : rawW;
+    } else if (shape === 'POLYGON' || shape === 'POLY' || shape === 'CUSTOM') {
+      // v6.0：支持 USB-C 等封装中的 ['POLYGON', [x0, y0, 'L', x1, y1, ...]] 或平铺顶点数组，
+      // 不再直接报 UNSUPPORTED_PAD_SHAPE 毒化整板 routeContext。
+      const rawVerts = Array.isArray(g[1]) ? g[1] : g.slice(1);
+      const pts = [];
+      for (let i = 0; i < rawVerts.length;) {
+        const tok = rawVerts[i];
+        if (typeof tok === 'string') {
+          const op = tok.trim().toUpperCase();
+          if (op === 'Z') { i += 1; continue; }
+          if (op === 'M' || op === 'L') { i += 1; continue; }
+          if (op === 'ARC' || op === 'A' || op === 'CARC') {
+            // 跳弧命令及附加参数，保留可解析顶点
+            i += 1; continue;
+          }
+          i += 1; continue;
+        }
+        const vx = parseNum(tok);
+        const vy = i + 1 < rawVerts.length ? parseNum(rawVerts[i + 1]) : null;
+        if (vx !== null && vy !== null) {
+          pts.push([vx, vy]);
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      if (pts.length >= 3) {
+        const rad = (rotation * Math.PI) / 180;
+        const cosR = Math.cos(rad), sinR = Math.sin(rad);
+        let lMinX = Infinity, lMaxX = -Infinity, lMinY = Infinity, lMaxY = -Infinity;
+        for (const [vx, vy] of pts) {
+          if (vx < lMinX) lMinX = vx;
+          if (vx > lMaxX) lMaxX = vx;
+          if (vy < lMinY) lMinY = vy;
+          if (vy > lMaxY) lMaxY = vy;
+        }
+        // 判断顶点是焊盘局部坐标（接近 0 中心）还是世界坐标（接近 px, py）
+        const lcx = (lMinX + lMaxX) / 2, lcy = (lMinY + lMaxY) / 2;
+        const isWorld = Math.hypot(lcx - px, lcy - py) <= Math.max(lMaxX - lMinX, lMaxY - lMinY, 20)
+          && (Math.abs(px) > 100 || Math.abs(py) > 100)
+          && (Math.abs(lcx) > 50 || Math.abs(lcy) > 50);
+        let wMinX = Infinity, wMaxX = -Infinity, wMinY = Infinity, wMaxY = -Infinity;
+        for (const [vx, vy] of pts) {
+          let wx, wy;
+          if (isWorld) {
+            wx = vx; wy = vy;
+          } else {
+            wx = px + vx * cosR - vy * sinR;
+            wy = py + vx * sinR + vy * cosR;
+          }
+          if (wx < wMinX) wMinX = wx;
+          if (wx > wMaxX) wMaxX = wx;
+          if (wy < wMinY) wMinY = wy;
+          if (wy > wMaxY) wMaxY = wy;
+        }
+        if (wMaxX > wMinX && wMaxY > wMinY) {
+          polygonBBox = { minX: wMinX, minY: wMinY, maxX: wMaxX, maxY: wMaxY };
+          rawW = wMaxX - wMinX;
+          rawH = wMaxY - wMinY;
+        }
+      }
+      if (!polygonBBox && o.fallbackBBox && typeof o.fallbackBBox === 'object') {
+        const fb = o.fallbackBBox;
+        const fMinX = finiteNum(fb.minX), fMaxX = finiteNum(fb.maxX), fMinY = finiteNum(fb.minY), fMaxY = finiteNum(fb.maxY);
+        if (fMinX !== null && fMaxX !== null && fMinY !== null && fMaxY !== null && fMaxX > fMinX && fMaxY > fMinY) {
+          polygonBBox = { minX: fMinX, minY: fMinY, maxX: fMaxX, maxY: fMaxY };
+          rawW = fMaxX - fMinX;
+          rawH = fMaxY - fMinY;
+        }
+      }
+      if (!polygonBBox) {
+        return invalidResult('UNSUPPORTED_PAD_SHAPE', {
+          shape: shape || null, x: px, y: py, rotation, layer: rawLayer, layerIds, isThroughHole, raw: g,
+        });
+      }
+    } else if (o.fallbackBBox && typeof o.fallbackBBox === 'object') {
+      const fb = o.fallbackBBox;
+      const fMinX = finiteNum(fb.minX), fMaxX = finiteNum(fb.maxX), fMinY = finiteNum(fb.minY), fMaxY = finiteNum(fb.maxY);
+      if (fMinX !== null && fMaxX !== null && fMinY !== null && fMaxY !== null && fMaxX > fMinX && fMaxY > fMinY) {
+        polygonBBox = { minX: fMinX, minY: fMinY, maxX: fMaxX, maxY: fMaxY };
+        rawW = fMaxX - fMinX;
+        rawH = fMaxY - fMinY;
+      } else {
+        return invalidResult('UNSUPPORTED_PAD_SHAPE', {
+          shape: shape || null, x: px, y: py, rotation, layer: rawLayer, layerIds, isThroughHole, raw: g,
+        });
+      }
     } else {
       return invalidResult('UNSUPPORTED_PAD_SHAPE', {
         shape: shape || null, x: px, y: py, rotation, layer: rawLayer, layerIds, isThroughHole, raw: g,
@@ -213,6 +327,24 @@ function padGeometry(pad, opts) {
       return invalidResult('INVALID_DIMENSIONS', {
         shape, x: px, y: py, rotation, layer: rawLayer, layerIds, isThroughHole, raw: g,
       });
+    }
+
+    if (polygonBBox) {
+      return {
+        valid: true,
+        reason: null,
+        shape,
+        x: px,
+        y: py,
+        width: polygonBBox.maxX - polygonBBox.minX,
+        height: polygonBBox.maxY - polygonBBox.minY,
+        rotation,
+        bbox: polygonBBox,
+        layer: rawLayer,
+        layerIds,
+        isThroughHole,
+        raw: g,
+      };
     }
 
     const dims = applyRotationDims(rawW, rawH, rotation);
