@@ -105,7 +105,7 @@ const { runReviewChecksV58 } = (() => {
 const DEFAULTS = {
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^SGND$', '^VSS', '^0V$'],
-    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
+    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
     switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
@@ -483,14 +483,22 @@ try {
       try { const b = await eda.pcb_Primitive.getPrimitivesBBox([id]); if (b) box = { minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY }; } catch (e) { W.push('bbox ' + designator + ': ' + msgOf(e)); }
       const rot = (() => { try { return num(c.getState_Rotation && c.getState_Rotation(), 0); } catch (e) { return 0; } })();
       const layer = (() => { try { return num(c.getState_Layer && c.getState_Layer(), 1); } catch (e) { return 1; } })();
-      const rec = { id, designator, box, rotation: rot, layer, padCount: 0 };
+      const footprint = (() => { try { return String((c.getState_FootprintName && c.getState_FootprintName()) || (c.getState_Footprint && c.getState_Footprint()) || ''); } catch (e) { return ''; } })();
+      const rec = { id, designator, footprint, box, rotation: rot, layer, padCount: 0 };
       comps.push(rec);
       const padsRaw = (await eda.pcb_PrimitiveComponent.getAllPinsByPrimitiveId(id).catch(() => [])) || [];
       rec.padCount = padsRaw.length;
       let unreadableCompPads = 0;
       for (const p of padsRaw) {
         const net = (() => { try { return p.getState_Net() || ''; } catch (e) { return ''; } })();
-        const pg = padGeometry(p, { fallbackLayer: layer });
+        let pg = padGeometry(p, { fallbackLayer: layer });
+        if (!pg.valid && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+          const ppid = p.getState_PrimitiveId ? p.getState_PrimitiveId() : null;
+          if (ppid) {
+            const fb = await eda.pcb_Primitive.getPrimitivesBBox([ppid]).catch(() => null);
+            if (fb && fb.maxX > fb.minX && fb.maxY > fb.minY) pg = padGeometry(p, { fallbackLayer: layer, fallbackBBox: fb });
+          }
+        }
         const x = pg.x != null ? pg.x : num(p.getState_X && p.getState_X(), 0);
         const y = pg.y != null ? pg.y : num(p.getState_Y && p.getState_Y(), 0);
         const padBox = pg.valid ? pg.bbox : null;
@@ -770,6 +778,76 @@ try {
         }
         return true;
       };
+      // v6.0：4+ 层内层铺铜扇出（SMD 焊盘 → 过孔 ≤100mil 且 ≥10mil）与 2 脚采样/指示电阻二极管支路降级为 warning，消除实板误红
+      const isMultiLayer = activeCopper.length >= 4;
+      const innerPourNets = new Set();
+      for (const pr of pours) {
+        try {
+          const pl = num(pr.getState_Layer && pr.getState_Layer(), 0);
+          const pn = String((pr.getState_Net && pr.getState_Net()) || '');
+          if (pn && pl !== 1 && pl !== 2 && pl > 0) innerPourNets.add(pn);
+        } catch (e) { /* ignore */ }
+      }
+      const compPadCountMap = new Map(comps.map((c) => [c.designator, c.padCount]));
+      const planeFanoutMin = Math.max(fabMinWidth, num(RV.planeFanoutMinMil, 10));
+      const planeFanoutMaxLen = num(RV.planeFanoutMaxLenMil, 100);
+      const lowCurMin = Math.max(fabMinWidth, num(RV.lowCurrentBranchMinMil, 8));
+      const lowCurMaxLen = num(RV.lowCurrentBranchMaxLenMil, 300);
+      const segsConnectedSimple = (a, b) => {
+        if (a.layer !== b.layer) return false;
+        const ptsA = [[a.x1, a.y1], [a.x2, a.y2]], ptsB = [[b.x1, b.y1], [b.x2, b.y2]];
+        for (const [ax, ay] of ptsA) for (const [bx, by] of ptsB) if (Math.hypot(ax - bx, ay - by) <= 2.5) return true;
+        return false;
+      };
+      const splitChains = (list) => {
+        const visited = new Array(list.length).fill(false);
+        const chains = [];
+        for (let i = 0; i < list.length; i += 1) {
+          if (visited[i]) continue;
+          const stack = [i], comp = []; visited[i] = true;
+          while (stack.length) {
+            const cur = stack.pop(); comp.push(list[cur]);
+            for (let j = 0; j < list.length; j += 1) {
+              if (!visited[j] && segsConnectedSimple(list[cur], list[j])) { visited[j] = true; stack.push(j); }
+            }
+          }
+          chains.push(comp);
+        }
+        return chains;
+      };
+      const allValidPlaneFanout = (net, narrowList) => {
+        if (!isMultiLayer || !innerPourNets.has(net) || !narrowList.length) return false;
+        if (narrowList.some((s) => s.width < planeFanoutMin - 0.05)) return false;
+        const netPads = pads.filter((p) => p.net === net);
+        const netVias = viaPts.filter((v) => v.net === net);
+        if (!netPads.length || !netVias.length) return false;
+        const touchesPad = (s) => netPads.some((p) =>
+          (p.box && (pointInBox({ x: s.x1, y: s.y1 }, p.box, 4) || pointInBox({ x: s.x2, y: s.y2 }, p.box, 4)))
+          || Math.hypot(s.x1 - p.x, s.y1 - p.y) <= 8 || Math.hypot(s.x2 - p.x, s.y2 - p.y) <= 8
+        );
+        const touchesVia = (s) => netVias.some((v) => Math.hypot(s.x1 - v.x, s.y1 - v.y) <= 4 || Math.hypot(s.x2 - v.x, s.y2 - v.y) <= 4);
+        for (const chain of splitChains(narrowList)) {
+          const len = chain.reduce((acc, s) => acc + Math.hypot(s.x2 - s.x1, s.y2 - s.y1), 0);
+          if (len > planeFanoutMaxLen + 0.05) return false;
+          if (!chain.some(touchesPad) || !chain.some(touchesVia)) return false;
+        }
+        return true;
+      };
+      const allValidLowCurrentBranch = (net, narrowList) => {
+        if (!narrowList.length) return false;
+        if (narrowList.some((s) => s.width < lowCurMin - 0.05)) return false;
+        const branchPads = pads.filter((p) => p.net === net && (compPadCountMap.get(p.comp) || 0) <= 2 && /^(R|LED|D|FB)\d/i.test(p.comp));
+        if (!branchPads.length) return false;
+        const touchesBranchPad = (s) => branchPads.some((p) =>
+          (p.box && (pointInBox({ x: s.x1, y: s.y1 }, p.box, 4) || pointInBox({ x: s.x2, y: s.y2 }, p.box, 4)))
+          || Math.hypot(s.x1 - p.x, s.y1 - p.y) <= 8 || Math.hypot(s.x2 - p.x, s.y2 - p.y) <= 8
+        );
+        for (const chain of splitChains(narrowList)) {
+          const len = chain.reduce((acc, s) => acc + Math.hypot(s.x2 - s.x1, s.y2 - s.y1), 0);
+          if (len > lowCurMaxLen + 0.05 || !chain.some(touchesBranchPad)) return false;
+        }
+        return true;
+      };
       for (const [net, info] of byNet) {
         const cls = classifyNet(net);
         const target = Math.max(targetWidth(cls), fabMinWidth);
@@ -778,15 +856,26 @@ try {
           const narrowList = info.narrowSegs.filter((s) => s.width < target - 0.05);
           const allValidNeck = !belowFab && (cls === 'power' || cls === 'ground')
             && allValidFinePitchNeckChains(net, narrowList, target);
-          const sev = belowFab ? 'error' : (allValidNeck ? 'warning' : (cls !== 'signal' && cls !== 'lowSpeed' ? 'error' : 'warning'));
+          const allPlaneFanout = !belowFab && !allValidNeck && (cls === 'power' || cls === 'ground')
+            && allValidPlaneFanout(net, narrowList);
+          const allLowCurBranch = !belowFab && !allValidNeck && !allPlaneFanout && (cls === 'power' || cls === 'highCurrent')
+            && allValidLowCurrentBranch(net, narrowList);
+          const downgraded = allValidNeck || allPlaneFanout || allLowCurBranch;
+          const sev = belowFab ? 'error' : (downgraded ? 'warning' : (cls !== 'signal' && cls !== 'lowSpeed' ? 'error' : 'warning'));
           const finding = {
             category: 'traceWidth', severity: sev,
             net, netClass: cls, minWidthMil: round(info.minWidth), targetWidthMil: round(target), fabMinWidthMil: fabMinWidth, outerOz, segmentCount: info.count,
             message: allValidNeck
               ? '网络 ' + net + ' 在密脚焊盘处存在短距离颈缩（' + round(info.minWidth) + 'mil，' + narrowList.length + ' 段，≤' + neckMaxLen + 'mil < ' + cls + ' 目标 ' + round(target) + 'mil，已降级为 warning）'
-              : '网络 ' + net + ' 最小线宽 ' + round(info.minWidth) + 'mil < ' + (belowFab ? outerOz + 'oz 工艺极限 ' + fabMinWidth : cls + ' 目标 ' + round(target)) + 'mil',
+              : (allPlaneFanout
+                ? '网络 ' + net + ' 为 4+ 层内层铜皮短扇出线（' + round(info.minWidth) + 'mil，' + narrowList.length + ' 段，≤' + planeFanoutMaxLen + 'mil 直连内层过孔，已降级为 warning）'
+                : (allLowCurBranch
+                  ? '网络 ' + net + ' 窄段均接入 2 脚采样/指示/滤波支路器件（' + round(info.minWidth) + 'mil，' + narrowList.length + ' 段，已降级为 warning，请确认该支路小电流）'
+                  : '网络 ' + net + ' 最小线宽 ' + round(info.minWidth) + 'mil < ' + (belowFab ? outerOz + 'oz 工艺极限 ' + fabMinWidth : cls + ' 目标 ' + round(target)) + 'mil')),
           };
           if (allValidNeck) finding.subType = 'neckDown';
+          else if (allPlaneFanout) finding.subType = 'planeFanout';
+          else if (allLowCurBranch) finding.subType = 'lowCurrentBranch';
           addFinding(finding);
         }
       }
@@ -966,23 +1055,32 @@ try {
     if (enabled('keepout')) {
       const cats = KO.categories && isObj(KO.categories) ? KO.categories : null;
       const legacyMargin = num(KO.marginMil, 20);
-      const resolveKoPolicy = (des) => {
+      const resolveKoPolicy = (des, compRec) => {
         if (cats) {
           for (const [catName, cfg] of Object.entries(cats)) {
             if (catName === 'mountingHole') continue;
             if (cfg && matchAny(cfg.patterns, des)) {
+              // v6.0：防止 ^L\d 误命中 14-pin RJ45/多脚连接器（如 L8）
+              if (catName === 'inductor' && compRec) {
+                const maxPads = num(cfg.maxPads, 4);
+                const exFp = Array.isArray(cfg.excludeFootprintPatterns) && cfg.excludeFootprintPatterns.length
+                  ? cfg.excludeFootprintPatterns : ['RJ45', 'JACK', 'CONN', 'USB', 'HEADER', 'FPC', 'CARD', 'HDMI', 'DB9'];
+                if (compRec.padCount > maxPads) continue;
+                if (compRec.footprint && matchAny(exFp, compRec.footprint)) continue;
+              }
               const ls = cfg.layers === 'all' ? (activeCopper.length ? activeCopper : [1, 2]) : (Array.isArray(cfg.layers) ? cfg.layers.map(layerIdOf).filter((x) => x != null) : [1, 2]);
               return {
                 category: catName,
                 margin: num(cfg.marginMil, legacyMargin),
                 layers: new Set(ls),
                 innerBodyOnly: cfg.innerBodyOnly === true,
-                padGapMil: num(cfg.padGapMil, cfg.innerBodyOnly === true ? 6 : 0),
+                padGapMil: num(cfg.padGapMil, cfg.innerBodyOnly === true ? 12 : 0),
               };
             }
           }
         }
         if (KO.componentPatterns && KO.componentPatterns.length && matchAny(KO.componentPatterns, des)) {
+          if (/^L\d/i.test(String(des || '')) && compRec && (compRec.padCount > 4 || (compRec.footprint && /RJ45|JACK|CONN|USB|HEADER|FPC|CARD|HDMI|DB9/i.test(compRec.footprint)))) return null;
           const ls = Array.isArray(KO.layers) ? KO.layers.map(layerIdOf).filter((x) => x != null) : [1, 2];
           return { category: 'legacy', margin: legacyMargin, layers: new Set(ls), innerBodyOnly: false, padGapMil: 0 };
         }
@@ -1045,7 +1143,7 @@ try {
       };
       for (const c of comps) {
         if (!c.box) continue;
-        const pol = resolveKoPolicy(c.designator);
+        const pol = resolveKoPolicy(c.designator, c);
         if (!pol) continue;
         const ownPads = pads.filter((p) => p.comp === c.designator && p.box);
         const ownNets = new Set(ownPads.map((p) => p.net).filter(Boolean));
@@ -1138,17 +1236,32 @@ try {
   } catch (e) { addFinding({ category: 'checkError', severity: 'error', check: 'highSpeed', message: '高速信号检查失败：' + msgOf(e) }); }
 
   // ---------- 4e) 差分对（长度差/只布一根/未在 DRC 定义） ----------
+  // v5.9.4：同步维护 knownDiffPairKeys，供 crosstalk3W / parallelSpacing 跳过同一对耦合差分线
+  const knownDiffPairKeys = new Set();
+  const registerDiffPairKey = (p, n) => { if (p && n && p !== n) knownDiffPairKeys.add([String(p), String(n)].sort().join('\u0000')); };
+  const isKnownDiffPair = (a, b) => !!(a && b && a !== b && knownDiffPairKeys.has([String(a), String(b)].sort().join('\u0000')));
   try {
-    if (enabled('diffPair')) {
-      const maxSkew = num(RV.diffPairMaxSkewMil, 100);
-      let drcPairs = [];
-      let canReadDrcPairs = false;
+    let drcPairs = [];
+    let canReadDrcPairs = false;
+    if (enabled('diffPair') || enabled('crosstalk3W') || enabled('parallelSpacing')) {
       try {
         if (eda.pcb_Drc && typeof eda.pcb_Drc.getAllDifferentialPairs === 'function') {
           drcPairs = normalizeDiffPairs(await eda.pcb_Drc.getAllDifferentialPairs());
           canReadDrcPairs = true;
         }
-      } catch (e) { W.push('读取差分对失败：' + msgOf(e)); }
+      } catch (e) { if (enabled('diffPair')) W.push('读取差分对失败：' + msgOf(e)); }
+      for (const x of drcPairs) registerDiffPairKey(x.p, x.n);
+      for (const def of (Array.isArray(NP.diffPairs) ? NP.diffPairs : [])) {
+        if (!Array.isArray(def) || def.length < 2) continue;
+        const pNets = allNets.filter((x) => matchAny([String(def[0])], x));
+        const nNets = allNets.filter((x) => matchAny([String(def[1])], x));
+        if (pNets.length === 1 && nNets.length === 1) registerDiffPairKey(pNets[0], nNets[0]);
+      }
+      const hsPairs = A.highSpeed && Array.isArray(A.highSpeed.diffPairs) ? A.highSpeed.diffPairs : [];
+      for (const hp of hsPairs) if (hp) registerDiffPairKey(hp.pNet || hp.p, hp.nNet || hp.n);
+    }
+    if (enabled('diffPair')) {
+      const maxSkew = num(RV.diffPairMaxSkewMil, 100);
       const drcKeys = new Set(drcPairs.map((x) => [x.p, x.n].filter(Boolean).sort().join('|')));
       const pairList = [];
       const seen = new Set();
@@ -1157,6 +1270,7 @@ try {
         const key = [p, n].sort().join('|');
         if (seen.has(key)) return;
         seen.add(key);
+        registerDiffPairKey(p, n);
         pairList.push({ name: name || (p + '/' + n), p, n, source, definedInDrc: drcKeys.has(key) });
       };
       for (const x of drcPairs) addPair(x.name, x.p, x.n, 'drc');
@@ -1793,7 +1907,7 @@ try {
         if (lenA < 20) continue;
         const da = segDeg(lx, ly), ux = lx / lenA, uy = ly / lenA;
         for (const b of segs) {
-          if (b === a || b.layer !== a.layer || b.net === a.net) continue;
+          if (b === a || b.layer !== a.layer || b.net === a.net || isKnownDiffPair(a.net, b.net)) continue;
           const mx = b.x2 - b.x1, my = b.y2 - b.y1, lenB = Math.hypot(mx, my);
           if (lenB < 20) continue;
           const db = segDeg(mx, my);
@@ -1863,7 +1977,7 @@ try {
         if (lenA < 20) continue;
         const da = segDeg(lx, ly), ux = lx / lenA, uy = ly / lenA;
         for (const b of sigSegs) {
-          if (b === a || b.layer !== a.layer || b.net === a.net) continue;
+          if (b === a || b.layer !== a.layer || b.net === a.net || isKnownDiffPair(a.net, b.net)) continue;
           const mx = b.x2 - b.x1, my = b.y2 - b.y1, lenB = Math.hypot(mx, my);
           if (lenB < 20) continue;
           const db = segDeg(mx, my);
@@ -2250,10 +2364,16 @@ function runHighSpeedChecks(data) {
       const stubTolMil = num(RV.danglingStubTolMil, 2.0); // ~0.05mm 端点连接容差
 
       const lineSegs = segs.filter((s) => s.net && s.kind !== 'arc');
+      const arcSegs = segs.filter((s) => s.net && s.kind === 'arc');
       const byNetSegs = new Map();
       for (const s of lineSegs) {
         if (!byNetSegs.has(s.net)) byNetSegs.set(s.net, []);
         byNetSegs.get(s.net).push(s);
+      }
+      const byNetArcs = new Map();
+      for (const s of arcSegs) {
+        if (!byNetArcs.has(s.net)) byNetArcs.set(s.net, []);
+        byNetArcs.get(s.net).push(s);
       }
       const byNetPads = new Map();
       for (const p of pads) {
@@ -2278,6 +2398,7 @@ function runHighSpeedChecks(data) {
       let weakCount = 0, stubCount = 0, dupCount = 0;
 
       for (const [net, nSegs] of byNetSegs.entries()) {
+        const nArcs = byNetArcs.get(net) || [];
         const nPads = byNetPads.get(net) || [];
         const nVias = byNetVias.get(net) || [];
 
@@ -2295,12 +2416,20 @@ function runHighSpeedChecks(data) {
             return segRectDist(s, insetBox(p.box, ins)) <= tolMil;
           };
           const hasLocalBridge = (aIdx, targetType, targetIdx, layer, mx, my) => {
-            // 仅在局部半径内做同层强连接 BFS，排除已经通过正常路径连通的附带重叠
+            // 仅在局部半径内做同层强连接 BFS（v5.9.4：计入同层同网圆弧弦段作为合法桥接）
             const nodes = [];
             for (let k = 0; k < nSegs.length; k += 1) {
               const s = nSegs[k];
               if (s.layer !== layer) continue;
               if (pointSegDist(mx, my, s.x1, s.y1, s.x2, s.y2) <= localRadMil) nodes.push({ kind: 'line', idx: k, ref: s });
+            }
+            if (nArcs.length) {
+              const arcRad = Math.max(localRadMil, 60);
+              for (let k = 0; k < nArcs.length; k += 1) {
+                const s = nArcs[k];
+                if (s.layer !== layer) continue;
+                if (pointSegDist(mx, my, s.x1, s.y1, s.x2, s.y2) <= arcRad) nodes.push({ kind: 'arc', idx: k, ref: s });
+              }
             }
             for (let k = 0; k < nPads.length; k += 1) {
               const p = nPads[k];
@@ -2317,17 +2446,18 @@ function runHighSpeedChecks(data) {
             if (!startNode) return false;
             const vis = new Set([startKey]);
             const stack = [startNode];
+            const isSegKind = (k) => k === 'line' || k === 'arc';
             while (stack.length) {
               const cur = stack.pop();
               for (const nxt of nodes) {
                 const nk = keyOf(nxt);
                 if (vis.has(nk)) continue;
                 let okJoin = false;
-                if (cur.kind === 'line' && nxt.kind === 'line') okJoin = strongLineLine(cur.ref, nxt.ref);
-                else if (cur.kind === 'line' && nxt.kind === 'via') okJoin = strongLineVia(cur.ref, nxt.ref);
-                else if (cur.kind === 'via' && nxt.kind === 'line') okJoin = strongLineVia(nxt.ref, cur.ref);
-                else if (cur.kind === 'line' && nxt.kind === 'pad') okJoin = strongLinePad(cur.ref, nxt.ref);
-                else if (cur.kind === 'pad' && nxt.kind === 'line') okJoin = strongLinePad(nxt.ref, cur.ref);
+                if (isSegKind(cur.kind) && isSegKind(nxt.kind)) okJoin = strongLineLine(cur.ref, nxt.ref);
+                else if (isSegKind(cur.kind) && nxt.kind === 'via') okJoin = strongLineVia(cur.ref, nxt.ref);
+                else if (cur.kind === 'via' && isSegKind(nxt.kind)) okJoin = strongLineVia(nxt.ref, cur.ref);
+                else if (isSegKind(cur.kind) && nxt.kind === 'pad') okJoin = strongLinePad(cur.ref, nxt.ref);
+                else if (cur.kind === 'pad' && isSegKind(nxt.kind)) okJoin = strongLinePad(nxt.ref, cur.ref);
                 else if ((cur.kind === 'via' && nxt.kind === 'pad') || (cur.kind === 'pad' && nxt.kind === 'via')) {
                   const v = cur.kind === 'via' ? cur.ref : nxt.ref;
                   const p = cur.kind === 'pad' ? cur.ref : nxt.ref;
@@ -2415,6 +2545,13 @@ function runHighSpeedChecks(data) {
                 if (i === j || nSegs[j].layer !== a.layer) continue;
                 const b = nSegs[j];
                 if (pointSegDist(px, py, b.x1, b.y1, b.x2, b.y2) <= stubTolMil) { touched = true; break; }
+              }
+              if (!touched && nArcs.length) {
+                for (let j = 0; j < nArcs.length; j += 1) {
+                  const b = nArcs[j];
+                  if (b.layer !== a.layer) continue;
+                  if (pointSegDist(px, py, b.x1, b.y1, b.x2, b.y2) <= stubTolMil) { touched = true; break; }
+                }
               }
               if (!touched) {
                 stubCount += 1;
