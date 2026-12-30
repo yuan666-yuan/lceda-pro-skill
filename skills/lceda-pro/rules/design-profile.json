@@ -35,7 +35,7 @@
       "^\\+?24V",
       "^\\+?1V8",
       "^\\+?2V5",
-      "^PWR",
+      "^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))",
       "^AVDD",
       "^DVDD",
       "^PVDD",
@@ -502,6 +502,18 @@
           "patterns": [
             "^L\\d",
             "^T\\d"
+          ],
+          "maxPads": 4,
+          "excludeFootprintPatterns": [
+            "RJ45",
+            "JACK",
+            "CONN",
+            "USB",
+            "HEADER",
+            "FPC",
+            "CARD",
+            "HDMI",
+            "DB9"
           ],
           "layers": [
             "top",
