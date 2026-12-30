@@ -125,7 +125,7 @@ const RESERVED = ['Symbol', 'SymbolName', 'Device', 'DeviceName', 'Devices', 'Fo
 const DEFAULTS = {
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^VSS', '^0V$'],
-    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^3V3', '^5V', '^12V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
+    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^3V3', '^5V', '^12V', '^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: [],
     highSpeed: ['^CLK', '^XTAL', '^OSC', '^USB_?D[+-]?[PNM]?$', '^D[+-]$', '^MISO', '^MOSI', '^SCK', '^SWDIO', '^SWCLK', '^JTAG'],
   },
@@ -764,12 +764,15 @@ function autoLayout(comps, nets, layoutOpts) {
 async function placeComponents(ctx, comps, sink) {
   for (const c of comps) {
     const props = Object.keys(c.params).length ? c.params : undefined;
+    // v6.0 防御加固：部分立创库器件 name 字段为空时，依次回退 displayName / library / designator，根治 "name 不能为空" 报错
+    const resolvedName = String((c.dev && (c.dev.name || c.dev.displayName)) || c.library || c.designator || '').trim();
+    if (!resolvedName) throw Object.assign(new Error('器件 ' + c.designator + ' 缺少有效器件名称'), { code: 'PARAM_REQUIRED' });
     const r = await eda.sch_SourcePrimitiveComponent.add({
       projectId: ctx.projectId,
       schematicName: ctx.schematicName,
       pageName: ctx.pageName,
-      libraryUuid: c.dev.libraryUuid,
-      name: c.dev.name,
+      libraryUuid: c.dev && c.dev.libraryUuid,
+      name: resolvedName,
       x: c.x,
       y: c.y,
       designator: c.designator,
@@ -785,7 +788,7 @@ async function placeComponents(ctx, comps, sink) {
   }
   return sink;
 }
-async function writeBlockDecorations(ctx, blocks) {
+async function writeBlockDecorations(ctx, blocks, extraAnnotations) {
   const rectApi = eda.sch_SourcePrimitiveRectangle || eda.SCH_SourcePrimitiveRectangle;
   const textApi = eda.sch_SourcePrimitiveText || eda.SCH_SourcePrimitiveText;
   const canRect = !!(rectApi && typeof rectApi.add === 'function');
@@ -821,6 +824,33 @@ async function writeBlockDecorations(ctx, blocks) {
     }
     b.rectangleStatus = b.rectanglePersisted ? 'PASS' : 'UNMEASURED';
     b.titleStatus = b.titlePersisted ? 'PASS' : 'UNMEASURED';
+  }
+  // v6.0：支持原生中文设计注释与功能分区/隔离带框 annotations[]（自动网格吸附）
+  const annotations = Array.isArray(extraAnnotations) ? extraAnnotations : (Array.isArray(A.annotations) ? A.annotations : []);
+  for (const ann of annotations) {
+    if (!ann || typeof ann !== 'object') continue;
+    const kind = String(ann.type || (ann.text ? 'text' : 'rect')).toLowerCase();
+    const ax = SNAP ? Math.round(num(ann.x, 0) / GRID) * GRID : num(ann.x, 0);
+    const ay = SNAP ? Math.round(num(ann.y, 0) / GRID) * GRID : num(ann.y, 0);
+    if (kind === 'rect' && canRect && num(ann.width, 0) > 0 && num(ann.height, 0) > 0) {
+      try {
+        const r = U(await rectApi.add({
+          projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
+          x: ax, y: ay,
+          width: SNAP ? Math.round(num(ann.width, 0) / GRID) * GRID : num(ann.width, 0),
+          height: SNAP ? Math.round(num(ann.height, 0) / GRID) * GRID : num(ann.height, 0),
+        }));
+        if (r && r.primitiveId) createdRects.push({ primitiveId: r.primitiveId, annotation: ann.label || 'rect' });
+      } catch (e) { W.push('原理图注释框写入失败：' + msgOf(e)); }
+    } else if (kind === 'text' && canText && ann.text) {
+      try {
+        const r = U(await textApi.add({
+          projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
+          text: String(ann.text), x: ax, y: ay,
+        }));
+        if (r && r.primitiveId) createdTexts.push({ primitiveId: r.primitiveId, text: String(ann.text) });
+      } catch (e) { W.push('原理图中文注释写入失败：' + msgOf(e)); }
+    }
   }
 }
 async function waitPersist(ctx, label) {
@@ -1841,7 +1871,7 @@ try {
     throw e;
   }
 
-  await writeBlockDecorations(ctx, layoutInfo.blocks || []);
+  await writeBlockDecorations(ctx, layoutInfo.blocks || [], (isObj(spec) && Array.isArray(spec.annotations)) ? spec.annotations : A.annotations);
 
   // 落盘：导线组 + 网络标签
   for (const entry of plan) {
@@ -1853,9 +1883,23 @@ try {
       else throw Object.assign(new Error('网络 ' + entry.net.name + ' 写导线后未返回 primitiveId'), { code: 'CREATE_FAILED' });
     } else {
       for (const stub of entry.stubs) {
+        // v6.0 修复 NETOBJECTONGRID：当 SNAP 开启时，网络符号/网络标签末端严格吸附到 GRID（默认 10）；
+        // 若引脚本身略偏离网格，用正交折线从精确引脚坐标过渡到网格端点，兼顾电气连通与 0 NETOBJECTONGRID 告警。
+        const snapCoord = (v) => (SNAP && GRID > 0 ? Math.round(v / GRID) * GRID : v);
+        const endX = snapCoord(stub.to.x);
+        const endY = snapCoord(stub.to.y);
+        let wirePts;
+        if (Math.abs(stub.from.x - endX) > 0.01 && Math.abs(stub.from.y - endY) > 0.01) {
+          const midPt = (stub.dir === 'left' || stub.dir === 'right')
+            ? [endX, stub.from.y]
+            : [stub.from.x, endY];
+          wirePts = [[stub.from.x, stub.from.y], midPt, [endX, endY]];
+        } else {
+          wirePts = [[stub.from.x, stub.from.y], [endX, endY]];
+        }
         const wres = U(await eda.sch_SourcePrimitiveWire.add({
           projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
-          line: [[stub.from.x, stub.from.y], [stub.to.x, stub.to.y]], net: entry.net.name,
+          line: wirePts, net: entry.net.name,
         }));
         if (!wres || !wres.primitiveId) throw Object.assign(new Error('网络 ' + entry.net.name + ' 写引线后未返回 primitiveId'), { code: 'CREATE_FAILED' });
         createdWires.push({ net: entry.net.name, primitiveId: wres.primitiveId, kind: 'stub' });
@@ -1864,17 +1908,17 @@ try {
           const rotation = flagRotationFor(flagType, stub.dir);
           const fres = U(await eda.sch_SourcePrimitiveComponent.addNetFlag({
             projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
-            type: flagType, net: entry.net.name, x: stub.to.x, y: stub.to.y, rotation, mirror: false,
+            type: flagType, net: entry.net.name, x: endX, y: endY, rotation, mirror: false,
           }));
           if (!fres || !fres.primitiveId) throw Object.assign(new Error('网络 ' + entry.net.name + ' 写网络符号后未返回 primitiveId'), { code: 'CREATE_FAILED' });
-          createdFlags.push({ net: entry.net.name, primitiveId: fres.primitiveId, type: flagType, x: stub.to.x, y: stub.to.y, rotation });
+          createdFlags.push({ net: entry.net.name, primitiveId: fres.primitiveId, type: flagType, x: endX, y: endY, rotation });
         } else {
           const lres = U(await eda.sch_SourcePrimitiveAttribute.addNetLabel({
             projectId: ctx.projectId, schematicName: ctx.schematicName, pageName: ctx.pageName,
-            net: entry.net.name, x: stub.to.x, y: stub.to.y, rotation: stub.rotation, mirror: false,
+            net: entry.net.name, x: endX, y: endY, rotation: stub.rotation, mirror: false,
           }));
           if (!lres || !lres.primitiveId) throw Object.assign(new Error('网络 ' + entry.net.name + ' 写网络标签后未返回 primitiveId'), { code: 'CREATE_FAILED' });
-          createdLabels.push({ net: entry.net.name, primitiveId: lres.primitiveId, x: stub.to.x, y: stub.to.y });
+          createdLabels.push({ net: entry.net.name, primitiveId: lres.primitiveId, x: endX, y: endY });
         }
       }
     }
