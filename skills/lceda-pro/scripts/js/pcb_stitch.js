@@ -58,6 +58,31 @@ const outcomeFields = (data) => {
 };
 const fail = (code, message, project, data) => { const fields = outcomeFields(data); return Object.assign({ ok: false, tool: TOOL, code, message, project: project || null, data: Object.assign({}, data || {}, fields), warnings: W, elapsedMs: now() - T0 }, fields); };
 const ok = (project, data, message) => { const fields = outcomeFields(data); return Object.assign({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: Object.assign({}, data || {}, fields), warnings: W, elapsedMs: now() - T0 }, fields); };
+const cmdGuard = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_COMMAND_GROUP_GUARD__) return globalThis.__LCEDA_COMMAND_GROUP_GUARD__;
+  if (typeof require === 'function') { try { return require('../lib/command_group_guard.js'); } catch (e) {} }
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/command_group_guard.js', 'lib/command_group_guard.js', '../lib/command_group_guard.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+  }
+  return null;
+})();
 const { padGeometry } = (() => {
   if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
   if (typeof require === 'function') return require('../lib/pad_geometry.js');
@@ -427,6 +452,54 @@ try {
       if (lnet === gndNet) groundLines.push(seg);
     }
   }
+  // v5.9.4：读取 pcb_PrimitiveArc 圆弧走线采样入障碍集合，防止缝合地孔落在圆弧/水滴走线上
+  if (eda.pcb_PrimitiveArc && typeof eda.pcb_PrimitiveArc.getAll === 'function') {
+    const rawArcs = (await eda.pcb_PrimitiveArc.getAll().catch(() => [])) || [];
+    for (const a of rawArcs) {
+      const lyr = num(a.getState_Layer && a.getState_Layer(), 0);
+      if (!(lyr === 1 || lyr === 2 || (lyr >= 15 && lyr <= 44))) continue;
+      const anet = String((a.getState_Net && a.getState_Net()) || '');
+      const hw = num(a.getState_LineWidth && a.getState_LineWidth(), 6) / 2;
+      const aid = a.getState_PrimitiveId && a.getState_PrimitiveId();
+      const sx = num(a.getState_StartX && a.getState_StartX(), NaN), sy = num(a.getState_StartY && a.getState_StartY(), NaN);
+      const ex = num(a.getState_EndX && a.getState_EndX(), NaN), ey = num(a.getState_EndY && a.getState_EndY(), NaN);
+      const sweep = num(a.getState_ArcAngle && a.getState_ArcAngle(), NaN);
+      let pts = [];
+      if (isFinite(sx) && isFinite(sy) && isFinite(ex) && isFinite(ey)) {
+        const dx = ex - sx, dy = ey - sy, chord = Math.hypot(dx, dy);
+        if (chord < 1e-6 || !isFinite(sweep) || Math.abs(sweep) < 0.5) {
+          pts = [{ x: sx, y: sy }, { x: ex, y: ey }];
+        } else {
+          const rad = sweep * Math.PI / 180, half = Math.abs(rad) / 2, sinHalf = Math.sin(half);
+          if (sinHalf < 1e-6) {
+            pts = [{ x: sx, y: sy }, { x: ex, y: ey }];
+          } else {
+            const radius = chord / (2 * sinHalf);
+            const mx = (sx + ex) / 2, my = (sy + ey) / 2;
+            const h = Math.sqrt(Math.max(0, radius * radius - (chord / 2) * (chord / 2)));
+            const sign = rad > 0 ? 1 : -1;
+            const side = Math.abs(sweep) > 180 ? -sign : sign;
+            const nx = -dy / chord, ny = dx / chord;
+            const cx = mx + side * h * nx, cy = my + side * h * ny;
+            const a0 = Math.atan2(sy - cy, sx - cx);
+            const steps = Math.max(2, Math.min(24, Math.ceil(Math.abs(sweep) / 18)));
+            for (let k = 0; k <= steps; k += 1) {
+              const ang = a0 + rad * (k / steps);
+              pts.push({ x: cx + radius * Math.cos(ang), y: cy + radius * Math.sin(ang) });
+            }
+            pts[0] = { x: sx, y: sy };
+            pts[pts.length - 1] = { x: ex, y: ey };
+          }
+        }
+      }
+      for (let k = 0; k + 1 < pts.length; k += 1) {
+        if (Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y) < 1e-4) continue;
+        const seg = { id: aid, x1: pts[k].x, y1: pts[k].y, x2: pts[k + 1].x, y2: pts[k + 1].y, hw, net: anet, layer: lyr, isArc: true };
+        obstacles.segs.push(seg);
+        if (anet === gndNet) groundLines.push(seg);
+      }
+    }
+  }
   const polys = (await eda.pcb_PrimitivePolyline.getAll().catch(() => [])) || [];
   for (const pl of polys) {
     const lyr = num(pl.getState_Layer && pl.getState_Layer(), 0);
@@ -444,6 +517,97 @@ try {
     const b = await eda.pcb_Primitive.getPrimitivesBBox([rid]).catch(() => null);
     if (b) obstacles.boxes.push({ minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY });
   }
+  function polySourceBBox(obj) {
+    try {
+      const po = (obj.getState_ComplexPolygon && obj.getState_ComplexPolygon()) || (obj.getState_Polygon && obj.getState_Polygon()) || null;
+      const src = po && typeof po.getSource === 'function' ? po.getSource() : (Array.isArray(po) ? po : null);
+      if (!Array.isArray(src) || !src.length) return null;
+      if (String(src[0]).toUpperCase() === 'R' && src.length >= 5) {
+        const x = Number(src[1]), top = Number(src[2]), w = Number(src[3]), h = Number(src[4]);
+        if ([x, top, w, h].every(isFinite) && w > 0 && h > 0) return { minX: x, maxX: x + w, minY: top - h, maxY: top };
+      }
+      let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, cnt = 0;
+      for (let i = 0; i < src.length;) {
+        if (typeof src[i] === 'string') { i += 1; continue; }
+        const vx = Number(src[i]), vy = Number(src[i + 1]);
+        if (isFinite(vx) && isFinite(vy)) {
+          if (vx < minX) minX = vx; if (vx > maxX) maxX = vx;
+          if (vy < minY) minY = vy; if (vy > maxY) maxY = vy;
+          cnt += 1; i += 2;
+        } else i += 1;
+      }
+      return cnt >= 3 && maxX > minX && maxY > minY ? { minX, maxX, minY, maxY } : null;
+    } catch (e) { return null; }
+  }
+  // v6.0：同步读取 pcb_PrimitiveProhibitedRegion 与异网实心铜皮 pcb_PrimitiveFill 入避障集合
+  if (eda.pcb_PrimitiveProhibitedRegion && typeof eda.pcb_PrimitiveProhibitedRegion.getAll === 'function') {
+    const proRegs = (await eda.pcb_PrimitiveProhibitedRegion.getAll().catch(() => [])) || [];
+    for (const reg of proRegs) {
+      const rid = reg.getState_PrimitiveId && reg.getState_PrimitiveId();
+      const b = polySourceBBox(reg) || (rid ? await eda.pcb_Primitive.getPrimitivesBBox([rid]).catch(() => null) : null);
+      if (b) obstacles.boxes.push({ minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY });
+    }
+  }
+  if (eda.pcb_PrimitiveFill && typeof eda.pcb_PrimitiveFill.getAll === 'function') {
+    const fillsAll = (await eda.pcb_PrimitiveFill.getAll().catch(() => [])) || [];
+    for (const f of fillsAll) {
+      const fnet = String((f.getState_Net && f.getState_Net()) || '');
+      if (fnet === gndNet) continue;
+      const fid = f.getState_PrimitiveId && f.getState_PrimitiveId();
+      const b = polySourceBBox(f) || (fid ? await eda.pcb_Primitive.getPrimitivesBBox([fid]).catch(() => null) : null);
+      if (b) obstacles.boxes.push({ minX: b.minX, minY: b.minY, maxX: b.maxX, maxY: b.maxY });
+    }
+  }
+
+  // v6.0：支持多隔离区裁剪多边形 clipPolygons[] 与禁缝区 excludeZones[]（工业隔离板刚需）
+  function normPolyList(rawList) {
+    const out = [];
+    if (!Array.isArray(rawList)) return out;
+    for (const item of rawList) {
+      if (!item) continue;
+      if (Array.isArray(item) && item.length >= 3 && Array.isArray(item[0])) {
+        const pts = item.map((p) => ({ x: Number(p[0]), y: Number(p[1]) })).filter((p) => isFinite(p.x) && isFinite(p.y));
+        if (pts.length >= 3) out.push({ pts, margin: 0 });
+      } else if (Array.isArray(item) && item.length >= 4 && typeof item[0] === 'number') {
+        const rx1 = Math.min(item[0], item[2]), rx2 = Math.max(item[0], item[2]);
+        const ry1 = Math.min(item[1], item[3]), ry2 = Math.max(item[1], item[3]);
+        out.push({ pts: [{ x: rx1, y: ry1 }, { x: rx2, y: ry1 }, { x: rx2, y: ry2 }, { x: rx1, y: ry2 }], margin: 0 });
+      } else if (isObj(item)) {
+        const m = Math.max(0, num(item.marginMil, 0));
+        if (Array.isArray(item.rect) && item.rect.length >= 4) {
+          const rx1 = Math.min(item.rect[0], item.rect[2]), rx2 = Math.max(item.rect[0], item.rect[2]);
+          const ry1 = Math.min(item.rect[1], item.rect[3]), ry2 = Math.max(item.rect[1], item.rect[3]);
+          out.push({ pts: [{ x: rx1, y: ry1 }, { x: rx2, y: ry1 }, { x: rx2, y: ry2 }, { x: rx1, y: ry2 }], margin: m });
+        } else if (isFinite(item.minX) && isFinite(item.maxX) && isFinite(item.minY) && isFinite(item.maxY)) {
+          out.push({ pts: [{ x: item.minX, y: item.minY }, { x: item.maxX, y: item.minY }, { x: item.maxX, y: item.maxY }, { x: item.minX, y: item.maxY }], margin: m });
+        } else if (Array.isArray(item.points)) {
+          const pts = item.points.map((p) => Array.isArray(p) ? { x: Number(p[0]), y: Number(p[1]) } : { x: Number(p.x), y: Number(p.y) }).filter((p) => isFinite(p.x) && isFinite(p.y));
+          if (pts.length >= 3) out.push({ pts, margin: m });
+        }
+      }
+    }
+    return out;
+  }
+  function ptInPolyStitch(x, y, pts) {
+    let inside = false;
+    for (let i = 0, j = pts.length - 1; i < pts.length; j = i, i += 1) {
+      const a = pts[i], b = pts[j];
+      if (((a.y > y) !== (b.y > y)) && x < ((b.x - a.x) * (y - a.y)) / (b.y - a.y) + a.x) inside = !inside;
+    }
+    return inside;
+  }
+  function ptPolyBoundaryDist(x, y, pts) {
+    let best = Infinity;
+    for (let i = 0; i < pts.length; i += 1) {
+      const a = pts[i], b = pts[(i + 1) % pts.length];
+      const d = ptSegDist(x, y, a.x, a.y, b.x, b.y);
+      if (d < best) best = d;
+    }
+    return best;
+  }
+  const clipPolygons = normPolyList(A.clipPolygons || (A.clipPolygon ? [A.clipPolygon] : null));
+  const excludeZones = normPolyList(A.excludeZones || (A.excludePolygons ? A.excludePolygons : null));
+  const clipInsetMil = Math.max(rVia + 6, num(A.clipInsetMil, rVia + 10));
   const existingVias = (await eda.pcb_PrimitiveVia.getAll().catch(() => [])) || [];
   const gndVias = [];
   const hsVias = [];
@@ -470,6 +634,14 @@ try {
   function isClear(x, y, minEdge, viaInPadTarget) {
     const me = Math.max(rVia + 12, minEdge || 15);
     if (x < boardBox.minX + me || x > boardBox.maxX - me || y < boardBox.minY + me || y > boardBox.maxY - me) return false;
+    if (clipPolygons.length) {
+      const insideSafe = clipPolygons.some((cp) => ptInPolyStitch(x, y, cp.pts) && ptPolyBoundaryDist(x, y, cp.pts) >= Math.max(clipInsetMil, cp.margin));
+      if (!insideSafe) return false;
+    }
+    for (const ez of excludeZones) {
+      const padM = Math.max(rVia + clearance, ez.margin);
+      if (ptInPolyStitch(x, y, ez.pts) || ptPolyBoundaryDist(x, y, ez.pts) < padM) return false;
+    }
     for (const os of obstacles.outlineSegs) {
       if (ptSegDist(x, y, os.x1, os.y1, os.x2, os.y2) < me) return false;
     }
@@ -624,7 +796,11 @@ try {
   });
   const byMode = { gndPadVia: 0, islandRecovery: 0, returnVia: 0, perimeter: 0, grid: 0 };
   for (const x of (dryRun ? planned : [])) byMode[x.mode] = (byMode[x.mode] || 0) + 1;
-  if (!dryRun && (planned.length || modes.includes('islandRecovery')) && beforeRats.status === 'MEASURED'
+  // v6.0：显式 allowWithOpenRats:true，或在多隔离域（clipPolygons/excludeZones）仅做 perimeter/grid/returnVia 缝合时跳过飞线归零强约束；
+  // 其他场景严格保留原有 GROUND_LOOP_NO_PROJECTED_IMPROVEMENT 与回滚保护。
+  const skipRatlineGate = A.allowWithOpenRats === true
+    || ((clipPolygons.length > 0 || excludeZones.length > 0) && !modes.includes('islandRecovery') && !modes.includes('gndPadVia'));
+  if (!dryRun && !skipRatlineGate && (planned.length || modes.includes('islandRecovery')) && beforeRats.status === 'MEASURED'
       && (projectedRats.status !== 'MEASURED' || projectedRats.total >= beforeRats.total)) {
     return fail('GROUND_LOOP_NO_PROJECTED_IMPROVEMENT', '有真实飞线且本批预计不会减少 ratline，未创建任何 via/stub、未保存', await snapshot(), {
       outcome: 'failure', retryAllowed: false, nextAction: 'REVIEW_GND_ISLANDS',
@@ -644,8 +820,18 @@ try {
   let actualImproved = null;
   if (!dryRun && planned.length) {
     let groupId = null;
-    if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
-      try { const g = await eda.pcb_Document.beginCommandGroup('pcb_stitch'); groupId = g && g.groupId; } catch (e) { W.push('beginCommandGroup: ' + msgOf(e)); }
+    if (cmdGuard && typeof cmdGuard.beginGuardedCommandGroup === 'function') {
+      const cg = await cmdGuard.beginGuardedCommandGroup(eda, 'pcb_stitch', { warnings: W, recoverCommandGroup: A.recoverCommandGroup });
+      if (!cg.ok) {
+        return fail(cg.code || 'COMMAND_GROUP_CONFLICT', cg.message, await snapshot(), {
+          outcome: 'failure', retryAllowed: false, nextAction: 'COMMIT_OR_ROLLBACK_COMMAND_GROUP',
+          leakedGroupId: cg.leakedGroupId || null,
+          counts: { planned: planned.length, created: 0, failed: 0, gndStubsCreated: 0, byMode },
+        });
+      }
+      groupId = cg.groupId;
+    } else if (typeof eda.pcb_Document.beginCommandGroup === 'function') {
+      try { const g = await eda.pcb_Document.beginCommandGroup('pcb_stitch'); groupId = (typeof g === 'string' ? g : (g && g.groupId)) || null; } catch (e) { W.push('beginCommandGroup: ' + msgOf(e)); }
     }
     try {
       for (const item of planned) {
@@ -668,9 +854,29 @@ try {
           else { writeUncertain = true; W.push('创建 GND 焊盘引线返回空：变更结果 unknown，禁止盲目重试'); }
         }
       }
-      if (groupId && typeof eda.pcb_Document.commitCommandGroup === 'function') await eda.pcb_Document.commitCommandGroup(groupId).catch((e) => { writeUncertain = true; W.push('commitCommandGroup: ' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); });
+      if (groupId) {
+        if (cmdGuard && typeof cmdGuard.commitGuardedCommandGroup === 'function') {
+          const cm = await cmdGuard.commitGuardedCommandGroup(eda, groupId);
+          if (!cm.ok) {
+            writeUncertain = true;
+            return fail(cm.code || 'COMMAND_GROUP_COMMIT_FAILED', cm.message, await snapshot(), {
+              created, failed, groupId, groundLoop: makeGroundLoop(null, beforeGraph, null),
+              outcome: resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' }).outcome,
+              retryAllowed: false, nextAction: 'COMMIT_OR_ROLLBACK_COMMAND_GROUP',
+            });
+          }
+        } else if (typeof eda.pcb_Document.commitCommandGroup === 'function') {
+          await eda.pcb_Document.commitCommandGroup(groupId).catch((e) => { writeUncertain = true; W.push('commitCommandGroup: ' + msgOf(e) + '；变更结果 unknown，禁止盲目重试'); });
+        }
+      }
     } catch (e) {
-      if (groupId && typeof eda.pcb_Document.rollbackCommandGroup === 'function') await eda.pcb_Document.rollbackCommandGroup(groupId).catch(() => {});
+      if (groupId) {
+        if (cmdGuard && typeof cmdGuard.rollbackGuardedCommandGroup === 'function') {
+          await cmdGuard.rollbackGuardedCommandGroup(eda, groupId, { warnings: W });
+        } else if (typeof eda.pcb_Document.rollbackCommandGroup === 'function') {
+          await eda.pcb_Document.rollbackCommandGroup(groupId).catch(() => {});
+        }
+      }
       return fail(codeOf(e), '创建缝合地孔失败（已尝试回滚）：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试，先只读回读已创建图元', await snapshot(), {
         created, failed, groundLoop: makeGroundLoop(null, beforeGraph, null),
         outcome: resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' }).outcome, retryAllowed: false, nextAction: 'READBACK_BEFORE_ANY_RETRY',
@@ -709,7 +915,7 @@ try {
     }
     // apply/rebuild 后、save 前立即回读；before 有真实飞线时 after 空数组可表示真实 0。
     afterRats = await groundIsland.readRatlines(eda, gndNet, { emptyMeasured: beforeRats.status === 'MEASURED' });
-    if (beforeRats.status === 'MEASURED') {
+    if (!skipRatlineGate && beforeRats.status === 'MEASURED') {
       actualImproved = afterRats.status === 'MEASURED' && afterRats.total < beforeRats.total;
       if (!actualImproved) {
         const rollback = { attempted: true, viaIds: created.map((v) => v.id).filter(Boolean), lineIds: createdStubRecords.map((l) => l.id).filter(Boolean), passed: true, errors: [] };

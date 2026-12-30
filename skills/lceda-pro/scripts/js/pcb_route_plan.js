@@ -47,11 +47,36 @@ const { padGeometry } = (() => {
   }
   throw Object.assign(new Error('缺少共享模块 scripts/lib/pad_geometry.js：请通过 scripts/lceda-run.ps1 运行'), { code: 'PAD_GEOMETRY_MODULE_UNAVAILABLE' });
 })();
+const routeDrc = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_ROUTE_DRC__) return globalThis.__LCEDA_ROUTE_DRC__;
+  if (typeof require === 'function') { try { return require('../lib/route_drc.js'); } catch (e) {} }
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/route_drc.js', 'lib/route_drc.js', '../lib/route_drc.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+  }
+  return null;
+})();
 
 const DEFAULTS = {
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^SGND$', '^CGND$', '^FGND$', '^VSS', '^0V$'],
-    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^\\+?1V8', '^PWR', '^AVDD', '^DVDD', '^VREF'],
+    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^\\+?1V8', '^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
     switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^DCDC_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
@@ -276,16 +301,29 @@ function autoDiscoverDiffPairs(netNames) {
   }
   return found;
 }
-function detectKeepoutCategory(des) {
+function isExcludedInductor(des, padCount, footprintText, cfg) {
+  const maxPads = num(cfg && cfg.maxPads, 4);
+  if (typeof padCount === 'number' && padCount > maxPads) return true;
+  const exPats = (cfg && Array.isArray(cfg.excludeFootprintPatterns) && cfg.excludeFootprintPatterns.length)
+    ? cfg.excludeFootprintPatterns
+    : ['RJ45', 'JACK', 'CONN', 'USB', 'HEADER', 'FPC', 'CARD', 'HDMI', 'DB9'];
+  if (footprintText && matchAny(exPats, footprintText)) return true;
+  return false;
+}
+function detectKeepoutCategory(des, padCount, footprintText) {
   const cats = KO.categories && isObj(KO.categories) ? KO.categories : null;
   if (cats) {
     for (const k of Object.keys(cats)) {
-      if (matchAny(cats[k].patterns, des)) return { category: k, policy: cats[k] };
+      if (matchAny(cats[k].patterns, des)) {
+        if (k === 'mountingHole' && typeof padCount === 'number' && padCount > 1 && !/^MH\d/i.test(String(des || ''))) continue;
+        if (k === 'inductor' && isExcludedInductor(des, padCount, footprintText, cats[k])) continue;
+        return { category: k, policy: cats[k] };
+      }
     }
   }
   if (matchAny(PL.antennaPatterns, des)) return { category: 'antenna', policy: null };
   if (matchAny(PL.crystalPatterns, des)) return { category: 'crystal', policy: null };
-  if (matchAny(['^L\\d', '^T\\d'], des)) return { category: 'inductor', policy: null };
+  if (matchAny(['^L\\d', '^T\\d'], des) && !isExcludedInductor(des, padCount, footprintText, null)) return { category: 'inductor', policy: null };
   return { category: 'general', policy: null };
 }
 
@@ -365,7 +403,13 @@ try {
         if (net) { nets.push(net); padNetCount.set(net, (padNetCount.get(net) || 0) + 1); }
         if (padRecords.length < 10000) {
           try {
-            const pg = padGeometry(p);
+            const padId = p.getState_PrimitiveId ? p.getState_PrimitiveId() : null;
+            let pg = padGeometry(p);
+            // v6.0：USB-C 等 POLYGON 焊盘若未能从数组解析，直接用官方 getPrimitivesBBox([padId]) 补齐真实外接框
+            if (!pg.valid && padId && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+              const fb = await eda.pcb_Primitive.getPrimitivesBBox([padId]).catch(() => null);
+              if (fb) pg = padGeometry(p, { fallbackBBox: fb });
+            }
             const px = pg.x != null ? round(pg.x, 3) : round(num(p.getState_X(), 0), 3);
             const py = pg.y != null ? round(pg.y, 3) : round(num(p.getState_Y(), 0), 3);
             const pLayer = pg.layer != null ? pg.layer : num(p.getState_Layer(), null);
@@ -383,7 +427,7 @@ try {
                 invalidPadsSample.push({ designator, padNumber, reason: pg.valid ? 'MISSING_LAYER_IDS' : (pg.reason || 'UNKNOWN') });
               }
             }
-            padRecords.push({ designator, padNumber, net, x: px, y: py, layer: pLayer, width: pw, height: ph, layerIds, bbox: padBox });
+            padRecords.push({ designator, padNumber, net, x: px, y: py, layer: pLayer, width: pw, height: ph, layerIds, bbox: padBox, shape: pg.shape || null, isThroughHole: !!pg.isThroughHole });
             const isSingleSmd = geomOk && !pg.isThroughHole && layerIds.length === 1;
             if (net && isSingleSmd && Math.abs(pw - ph) >= 3 && padExits.length < 4000) {
               const axis = pw >= ph ? 'H' : 'V';
@@ -403,7 +447,11 @@ try {
           }
         }
       }
-      comps.push({ designator, box, rawPadCount: pads.length, nets: Array.from(new Set(nets)) });
+      let fpName = '';
+      try {
+        fpName = String((c.getState_FootprintName && c.getState_FootprintName()) || (c.getState_Name && c.getState_Name()) || '');
+      } catch (e) { /* ignore */ }
+      comps.push({ designator, footprint: fpName, box, rawPadCount: pads.length, nets: Array.from(new Set(nets)) });
     } catch (e) { W.push('读取器件失败：' + msgOf(e)); }
   }
   // ---------- v5.7 QFP/SOIC 周边单排密脚成组逃逸 ----------
@@ -524,7 +572,7 @@ try {
     holeToHoleFloorMil: Math.max(num(CLR.holeToHole, 10), num(projectFloors.holeToHoleMinMil, 0)),
     projectSource: projectFloors.source,
   };
-  // ---------- AI 手工走线用的坐标/障碍背景（只读） ----------
+  // ---------- AI 手工走线用的坐标/障碍背景（只读，v6.0 补齐 arcs / fills / keepouts / holes / safeSpacing） ----------
   const routeContextStatus = invalidPadCount > 0 ? 'INVALID' : 'VALID';
   const routeGeometry = {
     coordinates: 'mil',
@@ -534,10 +582,42 @@ try {
     pads: padRecords.slice(),
     ratlines: before.items.slice(),
     lines: [],
+    arcs: [],
     vias: [],
+    fills: [],
+    keepouts: [],
+    holes: [],
+    safeSpacing: null,
     polylineCount: 0,
     truncated: false,
   };
+  const parseSs = routeDrc && (routeDrc.parseSafeSpacingMatrix || routeDrc.readDrcSafeSpacing);
+  if (typeof parseSs === 'function' && eda.pcb_Drc && typeof eda.pcb_Drc.getCurrentRuleConfiguration === 'function') {
+    try {
+      const cfg = await eda.pcb_Drc.getCurrentRuleConfiguration();
+      const ss = parseSs(cfg);
+      if (ss && ss.aligned && ss.values) {
+        const req = (a, b) => {
+          const v = typeof routeDrc.requiredClearance === 'function' ? routeDrc.requiredClearance(ss, a, b) : null;
+          return v != null ? round(v, 3) : null;
+        };
+        routeGeometry.safeSpacing = {
+          aligned: true,
+          status: ss.status || 'ALIGNED',
+          unit: 'mil',
+          activeProfile: ss.activeProfile || null,
+          trackToTrackMil: req('track', 'track'),
+          trackToPadMil: req('track', 'pad'),
+          trackToThroughHoleMil: req('track', 'throughHole'),
+          trackToViaMil: req('track', 'via'),
+          viaToPadMil: req('via', 'pad'),
+          viaToViaMil: req('via', 'via'),
+          padToPadMil: req('pad', 'pad'),
+          values: ss.values,
+        };
+      }
+    } catch (e) { /* optional */ }
+  }
   if (invalidPadCount > 0) {
     routeGeometry.invalidReason = 'PAD_GEOMETRY_INCOMPLETE';
     routeGeometry.invalidPadsSample = invalidPadsSample;
@@ -556,6 +636,28 @@ try {
         } catch (e) { /* ignore single line */ }
       }
     } catch (e) { W.push('读取直线几何失败：' + msgOf(e)); }
+    // v6.0：读取真实圆弧图元 pcb_PrimitiveArc，含离散弦段，供离线碰撞校验与求解器直接避障
+    if (eda.pcb_PrimitiveArc && typeof eda.pcb_PrimitiveArc.getAll === 'function') {
+      try {
+        const arcsAll = (await eda.pcb_PrimitiveArc.getAll()) || [];
+        const activeSetArc = new Set(activeCopper.map(Number));
+        for (const a of arcsAll) {
+          if (routeGeometry.arcs.length >= 2000) { routeGeometry.truncated = true; break; }
+          try {
+            const layer = num(a.getState_Layer && a.getState_Layer(), null);
+            if (activeSetArc.size && !activeSetArc.has(Number(layer))) continue;
+            const sx = round(num(a.getState_StartX && a.getState_StartX(), NaN), 3);
+            const sy = round(num(a.getState_StartY && a.getState_StartY(), NaN), 3);
+            const ex = round(num(a.getState_EndX && a.getState_EndX(), NaN), 3);
+            const ey = round(num(a.getState_EndY && a.getState_EndY(), NaN), 3);
+            const arcAngle = round(num(a.getState_ArcAngle && a.getState_ArcAngle(), 0), 3);
+            const width = round(num(a.getState_LineWidth && a.getState_LineWidth(), 0), 3);
+            if (![sx, sy, ex, ey].every(isFinite)) continue;
+            routeGeometry.arcs.push({ id: a.getState_PrimitiveId(), net: a.getState_Net() || '', layer, sx, sy, ex, ey, arcAngle, width });
+          } catch (e) { /* ignore single arc */ }
+        }
+      } catch (e) { W.push('读取圆弧几何失败：' + msgOf(e)); }
+    }
     try {
       const viasAll = (await eda.pcb_PrimitiveVia.getAll()) || [];
       for (const o of viasAll) {
@@ -568,6 +670,107 @@ try {
         } catch (e) { /* ignore single via */ }
       }
     } catch (e) { W.push('读取过孔几何失败：' + msgOf(e)); }
+    // v6.0：读取实心铜皮/泪滴 pcb_PrimitiveFill（含 bbox），防止高密电源铜皮/泪滴成为求解器盲区
+    if (eda.pcb_PrimitiveFill && typeof eda.pcb_PrimitiveFill.getAll === 'function') {
+      try {
+        const fillsAll = (await eda.pcb_PrimitiveFill.getAll()) || [];
+        const activeSetFill = new Set(activeCopper.map(Number));
+        for (const f of fillsAll) {
+          if (routeGeometry.fills.length >= 1500) { routeGeometry.truncated = true; break; }
+          try {
+            const layer = num(f.getState_Layer && f.getState_Layer(), null);
+            if (activeSetFill.size && !activeSetFill.has(Number(layer))) continue;
+            const fid = f.getState_PrimitiveId && f.getState_PrimitiveId();
+            let bbox = null;
+            if (fid && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+              const fb = await eda.pcb_Primitive.getPrimitivesBBox([fid]).catch(() => null);
+              if (fb && [fb.minX, fb.minY, fb.maxX, fb.maxY].every(isFinite)) {
+                bbox = { minX: round(fb.minX, 3), minY: round(fb.minY, 3), maxX: round(fb.maxX, 3), maxY: round(fb.maxY, 3) };
+              }
+            }
+            if (bbox) {
+              routeGeometry.fills.push({ id: fid, net: String((f.getState_Net && f.getState_Net()) || ''), layer, bbox });
+            }
+          } catch (e) { /* ignore single fill */ }
+        }
+      } catch (e) { W.push('读取实心填充几何失败：' + msgOf(e)); }
+    }
+    // v6.0：读取独立 NPTH 孔与槽孔（pcb_PrimitiveHole）及封装内 SLOT/NPTH，提前拦截定位槽碰撞
+    if (eda.pcb_PrimitiveHole && typeof eda.pcb_PrimitiveHole.getAll === 'function') {
+      try {
+        const holesAll = (await eda.pcb_PrimitiveHole.getAll()) || [];
+        for (const h of holesAll) {
+          try {
+            const hid = h.getState_PrimitiveId && h.getState_PrimitiveId();
+            const hx = num(h.getState_X && h.getState_X(), NaN);
+            const hy = num(h.getState_Y && h.getState_Y(), NaN);
+            const hd = num((h.getState_Diameter && h.getState_Diameter()) || (h.getState_HoleDiameter && h.getState_HoleDiameter()), 0);
+            let bbox = null;
+            if (hid && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+              const hb = await eda.pcb_Primitive.getPrimitivesBBox([hid]).catch(() => null);
+              if (hb && [hb.minX, hb.minY, hb.maxX, hb.maxY].every(isFinite)) {
+                bbox = { minX: round(hb.minX, 3), minY: round(hb.minY, 3), maxX: round(hb.maxX, 3), maxY: round(hb.maxY, 3) };
+              }
+            }
+            if (!bbox && isFinite(hx) && isFinite(hy) && hd > 0) {
+              const hr = hd / 2;
+              bbox = { minX: round(hx - hr, 3), minY: round(hy - hr, 3), maxX: round(hx + hr, 3), maxY: round(hy + hr, 3) };
+            }
+            if (bbox) {
+              routeGeometry.holes.push({
+                id: hid || null, kind: 'npth',
+                x: isFinite(hx) ? round(hx, 3) : round((bbox.minX + bbox.maxX) / 2, 3),
+                y: isFinite(hy) ? round(hy, 3) : round((bbox.minY + bbox.maxY) / 2, 3),
+                diameter: hd > 0 ? round(hd, 3) : round(Math.max(bbox.maxX - bbox.minX, bbox.maxY - bbox.minY), 3),
+                bbox,
+              });
+            }
+          } catch (e) { /* ignore single hole */ }
+        }
+      } catch (e) { /* optional */ }
+    }
+    // 封装内非连通 SLOT / 定位孔（如 USB-C / 微动开关定位槽）同步入 holes[]
+    for (const pr of padRecords) {
+      if (pr && pr.bbox && !pr.net && (pr.shape === 'SLOT' || pr.isThroughHole)) {
+        routeGeometry.holes.push({
+          id: pr.designator + '.' + pr.padNumber, kind: pr.shape === 'SLOT' ? 'slot' : 'npth-pad',
+          x: pr.x, y: pr.y, diameter: round(Math.max(pr.width || 0, pr.height || 0), 3), bbox: pr.bbox,
+        });
+      }
+    }
+    // v6.0：读取全部禁布区几何（pcb_PrimitiveRegion + pcb_PrimitiveProhibitedRegion）进 routeContext.keepouts
+    const seenKoIds = new Set();
+    const readKoIntoContext = async (api, kindLabel) => {
+      if (!api || typeof api.getAll !== 'function') return;
+      const list = (await api.getAll().catch(() => [])) || [];
+      for (const r of list) {
+        try {
+          const rid = r.getState_PrimitiveId && r.getState_PrimitiveId();
+          if (rid && seenKoIds.has(String(rid))) continue;
+          if (rid) seenKoIds.add(String(rid));
+          const layer = num(r.getState_Layer && r.getState_Layer(), null);
+          const name = String((r.getState_RegionName && r.getState_RegionName()) || (r.getState_Name && r.getState_Name()) || rid || kindLabel);
+          let ruleTypes = [];
+          const rtFn = r.getState_RuleType || r.getState_RuleTypes;
+          if (typeof rtFn === 'function') {
+            const rt = rtFn.call(r);
+            ruleTypes = Array.isArray(rt) ? rt.map(Number) : (rt != null ? [Number(rt)] : []);
+          }
+          let bbox = null;
+          if (rid && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+            const kb = await eda.pcb_Primitive.getPrimitivesBBox([rid]).catch(() => null);
+            if (kb && [kb.minX, kb.minY, kb.maxX, kb.maxY].every(isFinite)) {
+              bbox = { minX: round(kb.minX, 3), minY: round(kb.minY, 3), maxX: round(kb.maxX, 3), maxY: round(kb.maxY, 3) };
+            }
+          }
+          if (bbox) {
+            routeGeometry.keepouts.push({ id: rid || null, name, layer, ruleTypes, minX: bbox.minX, minY: bbox.minY, maxX: bbox.maxX, maxY: bbox.maxY, bbox });
+          }
+        } catch (e) { /* ignore single region */ }
+      }
+    };
+    await readKoIntoContext(eda.pcb_PrimitiveRegion, 'Region');
+    await readKoIntoContext(eda.pcb_PrimitiveProhibitedRegion, 'ProhibitedRegion');
     try {
       const activeSet = new Set(activeCopper.map(Number));
       routeGeometry.polylineCount = ((await eda.pcb_PrimitivePolyline.getAll()) || []).filter((o) => activeSet.has(Number(o.getState_Layer()))).length;
@@ -776,9 +979,14 @@ try {
   }
   const catPats = KO.categories && isObj(KO.categories) ? Object.values(KO.categories).reduce((acc, v) => acc.concat(Array.isArray(v && v.patterns) ? v.patterns : []), []) : [];
   const keepoutPatterns = Array.from(new Set(catPats.concat(Array.isArray(KO.componentPatterns) ? KO.componentPatterns : [], PL.crystalPatterns || [], PL.antennaPatterns || [])));
-  const keepoutComponents = comps.filter((c) => keepoutPatterns.length && matchAny(keepoutPatterns, c.designator)).map((c) => {
+  const keepoutComponents = comps.filter((c) => {
+    if (!keepoutPatterns.length || !matchAny(keepoutPatterns, c.designator)) return false;
+    const det = detectKeepoutCategory(c.designator, c.rawPadCount, c.footprint);
+    if (det.category === 'general' && matchAny(['^L\\d', '^T\\d'], c.designator) && isExcludedInductor(c.designator, c.rawPadCount, c.footprint, KO.categories && KO.categories.inductor)) return false;
+    return true;
+  }).map((c) => {
     const hasRegion = regionList.some((r) => r.name.indexOf('KEEPOUT_' + c.designator + '_') === 0);
-    const det = detectKeepoutCategory(c.designator);
+    const det = detectKeepoutCategory(c.designator, c.rawPadCount, c.footprint);
     return { designator: c.designator, category: det.category, box: c.box, hasKeepoutRegion: hasRegion, layers: det.policy ? det.policy.layers : (KO.layers || ['top', 'bottom']) };
   });
 

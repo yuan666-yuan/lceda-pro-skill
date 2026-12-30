@@ -108,20 +108,20 @@ async function probeOne(req, opts) {
   if (!req.query) return { query: '', designator: req.designator, found: false, error: 'EMPTY_QUERY', pins: [] };
   const list = await searchDevice(req.query, req.libraryUuid);
   const dev = chooseDevice(list, req.query);
-  if (!dev) {
+  if (!dev || typeof dev !== 'object') {
     return { query: req.query, designator: req.designator, found: false, error: 'DEVICE_NOT_FOUND', candidates: [], pins: [] };
   }
 
   let full = dev;
-  let sym = dev.symbol || (dev.association && dev.association.symbol);
-  let fp = dev.footprint || (dev.association && dev.association.footprint);
+  let sym = dev.symbol || (dev.association && dev.association.symbol) || null;
+  let fp = dev.footprint || (dev.association && dev.association.footprint) || null;
   if ((!sym || !sym.uuid || !sym.libraryUuid || !fp) && dev.uuid && eda.lib_Device && typeof eda.lib_Device.get === 'function') {
     try {
       const g = unwrapSoft(await eda.lib_Device.get(dev.uuid, dev.libraryUuid));
-      if (g) {
+      if (g && typeof g === 'object') {
         full = Object.assign({}, dev, g);
-        sym = sym || (g.association && g.association.symbol) || g.symbol;
-        fp = fp || (g.association && g.association.footprint) || g.footprint;
+        sym = sym || (g.association && g.association.symbol) || g.symbol || null;
+        fp = fp || (g.association && g.association.footprint) || g.footprint || null;
       }
     } catch (e) {
       W.push('lib_Device.get(' + req.query + ') 失败: ' + msgOf(e));
@@ -157,6 +157,8 @@ async function probeOne(req, opts) {
   const lcsc = op['Supplier Part'] || full.supplierId || (/^C\d{3,}$/i.test(req.query) ? req.query.toUpperCase() : null);
   const footprintName = (fp && (fp.name || fp.displayName)) || op.FootprintName || op['Supplier Footprint'] || full.footprintName || null;
 
+  const pin1 = rawPins.find((p) => String(p.pinNumber != null ? p.pinNumber : (p.number != null ? p.number : '')) === '1') || rawPins[0] || null;
+  const pin1Side = pin1 ? pinSideOf(pin1, bbox) : null;
   const pinSummary = pins.map((p) => (p.name && p.name !== p.number ? (p.number + ':' + p.name) : p.number)).join(', ');
   const out = {
     query: req.query,
@@ -165,7 +167,7 @@ async function probeOne(req, opts) {
     device: {
       uuid: full.uuid || null,
       libraryUuid: full.libraryUuid || null,
-      name: full.name || null,
+      name: full.name || full.displayName || req.query || null,
       lcsc: lcsc || null,
       manufacturer: op.Manufacturer || full.manufacturer || null,
       manufacturerPart: op['Manufacturer Part'] || full.manufacturerId || null,
@@ -174,6 +176,7 @@ async function probeOne(req, opts) {
       symbolLibraryUuid: (sym && sym.libraryUuid) || null,
     },
     pinCount: pins.length,
+    pin1Side,
     pins,
     pinSummary,
   };
