@@ -55,6 +55,9 @@ try {
     return fail('API_UNAVAILABLE', '当前客户端不支持 eda.pcb_ManufactureData.getPickAndPlaceFile', await snapshot());
   }
   const dir = normalizeDir(A.outputDir);
+  if (A.allowDotDir !== true && /(?:^|\/)\.[^\/]+/.test(dir)) {
+    return fail('EXPORT_DOT_DIR_FORBIDDEN', 'LCEDA Pro 拒绝写入包含隐藏点目录（如 .gemini）的路径：' + dir + '；请改用普通目录（如 C:/Users/.../Documents/...）', null, { outputDir: dir });
+  }
   const p = await waitProject(30000);
   if (!p) return fail('NO_PROJECT', '当前没有打开的工程（open --path 后需等工程加载完成，可直接重试一次）', null);
   const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];

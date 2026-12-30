@@ -142,6 +142,9 @@ async function analyzeLoadedSchematicComponents() {
 try {
   if (!A.outputDir || typeof A.outputDir !== 'string') return fail('INVALID_ARGS', '缺少必填参数 outputDir（绝对输出目录）', null);
   const dir = normalizeDir(A.outputDir);
+  if (A.allowDotDir !== true && /(?:^|\/)\.[^\/]+/.test(dir)) {
+    return fail('EXPORT_DOT_DIR_FORBIDDEN', 'LCEDA Pro 拒绝写入包含隐藏点目录（如 .gemini）的路径：' + dir + '；请改用普通目录（如 C:/Users/.../Documents/...）', null, { outputDir: dir });
+  }
   const p = await waitProject(30000);
   if (!p) return fail('NO_PROJECT', '当前没有打开的工程（open --path 后需等工程加载完成，可直接重试一次）', null);
   const boards = (await eda.dmt_Board.getAllBoardsInfo()) || [];
