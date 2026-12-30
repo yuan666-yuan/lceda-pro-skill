@@ -15,6 +15,31 @@ const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
 const round = (v, p) => Math.round(v * 10 ** (p || 2)) / 10 ** (p || 2);
 const fail = (code, message, project, data) => ({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 });
 const ok = (project, data, message) => ({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 });
+const cmdGuard = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_COMMAND_GROUP_GUARD__) return globalThis.__LCEDA_COMMAND_GROUP_GUARD__;
+  if (typeof require === 'function') { try { return require('../lib/command_group_guard.js'); } catch (e) {} }
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/command_group_guard.js', 'lib/command_group_guard.js', '../lib/command_group_guard.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+  }
+  return null;
+})();
 const { padGeometry } = (() => {
   if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
   if (typeof require === 'function') return require('../lib/pad_geometry.js');
@@ -132,7 +157,7 @@ const DEFAULTS = {
   },
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^VSS', '^0V$'],
-    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
+    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
     switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
@@ -575,7 +600,9 @@ try {
   for (const c of comps) {
     c.isIc = matchAny(PL.icPatterns, c.designator);
     c.isCrystal = matchAny(PL.crystalPatterns, c.designator);
-    c.isInductor = matchAny(PL.inductorPatterns, c.designator);
+    const idTextInd = [c.designator, c.footprint, c.componentName].join(' ');
+    const looksLikeConnector = /(?:RJ45|JACK|CONN|USB|HEADER|FPC|CARD|HDMI|DB9)/i.test(idTextInd);
+    c.isInductor = matchAny(PL.inductorPatterns, c.designator) && !(c.rawPadCount > 4 || looksLikeConnector);
     c.isEsd = matchAny(PL.esdPatterns, c.designator);
     if (c.isIc) for (const p of c.pads) icPads.push({ ci: c.index, net: p.net, dx: p.dx, dy: p.dy });
     if (c.connector) for (const p of c.pads) connPads.push({ ci: c.index, net: p.net, dx: p.dx, dy: p.dy });
@@ -1036,11 +1063,24 @@ try {
     }
     return total;
   }
+  // v6.0：板边连接器合法探出板框白名单（USB-C/RJ45/TF/HDMI 等可按 edgeOverhangMaxMil 探出板边，避免误拦）
+  const allowEdgeOverhang = A.allowEdgeOverhang === true || PL.allowEdgeOverhang === true || num(A.edgeOverhangMaxMil, 0) > 0;
+  const edgeOverhangMaxMil = allowEdgeOverhang ? Math.max(0, num(A.edgeOverhangMaxMil, num(PL.edgeOverhangMaxMil, 120))) : 0;
+  const edgeOverhangPatterns = Array.isArray(A.edgeOverhangPatterns) && A.edgeOverhangPatterns.length
+    ? A.edgeOverhangPatterns
+    : (Array.isArray(PL.edgeOverhangPatterns) && PL.edgeOverhangPatterns.length ? PL.edgeOverhangPatterns : ['USB', 'TYPE[-_]?C', 'RJ45', 'HDMI', 'SD', 'TF', 'FPC', 'JACK', 'DC[-_]?IN', '^J\\d']);
+  const overhangTolFor = (comp) => {
+    if (!(edgeOverhangMaxMil > 0)) return 0.5;
+    const text = [comp.designator, comp.footprint, comp.componentName].join(' ');
+    if (comp.interfaceConnector || comp.connector || matchAny(edgeOverhangPatterns, text)) return edgeOverhangMaxMil + 0.5;
+    return 0.5;
+  };
   function overlapStats(posOf) {
     let pairs = 0, area = 0, oob = 0;
     for (let i = 0; i < comps.length; i += 1) {
       const a = comps[i], pa = posOf(a), dra = pa.dRot || 0;
-      if (pa.x - halfW(a, dra) < boardBox.minX - 0.5 || pa.x + halfW(a, dra) > boardBox.maxX + 0.5 || pa.y - halfH(a, dra) < boardBox.minY - 0.5 || pa.y + halfH(a, dra) > boardBox.maxY + 0.5) oob += 1;
+      const oobTol = overhangTolFor(a);
+      if (pa.x - halfW(a, dra) < boardBox.minX - oobTol || pa.x + halfW(a, dra) > boardBox.maxX + oobTol || pa.y - halfH(a, dra) < boardBox.minY - oobTol || pa.y + halfH(a, dra) > boardBox.maxY + oobTol) oob += 1;
       for (let j = i + 1; j < comps.length; j += 1) {
         const b = comps[j], pb = posOf(b), drb = pb.dRot || 0;
         if (a.fixed && b.fixed) continue;
@@ -1903,7 +1943,17 @@ try {
   let applied = 0, saved = null;
   if (!dryRun && (changed.length || silkPlan.length)) {
     let groupId = null;
-    try { const g = await eda.pcb_Document.beginCommandGroup('pcb_place'); groupId = g && g.groupId; } catch (e) { W.push('beginCommandGroup 失败（继续逐个修改）：' + msgOf(e)); }
+    if (cmdGuard && typeof cmdGuard.beginGuardedCommandGroup === 'function') {
+      const cg = await cmdGuard.beginGuardedCommandGroup(eda, 'pcb_place', { warnings: W, recoverCommandGroup: A.recoverCommandGroup });
+      if (!cg.ok) {
+        return fail(cg.code || 'COMMAND_GROUP_CONFLICT', cg.message, await snapshot(), {
+          applied: 0, writePerformed: false, leakedGroupId: cg.leakedGroupId || null,
+        });
+      }
+      groupId = cg.groupId;
+    } else {
+      try { const g = await eda.pcb_Document.beginCommandGroup('pcb_place'); groupId = (typeof g === 'string' ? g : (g && g.groupId)) || null; } catch (e) { W.push('beginCommandGroup 失败（继续逐个修改）：' + msgOf(e)); }
+    }
     try {
       for (const m of writeEntries) {
         const c = m.c;
@@ -1923,9 +1973,27 @@ try {
           } catch (e) { W.push('丝印属性修改跳过 ' + sp.id + ': ' + msgOf(e)); }
         }
       }
-      if (groupId) { try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (e) { W.push('commitCommandGroup: ' + msgOf(e)); } }
+      if (groupId) {
+        if (cmdGuard && typeof cmdGuard.commitGuardedCommandGroup === 'function') {
+          const cm = await cmdGuard.commitGuardedCommandGroup(eda, groupId);
+          if (!cm.ok) {
+            return fail(cm.code || 'COMMAND_GROUP_COMMIT_FAILED', cm.message, await snapshot(), {
+              applied, groupId, partialWrite: applied > 0,
+              persistence: { requested: true, status: 'UNMEASURED', saved: false },
+            });
+          }
+        } else {
+          try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (e) { W.push('commitCommandGroup: ' + msgOf(e)); }
+        }
+      }
     } catch (e) {
-      if (groupId) { try { await eda.pcb_Document.rollbackCommandGroup(groupId); W.push('修改失败，已回滚命令组'); } catch (e2) { W.push('rollbackCommandGroup: ' + msgOf(e2)); } }
+      if (groupId) {
+        if (cmdGuard && typeof cmdGuard.rollbackGuardedCommandGroup === 'function') {
+          await cmdGuard.rollbackGuardedCommandGroup(eda, groupId, { warnings: W });
+        } else {
+          try { await eda.pcb_Document.rollbackCommandGroup(groupId); W.push('修改失败，已回滚命令组'); } catch (e2) { W.push('rollbackCommandGroup: ' + msgOf(e2)); }
+        }
+      }
       return fail(codeOf(e), '移动器件失败：' + msgOf(e), await snapshot(), { appliedBeforeFailure: applied });
     }
     if (A.save !== false) {
