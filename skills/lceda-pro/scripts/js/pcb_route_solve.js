@@ -53,7 +53,7 @@ const CRITICAL_PATTERNS = [
   ['ground', [/^GND/i, /^AGND$/i, /^DGND$/i, /^PGND$/i, /^GNDA$/i, /^GNDD$/i, /^SGND$/i, /^CGND$/i, /^FGND$/i, /^VSS/i, /^0V$/i]],
   ['switching', [/^SW\d*$/i, /^LX\d*$/i, /^PH\d*$/i, /^PHASE/i, /^BUCK_?SW/i, /^BOOST_?SW/i, /^DCDC_?SW/i, /^BOOT_?CAP/i, /^BST\d*$/i]],
   ['highCurrent', [/^MOTOR/i, /^VCHG/i, /^BAT_?P/i, /^VDRV/i, /^COIL/i, /^HEATER/i]],
-  ['power', [/^VCC/i, /^VDD/i, /^VBAT/i, /^VIN/i, /^VBUS/i, /^VSYS/i, /^VOUT/i, /^VCORE/i, /^\+?3V3/i, /^\+?5V/i, /^\+?12V/i, /^\+?24V/i, /^\+?1V8/i, /^PWR/i, /^AVDD/i, /^DVDD/i, /^VREF/i]],
+  ['power', [/^VCC/i, /^VDD/i, /^VBAT/i, /^VIN/i, /^VBUS/i, /^VSYS/i, /^VOUT/i, /^VCORE/i, /^\+?3V3/i, /^\+?5V/i, /^\+?12V/i, /^\+?24V/i, /^\+?1V8/i, /^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))/i, /^AVDD/i, /^DVDD/i, /^VREF/i]],
   ['analogSensitive', [/^FB\d*$/i, /^VFB/i, /^VSENSE/i, /^COMP\d*$/i, /^ADC/i, /^AIN/i, /^MIC/i, /^AUDIO/i, /^NTC/i, /^IREF/i]],
   ['crystal', [/^XTAL/i, /^OSC/i, /^HSE/i, /^LSE/i, /^XIN$/i, /^XOUT$/i]],
   ['diffPair', [/^(USB_?D[PN]|D[+-]|HDMI.*[PN]|ETH.*[PN]|CAN_?[HL]|RS485_?[AB])$/i, /(_DP|_DM|_P|_N)$/i]],
@@ -220,8 +220,19 @@ function contextIncompleteError(input) {
       missingNets: [], routes: [], vias: [], solved: [], manualRequired: [], failed: [], warnings: [],
     };
   }
+  // v6.0：局部簇裁剪模式（cropBox / croppedToBox:true）自动只校验裁剪框内涉及焊盘/网络，不再因远端平面铜误报 CONTEXT_INCOMPLETE
+  const cropBox = opts.cropBox || ctx.cropBox || null;
+  let cropNetFilter = null;
+  if (cropBox && typeof cropBox.minX === 'number' && typeof cropBox.maxX === 'number' && typeof cropBox.minY === 'number' && typeof cropBox.maxY === 'number') {
+    cropNetFilter = new Set();
+    for (const p of (Array.isArray(ctx.pads) ? ctx.pads : [])) {
+      if (p && p.net && p.x >= cropBox.minX && p.x <= cropBox.maxX && p.y >= cropBox.minY && p.y <= cropBox.maxY) {
+        cropNetFilter.add(String(p.net));
+      }
+    }
+  }
   const present = new Set();
-  for (const list of [ctx.lines, ctx.vias]) {
+  for (const list of [ctx.lines, ctx.vias, ctx.arcs]) {
     if (!Array.isArray(list)) continue;
     for (const item of list) {
       const net = String(item && (item.net || item.netName) || '');
@@ -232,7 +243,7 @@ function contextIncompleteError(input) {
     const cls = classifyNet(net, input.netClass, input.profile && input.profile.netClass);
     return cls === 'power' || cls === 'ground' || cls === 'crystal' || /CLK/i.test(net);
   };
-  const missingNets = declared.filter((net) => isPowerOrClock(net) && !present.has(net));
+  const missingNets = declared.filter((net) => isPowerOrClock(net) && (!cropNetFilter || cropNetFilter.has(net)) && !present.has(net));
   if (!missingNets.length) return null;
   return {
     ok: false, tool: 'pcb_route_solve', code: 'CONTEXT_INCOMPLETE',
@@ -519,13 +530,18 @@ function solveStage9(inp, req) {
     .filter((n) => !consumed.has(String(typeof n === 'string' ? n : (n && n.net) || '')));
   const remainingNames = (Array.isArray(inp.netNames) ? inp.netNames : [])
     .filter((n) => !consumed.has(String(n)));
-  const hasCoreWork = remainingNets.length || remainingNames.length ||
+  // v6.0 修复：开启 gloss:true 等第 9 段开关时，若调用方只传了 netPlan（未复制进 nets），不再静默丢网返回空！
+  const remainingPlan = (!remainingNets.length && !remainingNames.length && Array.isArray(inp.netPlan))
+    ? inp.netPlan.filter((n) => n && n.net && n.willRoute !== false && !consumed.has(String(n.net)))
+    : [];
+  const hasCoreWork = remainingNets.length || remainingNames.length || remainingPlan.length ||
     (Array.isArray(inp.guidedRoutes) && inp.guidedRoutes.length);
   let base;
   if (hasCoreWork) {
     base = solve(Object.assign({}, inp, {
       _stage9Handled: true, _contextValidated: true,
-      nets: remainingNets, netNames: remainingNames, options: coreOpts,
+      nets: remainingNets.length ? remainingNets : (remainingPlan.length ? remainingPlan : remainingNets),
+      netNames: remainingNames, options: coreOpts,
     }));
   } else {
     base = {
@@ -950,7 +966,8 @@ function solveCore(input) {
   function markCell(li, ix, iy) { blocked[li * N + iy * nx + ix] = 1; }
 
   // 按给定膨胀量把障碍画进 bk（bk 长度 L*N）。不处理端点豁免/贴障罚分。
-  function paintObstacles(net, widthMil, inflate, bk) {
+  // useDualMatrix=true 时（仅走线障碍），若启用了 dualClr 则按线-盘/线-线/线-孔分项膨胀；过孔避障传入 false 保持 viaDiameterMil/2。
+  function paintObstacles(net, widthMil, inflate, bk, useDualMatrix) {
     const invGrid = 1 / grid;
     // 板边内缩：只涂 4 条边带（O(border) 替代全板扫描）
     const leftEnd = Math.min(nx, Math.max(0, Math.ceil((box.minX + boardMargin - ox) * invGrid)));
@@ -969,13 +986,19 @@ function solveCore(input) {
     }
 
     // 焊盘（矩形膨胀）；ownNet 的焊盘不算障碍
+    // v6.0 双间距矩阵支持：开启 useSafeSpacingMatrix 或显式给 trackToTrackMil/trackToPadMil 时，
+    // 分别按线-线、线-盘、线-孔膨胀，根治 0.4/0.5mm 密脚被单一 clearanceMil+traceSafety 封死问题。
+    const padInflate = (useDualMatrix && dualClr && dualClr.trackToPad != null) ? (dualClr.trackToPad + widthMil / 2) : inflate;
+    const trackInflate = (useDualMatrix && dualClr && dualClr.trackToTrack != null) ? (dualClr.trackToTrack + widthMil / 2) : inflate;
+    const viaInflate = (useDualMatrix && dualClr && dualClr.trackToVia != null) ? (dualClr.trackToVia + widthMil / 2) : inflate;
+
     for (let pi = 0; pi < padMeta.length; pi++) {
       const p = padMeta[pi];
       if (p.net && p.net === net) continue;
-      let ix1 = Math.ceil((p.x - p.hw - inflate - ox) * invGrid);
-      let ix2 = Math.floor((p.x + p.hw + inflate - ox) * invGrid);
-      let iy1 = Math.ceil((p.y - p.hh - inflate - oy) * invGrid);
-      let iy2 = Math.floor((p.y + p.hh + inflate - oy) * invGrid);
+      let ix1 = Math.ceil((p.x - p.hw - padInflate - ox) * invGrid);
+      let ix2 = Math.floor((p.x + p.hw + padInflate - ox) * invGrid);
+      let iy1 = Math.ceil((p.y - p.hh - padInflate - oy) * invGrid);
+      let iy2 = Math.floor((p.y + p.hh + padInflate - oy) * invGrid);
       if (ix1 < 0) ix1 = 0; if (iy1 < 0) iy1 = 0;
       if (ix2 > nx - 1) ix2 = nx - 1; if (iy2 > ny - 1) iy2 = ny - 1;
       if (ix1 > ix2 || iy1 > iy2) continue;
@@ -995,7 +1018,7 @@ function solveCore(input) {
       if (ln.net && ln.net === net) continue;
       const li = layerIdx.get(Number(ln.layer));
       if (li == null) continue;
-      const r = inflate + num(ln.width, 6) * 0.5;
+      const r = trackInflate + num(ln.width, 6) * 0.5;
       const r2 = r * r;
       const x1 = ln.x1, y1 = ln.y1, x2 = ln.x2, y2 = ln.y2;
       const bx1 = (x1 < x2 ? x1 : x2) - r, bx2 = (x1 > x2 ? x1 : x2) + r;
@@ -1026,7 +1049,7 @@ function solveCore(input) {
     for (let vi = 0; vi < existVias.length; vi++) {
       const v = existVias[vi];
       if (v.net && v.net === net) continue;
-      const r = inflate + num(v.diameter, 20) * 0.5;
+      const r = viaInflate + num(v.diameter, 20) * 0.5;
       const r2 = r * r;
       let ix1 = Math.ceil((v.x - r - ox) * invGrid), ix2 = Math.floor((v.x + r - ox) * invGrid);
       let iy1 = Math.ceil((v.y - r - oy) * invGrid), iy2 = Math.floor((v.y + r - oy) * invGrid);
@@ -1135,14 +1158,24 @@ function solveCore(input) {
     }
   }
 
+  // v6.0：双间距矩阵配置（显式开启或提供 trackToTrackMil/trackToPadMil 时生效，默认 null 保持旧版 100% 兼容）
+  const ssCtx = ctx && ctx.safeSpacing && ctx.safeSpacing.aligned ? ctx.safeSpacing : null;
+  const dualMargin = num(opts.safeSpacingMarginMil, 0.3);
+  const useDualClr = opts.useSafeSpacingMatrix === true || opts.trackToTrackMil != null || opts.trackToPadMil != null || opts.trackToViaMil != null;
+  const dualClr = useDualClr ? {
+    trackToTrack: num(opts.trackToTrackMil, ssCtx && ssCtx.trackToTrackMil != null ? ssCtx.trackToTrackMil + dualMargin : clearance),
+    trackToPad: num(opts.trackToPadMil, ssCtx && ssCtx.trackToPadMil != null ? ssCtx.trackToPadMil + dualMargin : clearance),
+    trackToVia: num(opts.trackToViaMil, ssCtx && ssCtx.trackToViaMil != null ? ssCtx.trackToViaMil + dualMargin : clearance),
+  } : null;
+
   // 建立某条边（同 net，widthMil）用的障碍格 + 贴障罚分，网格原点为 (ox,oy)
   function buildBlocked(net, widthMil, ex) {
     blocked.fill(0);
     nearPen.fill(0);
     paintPresentConflict(net, widthMil);
     // 斜段中点距障碍可能比格点近 grid/(2*sqrt2)，viaClearanceStrict 下为走线增加微小安全余量防次格违规
-    const traceSafety = viaClearanceStrict ? Math.min(1.5, grid * 0.2) : 0;
-    paintObstacles(net, widthMil, clearance + widthMil / 2 + traceSafety, blocked);
+    const traceSafety = (viaClearanceStrict && !dualClr) ? Math.min(1.5, grid * 0.2) : 0;
+    paintObstacles(net, widthMil, clearance + widthMil / 2 + traceSafety, blocked, true);
     applyExempt(blocked, ex);
 
     // 贴障罚分：只对可通行格检查 8 邻域是否有障碍（跳过板边外实心带，且无重复写）
@@ -1203,7 +1236,7 @@ function solveCore(input) {
     // 且不对 viaBlocked 做端点焊盘豁免（防止 20mil 过孔直接压在 20mil 间距 SMD 焊盘中心造成邻盘短路/间距违规）。
     if (L > 1 && viaClearanceStrict) {
       viaBlocked.fill(0);
-      paintObstacles(net, widthMil, clearance + viaDiameterMil / 2 + 0.25, viaBlocked);
+      paintObstacles(net, widthMil, clearance + viaDiameterMil / 2 + 0.25, viaBlocked, false);
       for (let i = 0; i < N; i++) {
         let u = 0;
         for (let li = 0; li < L; li++) if (viaBlocked[li * N + i]) { u = 1; break; }
