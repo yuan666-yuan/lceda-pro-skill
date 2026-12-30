@@ -47,6 +47,31 @@ const { resolveMutationOutcome } = (() => {
 const outcomeFields = (data) => data && data.outcome ? { outcome: data.outcome, retryAllowed: data.retryAllowed === true, nextAction: data.nextAction || null } : {};
 const fail = (code, message, project, data) => Object.assign({ ok: false, tool: TOOL, code, message, project: project || null, data: data || null, warnings: W, elapsedMs: now() - T0 }, outcomeFields(data));
 const ok = (project, data, message) => Object.assign({ ok: true, tool: TOOL, code: 'OK', message: message || 'ok', project, data: data || null, warnings: W, elapsedMs: now() - T0 }, outcomeFields(data));
+const cmdGuard = (() => {
+  if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_COMMAND_GROUP_GUARD__) return globalThis.__LCEDA_COMMAND_GROUP_GUARD__;
+  if (typeof require === 'function') { try { return require('../lib/command_group_guard.js'); } catch (e) {} }
+  if (typeof process === 'object' && process) {
+    const mod = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('module') : null;
+    const fs = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('fs') : null;
+    const path = typeof process.getBuiltinModule === 'function' ? process.getBuiltinModule('path') : null;
+    if (mod && fs && path) {
+      const seeds = [process.argv && process.argv[1] ? path.dirname(path.resolve(process.argv[1])) : null, process.cwd()].filter(Boolean);
+      for (const s of seeds) {
+        let dir = s;
+        for (let i = 0; i < 6; i += 1) {
+          for (const rel of ['scripts/lib/command_group_guard.js', 'lib/command_group_guard.js', '../lib/command_group_guard.js']) {
+            const cand = path.resolve(dir, rel);
+            if (fs.existsSync(cand)) return mod.createRequire(cand)(cand);
+          }
+          const parent = path.dirname(dir);
+          if (parent === dir) break;
+          dir = parent;
+        }
+      }
+    }
+  }
+  return null;
+})();
 const { padGeometry } = (() => {
   if (typeof globalThis !== 'undefined' && globalThis.__LCEDA_PAD_GEOMETRY__) return globalThis.__LCEDA_PAD_GEOMETRY__;
   if (typeof require === 'function') return require('../lib/pad_geometry.js');
@@ -104,7 +129,7 @@ const routeDrc = (() => {
 const DEFAULTS = {
   netPatterns: {
     ground: ['^GND', '^AGND$', '^DGND$', '^PGND$', '^GNDA$', '^GNDD$', '^VSS', '^0V$'],
-    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR', '^AVDD', '^DVDD', '^VREF'],
+    power: ['^VCC', '^VDD', '^VBAT', '^VIN', '^VBUS', '^VSYS', '^VOUT', '^VCORE', '^\\+?3V3', '^\\+?5V', '^\\+?12V', '^\\+?24V', '^PWR(?!(?:_|-)?(?:HOLD|KEY|BTN|BUTTON|EN|ENABLE|PG|GOOD|OK|DET|DETECT|STAT|STATUS|FAULT|INT|IRQ|RST|RESET|CTL|CTRL|LED|FLAG)(?:$|[_-]))', '^AVDD', '^DVDD', '^VREF'],
     highCurrent: ['^MOTOR', '^VCHG', '^BAT_?P', '^VDRV', '^COIL', '^HEATER'],
     switching: ['^SW\\d*$', '^LX\\d*$', '^PH\\d*$', '^PHASE', '^BUCK_?SW', '^BOOST_?SW', '^BOOT_?CAP', '^BST\\d*$'],
     analogSensitive: ['^FB\\d*$', '^VFB', '^VSENSE', '^COMP\\d*$', '^ADC', '^AIN', '^MIC', '^AUDIO', '^NTC', '^IREF'],
@@ -450,6 +475,32 @@ function polygonSource(pts) {
   return [round(pts[0].x, 3), round(pts[0].y, 3), 'L']
     .concat(pts.slice(1).reduce((arr, p) => { arr.push(round(p.x, 3), round(p.y, 3)); return arr; }, []), [round(pts[0].x, 3), round(pts[0].y, 3)]);
 }
+function sampleArcChordPoints(sx, sy, ex, ey, sweepDeg, stepDeg) {
+  const dx = ex - sx, dy = ey - sy;
+  const chord = Math.hypot(dx, dy);
+  if (chord < 1e-6 || !isFinite(sweepDeg) || Math.abs(sweepDeg) < 0.5) return [{ x: sx, y: sy }, { x: ex, y: ey }];
+  const rad = sweepDeg * Math.PI / 180;
+  const half = Math.abs(rad) / 2;
+  const sinHalf = Math.sin(half);
+  if (sinHalf < 1e-6) return [{ x: sx, y: sy }, { x: ex, y: ey }];
+  const radius = chord / (2 * sinHalf);
+  const mx = (sx + ex) / 2, my = (sy + ey) / 2;
+  const h = Math.sqrt(Math.max(0, radius * radius - (chord / 2) * (chord / 2)));
+  const sign = rad > 0 ? 1 : -1;
+  const side = Math.abs(sweepDeg) > 180 ? -sign : sign;
+  const nx = -dy / chord, ny = dx / chord;
+  const cx = mx + side * h * nx, cy = my + side * h * ny;
+  const a0 = Math.atan2(sy - cy, sx - cx);
+  const steps = Math.max(2, Math.min(24, Math.ceil(Math.abs(sweepDeg) / (stepDeg || 18))));
+  const pts = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const a = a0 + rad * (i / steps);
+    pts.push({ x: cx + radius * Math.cos(a), y: cy + radius * Math.sin(a) });
+  }
+  pts[0] = { x: sx, y: sy };
+  pts[pts.length - 1] = { x: ex, y: ey };
+  return pts;
+}
 function nearestPointOnSeg(px, py, s) {
   const dx = s.x2 - s.x1, dy = s.y2 - s.y1, l2 = dx * dx + dy * dy;
   let t = l2 ? ((px - s.x1) * dx + (py - s.y1) * dy) / l2 : 0;
@@ -487,7 +538,44 @@ try {
 
   const routesRaw = Array.isArray(A.routes) ? A.routes : (Array.isArray(A.paths) ? A.paths : []);
   const viasRaw = Array.isArray(A.vias) ? A.vias.slice() : [];
-  const fillsRaw = Array.isArray(A.fills) ? A.fills : (Array.isArray(A.solidFills) ? A.solidFills : (Array.isArray(A.polygons) ? A.polygons : []));
+  // v6.0：支持声明式条状实心电源铺铜 powerStrips: [{ net, layer, widthMil, points: [[x,y],...] }]
+  // 自动展开为带 45° 端帽衔接的实心铜皮 fills[]，走同一套 Safe Spacing 门禁与回读闭环。
+  function expandPowerStrips(strips) {
+    const out = [];
+    if (!Array.isArray(strips)) return out;
+    for (let si = 0; si < strips.length; si += 1) {
+      const st = strips[si] || {};
+      const pts = (Array.isArray(st.points) ? st.points : []).map((p) => pointOf(p)).filter((p) => isFinite(p.x) && isFinite(p.y));
+      const w = num(st.widthMil != null ? st.widthMil : st.width, 0);
+      if (!st.net || !(w > 0) || pts.length < 2) {
+        W.push('powerStrips[' + si + '] 缺少有效 net / widthMil / >=2 points，已跳过');
+        continue;
+      }
+      const hw = w / 2;
+      const cap = hw * 0.41421356; // 正八边形倒角，拐角无缝衔接且无 90° 尖刺
+      for (let k = 0; k + 1 < pts.length; k += 1) {
+        const a = pts[k], b = pts[k + 1];
+        const dx = b.x - a.x, dy = b.y - a.y, len = Math.hypot(dx, dy);
+        if (len < 0.05) continue;
+        const ux = dx / len, uy = dy / len;
+        const nx = -uy, ny = ux;
+        const polyPts = [
+          [round(a.x - ux * hw + nx * cap, 3), round(a.y - uy * hw + ny * cap, 3)],
+          [round(a.x - ux * cap + nx * hw, 3), round(a.y - uy * cap + ny * hw, 3)],
+          [round(b.x + ux * cap + nx * hw, 3), round(b.y + uy * cap + ny * hw, 3)],
+          [round(b.x + ux * hw + nx * cap, 3), round(b.y + uy * hw + ny * cap, 3)],
+          [round(b.x + ux * hw - nx * cap, 3), round(b.y + uy * hw - ny * cap, 3)],
+          [round(b.x + ux * cap - nx * hw, 3), round(b.y + uy * cap - ny * hw, 3)],
+          [round(a.x - ux * cap - nx * hw, 3), round(a.y - uy * cap - ny * hw, 3)],
+          [round(a.x - ux * hw - nx * cap, 3), round(a.y - uy * hw - ny * cap, 3)],
+        ];
+        out.push({ net: st.net, layer: st.layer, points: polyPts, fillMode: st.fillMode, lineWidthMil: st.lineWidthMil, _fromPowerStrip: si });
+      }
+    }
+    return out;
+  }
+  const baseFillsRaw = Array.isArray(A.fills) ? A.fills : (Array.isArray(A.solidFills) ? A.solidFills : (Array.isArray(A.polygons) ? A.polygons : []));
+  const fillsRaw = baseFillsRaw.concat(expandPowerStrips(A.powerStrips));
   const dryRun = A.dryRun === true;
   const onlyMissing = A.onlyMissing === true || A.incremental === true;
   const skipDuplicateSegments = A.skipDuplicateSegments === true || onlyMissing;
@@ -736,7 +824,11 @@ try {
         const net = String((p.getState_Net && p.getState_Net()) || '');
         const padNum = String((p.getState_PadNumber && p.getState_PadNumber()) || '');
         if (isXtal && net && classifyNet(net) !== 'ground' && classifyNet(net) !== 'power') crystalCompNets.add(net);
-        const pg = padGeometry(p, { fallbackLayer: cLayer });
+        let pg = padGeometry(p, { fallbackLayer: cLayer });
+        if (!pg.valid && pid && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+          const fb = await eda.pcb_Primitive.getPrimitivesBBox([pid]).catch(() => null);
+          if (fb) pg = padGeometry(p, { fallbackLayer: cLayer, fallbackBBox: fb });
+        }
         if (!pg.valid) {
           unreadablePadCount += 1;
           if (unreadablePadsSample.length < 20) unreadablePadsSample.push(des + '.' + padNum + '(' + (pg.reason || 'UNKNOWN') + ')');
@@ -794,7 +886,7 @@ try {
     ? new Set((Array.isArray(A.clearNets) && A.clearNets.length ? A.clearNets : Array.from(affected)).map((n) => String(n || '').trim()).filter(Boolean))
     : new Set();
   const clearLineIds = [], clearViaIds = [];
-  const existingSegs = [], existingVias = [], existingViaByNet = new Map();
+  const existingSegs = [], existingArcs = [], existingVias = [], existingViaByNet = new Map();
   try {
     const ls = (eda.pcb_PrimitiveLine && typeof eda.pcb_PrimitiveLine.getAll === 'function') ? ((await eda.pcb_PrimitiveLine.getAll()) || []) : [];
     for (const l of ls) {
@@ -805,6 +897,28 @@ try {
         continue;
       }
       existingSegs.push({ net: ln, layer: num(l.getState_Layer(), 1), x1: num(l.getState_StartX(), 0), y1: num(l.getState_StartY(), 0), x2: num(l.getState_EndX(), 0), y2: num(l.getState_EndY(), 0), width: num(l.getState_LineWidth(), 6), source: 'existing' });
+    }
+  } catch (e) { /* ignore */ }
+  try {
+    const rawArcs = (eda.pcb_PrimitiveArc && typeof eda.pcb_PrimitiveArc.getAll === 'function') ? ((await eda.pcb_PrimitiveArc.getAll()) || []) : [];
+    for (const a of rawArcs) {
+      const an = String((a.getState_Net && a.getState_Net()) || '');
+      const al = num(a.getState_Layer && a.getState_Layer(), 1);
+      const aw = num(a.getState_LineWidth && a.getState_LineWidth(), 6);
+      const apid = a.getState_PrimitiveId ? a.getState_PrimitiveId() : null;
+      const sx = num(a.getState_StartX && a.getState_StartX(), NaN), sy = num(a.getState_StartY && a.getState_StartY(), NaN);
+      const ex = num(a.getState_EndX && a.getState_EndX(), NaN), ey = num(a.getState_EndY && a.getState_EndY(), NaN);
+      const sweep = num(a.getState_ArcAngle && a.getState_ArcAngle(), NaN);
+      if (!isFinite(sx) || !isFinite(sy) || !isFinite(ex) || !isFinite(ey)) continue;
+      const pts = sampleArcChordPoints(sx, sy, ex, ey, isFinite(sweep) ? sweep : 0, 18);
+      const chords = [];
+      for (let k = 0; k + 1 < pts.length; k += 1) {
+        if (Math.hypot(pts[k + 1].x - pts[k].x, pts[k + 1].y - pts[k].y) < 1e-4) continue;
+        const ch = { net: an, layer: al, x1: pts[k].x, y1: pts[k].y, x2: pts[k + 1].x, y2: pts[k + 1].y, width: aw, source: 'existingArc', fromArc: true };
+        existingSegs.push(ch);
+        chords.push(ch);
+      }
+      if (chords.length) existingArcs.push({ net: an, layer: al, width: aw, pid: apid, start: { x: sx, y: sy }, end: { x: ex, y: ey }, chords });
     }
   } catch (e) { /* ignore */ }
   try {
@@ -871,6 +985,7 @@ try {
       }));
     };
     for (const r of routes) {
+      if (Array.isArray(r.primitives) && r.primitives.length) continue; // v5.9.4：保留圆弧图元链，避免 _emitSegs 覆盖导致 pcb_PrimitiveArc 静默丢失
       r._emitSegs = [];
       for (let k = 0; k + 1 < r.points.length; k += 1) {
         const pieces = subtractExisting(r.net, r.layer, r.points[k], r.points[k + 1]);
@@ -1156,9 +1271,76 @@ try {
       }
     }
   }
+  // 9) v5.9.4：同网新建直线落入已有圆弧中段提醒（防触发 LCEDA 重开分弧断连）
+  if (existingArcs.length) {
+    const arcSplitSeen = new Set();
+    for (const a of batchSegs) {
+      if (a.fromArc || !a.net) continue;
+      for (const ea of existingArcs) {
+        if (ea.net !== a.net || ea.layer !== a.layer) continue;
+        const ak = a.routeIndex + ':' + (ea.pid || (ea.start.x + ',' + ea.start.y));
+        if (arcSplitSeen.has(ak)) continue;
+        // 若端点正好落在圆弧起终点，属于正常端接，跳过
+        const endNearStart = Math.hypot(a.x1 - ea.start.x, a.y1 - ea.start.y) <= 1.2 || Math.hypot(a.x2 - ea.start.x, a.y2 - ea.start.y) <= 1.2;
+        const endNearEnd = Math.hypot(a.x1 - ea.end.x, a.y1 - ea.end.y) <= 1.2 || Math.hypot(a.x2 - ea.end.x, a.y2 - ea.end.y) <= 1.2;
+        if (endNearStart || endNearEnd) continue;
+        let hitInterior = false;
+        for (const ch of ea.chords) {
+          if (segSegDist(a, ch) <= 0.5) { hitInterior = true; break; }
+        }
+        if (hitInterior) {
+          arcSplitSeen.add(ak);
+          pushQ('arcInteriorSplit', a.net, 'route[' + a.routeIndex + '] (' + a.net + ', 层 ' + a.layer + ') 落入同网已有圆弧 ' + (ea.pid || '') + ' 中段（非弧起终点），LCEDA 保存重开可能拆弧断连；请改接圆弧端点或拆线后再连', { routeIndex: a.routeIndex, arcId: ea.pid || null, layer: a.layer });
+        }
+      }
+    }
+  }
   const qualityByCat = {};
   for (const q of qualityIssues) qualityByCat[q.category] = (qualityByCat[q.category] || 0) + 1;
   const quality = { passed: qualityIssues.length === 0, totalIssues: qualityIssues.length, byCategory: qualityByCat, issues: qualityIssues.slice(0, 40) };
+
+  // v5.9.4：提前统一读取画布禁布区（pcb_PrimitiveProhibitedRegion + pcb_PrimitiveRegion）与显式 args.keepouts，
+  // 同步用于泪滴 No-Fill 避让与干跑/落盘禁布校验。
+  const copperLayerList = copperSet.size ? Array.from(copperSet) : [1, 2];
+  const activeKeepouts = [];
+  if (Array.isArray(A.keepouts)) {
+    for (const nk of routeDrc.normalizeKeepouts(A.keepouts, copperLayerList)) activeKeepouts.push(nk);
+  }
+  const readKeepoutCollection = async (ns, label) => {
+    if (!ns || typeof ns.getAll !== 'function') return;
+    try {
+      const regions = (await ns.getAll()) || [];
+      for (let ri = 0; ri < regions.length; ri += 1) {
+        const reg = regions[ri];
+        try {
+          const layer = num(typeof reg.getState_Layer === 'function' ? reg.getState_Layer() : reg.layer, NaN);
+          let rawPoly = typeof reg.getState_Polygon === 'function' ? reg.getState_Polygon() : (reg.polygon || null);
+          if (!rawPoly && eda.pcb_Primitive && typeof eda.pcb_Primitive.getPrimitivesBBox === 'function') {
+            const rid = typeof reg.getState_PrimitiveId === 'function' ? reg.getState_PrimitiveId() : (reg.primitiveId || null);
+            const b = rid ? await eda.pcb_Primitive.getPrimitivesBBox([rid]).catch(() => null) : null;
+            if (b && [b.minX, b.minY, b.maxX, b.maxY].every(isFinite)) {
+              rawPoly = [[b.minX, b.minY], [b.maxX, b.minY], [b.maxX, b.maxY], [b.minX, b.maxY]];
+            }
+          }
+          const rawRules = typeof reg.getState_RuleTypes === 'function' ? reg.getState_RuleTypes()
+            : (typeof reg.getState_RuleType === 'function' ? reg.getState_RuleType() : (reg.ruleTypes != null ? reg.ruleTypes : reg.ruleType));
+          const ruleTypes = Array.isArray(rawRules) ? rawRules : (typeof rawRules === 'number' ? [rawRules] : null);
+          const name = (typeof reg.getState_RegionName === 'function' ? reg.getState_RegionName()
+            : (typeof reg.getState_Name === 'function' ? reg.getState_Name() : (reg.name || ''))) || (label + '[' + ri + ']');
+          const nk = routeDrc.normalizeKeepout({
+            id: name,
+            layer: isFinite(layer) ? layer : undefined,
+            layers: isFinite(layer) ? [layer] : copperLayerList,
+            polygon: rawPoly,
+            ruleTypes,
+          }, copperLayerList);
+          if (nk) activeKeepouts.push(nk);
+        } catch (e) { W.push('[keepout] 读取' + label + '[' + ri + '] 失败：' + msgOf(e)); }
+      }
+    } catch (e) { W.push('[keepout] 读取 ' + label + ' 失败（禁布区避让 UNMEASURED）：' + msgOf(e)); }
+  };
+  await readKeepoutCollection(eda.pcb_PrimitiveProhibitedRegion, 'ProhibitedRegion');
+  await readKeepoutCollection(eda.pcb_PrimitiveRegion, 'Region');
 
   // ---------- v5.8 P1-3：可选原生梯形泪滴（默认关闭，关闭时不增加读写或结果字段） ----------
   const teardropsEnabled = A.teardrops === true;
@@ -1226,6 +1408,12 @@ try {
         const gap = polyPolyDist(pts, cp.points);
         if (gap <= 0.05 || gap < tdClearance - 0.05) return '泪滴溢出到异网铜皮 ' + cp.source + '（gap=' + round(gap, 2) + 'mil）';
       }
+      for (const nk of activeKeepouts) {
+        if (!routeDrc.keepoutAppliesTo(nk, 'fill', td.layer)) continue;
+        const kPts = nk.points.map((p) => ({ x: p[0], y: p[1] }));
+        const hit = pts.some((p) => routeDrc.pointInPolygon(p.x, p.y, nk.points)) || polyPolyDist(pts, kPts) <= 0.05;
+        if (hit) return '泪滴落入禁止填充/禁铺铜区域 ' + nk.id;
+      }
       return null;
     };
     const addTeardrop = (kind, r, endpoint, adjacent, node, sourcePad) => {
@@ -1288,35 +1476,6 @@ try {
       }
     }
     teardropTargets.lines = batchSegs.map((s) => Object.assign({}, s));
-  }
-
-  // v5.9 阶段 3：统一读取画布禁布多边形（pcb_PrimitiveProhibitedRegion）+ 显式 args.keepouts，供 dryRun 与求解器同口径校验
-  const copperLayerList = copperSet.size ? Array.from(copperSet) : [1, 2];
-  const activeKeepouts = [];
-  if (Array.isArray(A.keepouts)) {
-    for (const nk of routeDrc.normalizeKeepouts(A.keepouts, copperLayerList)) activeKeepouts.push(nk);
-  }
-  if (eda.pcb_PrimitiveProhibitedRegion && typeof eda.pcb_PrimitiveProhibitedRegion.getAll === 'function') {
-    try {
-      const regions = (await eda.pcb_PrimitiveProhibitedRegion.getAll()) || [];
-      for (let ri = 0; ri < regions.length; ri += 1) {
-        const reg = regions[ri];
-        try {
-          const layer = num(reg.getState_Layer && reg.getState_Layer(), NaN);
-          const rawPoly = typeof reg.getState_Polygon === 'function' ? reg.getState_Polygon() : (reg.polygon || null);
-          const ruleTypes = typeof reg.getState_RuleTypes === 'function' ? reg.getState_RuleTypes() : (Array.isArray(reg.ruleTypes) ? reg.ruleTypes : null);
-          const name = (typeof reg.getState_Name === 'function' ? reg.getState_Name() : (reg.name || '')) || ('ProhibitedRegion[' + ri + ']');
-          const nk = routeDrc.normalizeKeepout({
-            id: name,
-            layer: isFinite(layer) ? layer : undefined,
-            layers: isFinite(layer) ? [layer] : copperLayerList,
-            polygon: rawPoly,
-            ruleTypes,
-          }, copperLayerList);
-          if (nk) activeKeepouts.push(nk);
-        } catch (e) { W.push('[keepout] 读取禁布区[' + ri + '] 失败：' + msgOf(e)); }
-      }
-    } catch (e) { W.push('[keepout] 读取 pcb_PrimitiveProhibitedRegion 失败（禁布区避让 UNMEASURED）：' + msgOf(e)); }
   }
 
   // ---------- v5.3 P0-1：异网间距与短路硬校验（线-线 / 线-焊盘 / 线-过孔 / 过孔-铜 / 孔-孔 / 禁布区） ----------
@@ -1617,9 +1776,22 @@ try {
   // ---------- 落线/实心铜皮：只调用显式图元创建 API，绝不调用自动布线 ----------
   const viaType = num(A.viaType, 0);
   let groupId = null, saved = null;
-  let createdLines = 0, createdVias = 0, createdFills = 0, createdTeardrops = 0, deletedLines = 0, deletedVias = 0;
-  const lineIds = [], viaIds = [], fillIds = [], lineOwners = [], viaOwners = [];
-  try { const g = await eda.pcb_Document.beginCommandGroup('pcb_route_manual'); groupId = g && g.groupId; } catch (e) { W.push('beginCommandGroup 失败（继续逐段创建，失败可能不能整体回滚）：' + msgOf(e)); }
+  let createdLines = 0, createdArcs = 0, createdVias = 0, createdFills = 0, createdTeardrops = 0, deletedLines = 0, deletedVias = 0;
+  const lineIds = [], arcIds = [], viaIds = [], fillIds = [], lineOwners = [], viaOwners = [];
+  // v6.0 僵尸命令组硬守卫：beginCommandGroup 若报 CONFLICT（已有未提交命令组），立即零写入拦截，绝不吞警告继续画！
+  if (cmdGuard && typeof cmdGuard.beginGuardedCommandGroup === 'function') {
+    const cg = await cmdGuard.beginGuardedCommandGroup(eda, 'pcb_route_manual', { warnings: W, recoverCommandGroup: A.recoverCommandGroup });
+    if (!cg.ok) {
+      return fail(cg.code || 'COMMAND_GROUP_CONFLICT', cg.message, await snapshot(), {
+        dryRun: false, writePerformed: false, leakedGroupId: cg.leakedGroupId || null,
+        applied: { lines: 0, arcs: 0, vias: 0, fills: 0 },
+        outcome: 'failure', retryAllowed: false, nextAction: 'COMMIT_OR_ROLLBACK_COMMAND_GROUP',
+      });
+    }
+    groupId = cg.groupId;
+  } else {
+    try { const g = await eda.pcb_Document.beginCommandGroup('pcb_route_manual'); groupId = (typeof g === 'string' ? g : (g && g.groupId)) || null; } catch (e) { W.push('beginCommandGroup 失败（继续逐段创建，失败可能不能整体回滚）：' + msgOf(e)); }
+  }
   try {
     if (clearExisting && clearLineIds.length && eda.pcb_PrimitiveLine && typeof eda.pcb_PrimitiveLine.delete === 'function') {
       await eda.pcb_PrimitiveLine.delete(clearLineIds);
@@ -1629,7 +1801,6 @@ try {
       await eda.pcb_PrimitiveVia.delete(clearViaIds);
       deletedVias = clearViaIds.length;
     }
-    let createdArcs = 0;
     const canCreateArc = !!(eda.pcb_PrimitiveArc && typeof eda.pcb_PrimitiveArc.create === 'function');
     for (const r of routes) {
       if (Array.isArray(r.primitives) && r.primitives.length && !Array.isArray(r._emitSegs)) {
@@ -1649,6 +1820,8 @@ try {
               const created = await eda.pcb_PrimitiveArc.create(r.net, r.layer, pr.start[0], pr.start[1], pr.end[0], pr.end[1], pr.arcAngleDeg, r.widthMil);
               if (!created) throw new Error('pcb_PrimitiveArc.create 返回空（net=' + r.net + ', layer=' + r.layer + '）');
               createdArcs += 1;
+              const primitiveId = created.getState_PrimitiveId ? created.getState_PrimitiveId() : null;
+              if (arcIds.length < 2000) arcIds.push(primitiveId);
               routeSegmentIndex += 1;
             }
           }
@@ -1711,9 +1884,28 @@ try {
       }
       createdTeardrops = pendingIds.length;
     }
-    if (groupId) { try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (e) { W.push('commitCommandGroup: ' + msgOf(e)); } }
+    if (groupId) {
+      if (cmdGuard && typeof cmdGuard.commitGuardedCommandGroup === 'function') {
+        const cm = await cmdGuard.commitGuardedCommandGroup(eda, groupId);
+        if (!cm.ok) {
+          const adjudicated = resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' });
+          return fail(cm.code || 'COMMAND_GROUP_COMMIT_FAILED', cm.message, await snapshot(), {
+            createdLines, createdArcs, createdVias, createdFills, createdTeardrops, groupId,
+            outcome: adjudicated.outcome, retryAllowed: false, nextAction: 'COMMIT_OR_ROLLBACK_COMMAND_GROUP',
+          });
+        }
+      } else {
+        try { await eda.pcb_Document.commitCommandGroup(groupId); } catch (e) { W.push('commitCommandGroup: ' + msgOf(e)); }
+      }
+    }
   } catch (e) {
-    if (groupId) { try { await eda.pcb_Document.rollbackCommandGroup(groupId); W.push('落线失败，已回滚命令组'); } catch (e2) { W.push('rollbackCommandGroup: ' + msgOf(e2)); } }
+    if (groupId) {
+      if (cmdGuard && typeof cmdGuard.rollbackGuardedCommandGroup === 'function') {
+        await cmdGuard.rollbackGuardedCommandGroup(eda, groupId, { warnings: W });
+      } else {
+        try { await eda.pcb_Document.rollbackCommandGroup(groupId); W.push('落线失败，已回滚命令组'); } catch (e2) { W.push('rollbackCommandGroup: ' + msgOf(e2)); }
+      }
+    }
     const adjudicated = resolveMutationOutcome({ writeAttempted: true, readbackStatus: 'UNMEASURED' });
     return fail('CREATE_FAILED', '创建手工走线/实心铜皮失败：' + msgOf(e) + '；变更结果 unknown，禁止盲目重试，先只读回读已创建图元', await snapshot(), { createdLines, createdVias, createdFills, deletedLines, deletedVias, outcome: adjudicated.outcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction });
   }
@@ -1789,7 +1981,7 @@ try {
   return ok(await snapshot(), Object.assign({
     pcb: { board: board.name, uuid: pcbUuid }, dryRun: false, viaType,
     outcome: mutationOutcome, retryAllowed: adjudicated.retryAllowed, nextAction: adjudicated.nextAction,
-    applied: Object.assign({ lines: createdLines, vias: createdVias, viasRefreshed, fills: createdFills, lineIds, viaIds, fillIds, lineOwners, viaOwners }, teardropsEnabled ? { teardrops: createdTeardrops } : {}),
+    applied: Object.assign({ lines: createdLines, arcs: createdArcs, vias: createdVias, viasRefreshed, fills: createdFills, lineIds, arcIds, viaIds, fillIds, lineOwners, viaOwners }, teardropsEnabled ? { teardrops: createdTeardrops } : {}),
     cleared: { enabled: clearExisting, nets: Array.from(clearNetSet), lines: deletedLines, vias: deletedVias },
     saved,
     rules, clearance, engineeringClearance, drcAlignment, dryRunGate, officialDrc, releaseGate, quality, geometry: normalized,
