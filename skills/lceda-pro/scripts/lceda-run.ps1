@@ -24,6 +24,7 @@ param(
   [switch]$Summary,
   [switch]$Headless,
   [switch]$KeepSession,
+  [switch]$AutoSession,
   [switch]$NoProfile,
   [switch]$Raw
 )
@@ -182,8 +183,35 @@ function Find-RecentCliSession([string]$pathLike) {
   return $null
 }
 
+function Find-AliveAnySession([string]$pathLike) {
+  $r = Invoke-LcedaCli -CommandLine 'session list' -WaitSeconds 30
+  if (-not $r.Raw) { return $null }
+  try { $j = $r.Raw | ConvertFrom-Json } catch { return $null }
+  $list = @($j.value) | Where-Object { $_ -and $_.status -eq 'alive' }
+  if (-not $list) { return $null }
+  if ($pathLike) {
+    $norm = ($pathLike -replace '\\', '/')
+    $hit = $list | Where-Object { $_.path -and (($_.path -replace '\\', '/') -eq $norm) } | Select-Object -Last 1
+    if ($hit) { return $hit }
+  }
+  $withProj = $list | Where-Object { $_.path -or $_.origin -eq 'user' -or $_.headless -ne $true } | Select-Object -Last 1
+  if ($withProj) { return $withProj }
+  return ($list | Select-Object -Last 1)
+}
+
 # ---- 1) 会话 ----
 $sessionId = $Session
+if (-not $sessionId -and ($AutoSession -or (-not $Project -and -not $Headless))) {
+  $existingSess = Find-AliveAnySession $Project
+  if ($existingSess -and $existingSess.sessionId) {
+    if ($AutoSession) {
+      $sessionId = $existingSess.sessionId
+      Write-Host "[lceda] -AutoSession 已自动复用活动会话 $sessionId" -ForegroundColor DarkGray
+    } elseif (-not $Project) {
+      Write-Host "[lceda] 提示：检测到已有活动会话 $($existingSess.sessionId)（建议传 -Session $($existingSess.sessionId) -KeepSession 或加 -AutoSession 复用，避免多开空白窗口）" -ForegroundColor Yellow
+    }
+  }
+}
 if (-not $sessionId) {
   # 背景节流会让画布不渲染（黑画布/无订阅），显式关闭
   $openCmd = 'open --disable-renderer-backgrounding --disable-backgrounding-occluded-windows --disable-background-timer-throttling'
@@ -225,7 +253,7 @@ Write-Host "[lceda] session = $sessionId" -ForegroundColor DarkGray
 # ---- 2) invoke ----
 $scriptPath = Join-Path $PSScriptRoot ("js\" + $Tool + ".js")
 if (-not (Test-Path $scriptPath)) {
-  Write-Output (@{ ok = $false; error = @{ code = 'UNKNOWN_TOOL'; message = "找不到工具脚本: $scriptPath（可用: create_project/add_component/wire_schematic/sch_probe_parts/sch_from_spec/sync_to_pcb/run_drc/export_gerber/export_bom/export_pnp/pcb_inspect/pcb_place/pcb_route_plan/pcb_route_solve/pcb_rules/pcb_diffpair/pcb_route/pcb_pour/pcb_stitch/pcb_review/pcb_calc/highspeed_check/inspect_to_inventory）" } } | ConvertTo-Json -Depth 6 -Compress)
+  Write-Output (@{ ok = $false; error = @{ code = 'UNKNOWN_TOOL'; message = "找不到工具脚本: $scriptPath（可用: create_project/add_component/wire_schematic/sch_probe_parts/sch_from_spec/sync_to_pcb/run_drc/export_gerber/export_bom/export_pnp/export_netlist/export_step/export_pdf/export_project/export_board_image/pcb_inspect/pcb_board_setup/pcb_place/pcb_route_plan/pcb_route_solve/pcb_river_route/pcb_rules/pcb_diffpair/pcb_route/pcb_fanout/pcb_teardrop/pcb_tidy_silk/pcb_pour/pcb_stitch/pcb_review/pcb_reload_check/pcb_calc/highspeed_check/inspect_to_inventory）" } } | ConvertTo-Json -Depth 6 -Compress)
   exit 2
 }
 $argsJson = $ArgsJson
@@ -240,7 +268,7 @@ if ([string]::IsNullOrWhiteSpace($argsJson)) { $argsJson = '{}' }
 
 # ---- 2.1) 调教档注入 ----------------------------------------------------
 # 支持 args.profile 的工具；其它工具不自动注入（显式 -ProfileFile 仍会注入）。
-$profileTools = @('sch_from_spec', 'pcb_place', 'pcb_route_plan', 'pcb_rules', 'pcb_diffpair', 'pcb_route', 'pcb_pour', 'pcb_stitch', 'pcb_review')
+$profileTools = @('sch_from_spec', 'pcb_place', 'pcb_route_plan', 'pcb_rules', 'pcb_diffpair', 'pcb_route', 'pcb_fanout', 'pcb_teardrop', 'pcb_tidy_silk', 'pcb_pour', 'pcb_stitch', 'pcb_review')
 try {
   $argsObj = $argsJson | ConvertFrom-Json
   if ($argsObj -isnot [System.Management.Automation.PSCustomObject]) { throw '顶层必须是 JSON 对象' }
@@ -305,6 +333,7 @@ $ReviewChecksV58LibPath = Join-Path $PSScriptRoot 'lib\review_checks_v58.js'
 $SchMultipageLibPath = Join-Path $PSScriptRoot 'lib\sch_multipage.js'
 $SchContractLibPath = Join-Path $PSScriptRoot 'lib\sch_contract.js'
 $SchGeometryCheckLibPath = Join-Path $PSScriptRoot 'lib\sch_geometry_check.js'
+$CommandGroupGuardLibPath = Join-Path $PSScriptRoot 'lib\command_group_guard.js'
 $origBody = [IO.File]::ReadAllText($scriptPath, [Text.Encoding]::UTF8)
 $needsPadGeom = ($origBody -match 'pad_geometry\.js') -and (Test-Path -LiteralPath $padGeomLibPath)
 $needsRouteDrc = ($origBody -match 'route_drc\.js') -and (Test-Path -LiteralPath $routeDrcLibPath)
@@ -315,7 +344,8 @@ $needsReviewChecksV58 = ($origBody -match 'review_checks_v58\.js') -and (Test-Pa
 $needsSchMultipage = ($origBody -match 'sch_multipage\.js') -and (Test-Path -LiteralPath $SchMultipageLibPath)
 $needsSchContract = ($origBody -match 'sch_contract\.js') -and (Test-Path -LiteralPath $SchContractLibPath)
 $needsSchGeometryCheck = ($origBody -match 'sch_geometry_check\.js') -and (Test-Path -LiteralPath $SchGeometryCheckLibPath)
-$needsAnyLib = $needsPadGeom -or $needsRouteDrc -or $needsGndIsland -or $needsEvidenceStatus -or $needsMutationOutcome -or $needsReviewChecksV58 -or $needsSchMultipage -or $needsSchContract -or $needsSchGeometryCheck
+$needsCommandGroupGuard = ($origBody -match 'command_group_guard\.js') -and (Test-Path -LiteralPath $CommandGroupGuardLibPath)
+$needsAnyLib = $needsPadGeom -or $needsRouteDrc -or $needsGndIsland -or $needsEvidenceStatus -or $needsMutationOutcome -or $needsReviewChecksV58 -or $needsSchMultipage -or $needsSchContract -or $needsSchGeometryCheck -or $needsCommandGroupGuard
 if ($argsJson.Length -gt 10000 -or $needsAnyLib) {
   $wrapId = [guid]::NewGuid().ToString('N').Substring(0, 10)
   $wrapperPath = Join-Path $env:TEMP "lceda_wrap_${Tool}_$wrapId.js"
@@ -356,8 +386,12 @@ if ($argsJson.Length -gt 10000 -or $needsAnyLib) {
     $libSrc = [IO.File]::ReadAllText($SchGeometryCheckLibPath, [Text.Encoding]::UTF8)
     $libPreamble += "const __LCEDA_SCH_GEOMETRY_CHECK_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
   }
+  if ($needsCommandGroupGuard) {
+    $libSrc = [IO.File]::ReadAllText($CommandGroupGuardLibPath, [Text.Encoding]::UTF8)
+    $libPreamble += "const __LCEDA_COMMAND_GROUP_GUARD_MOD__ = (() => { const module = { exports: {} }; const exports = module.exports;`n" + $libSrc + "`nreturn module.exports; })();`n"
+  }
   if ($needsAnyLib) {
-    $libPreamble += "const require = (id) => { if (String(id).indexOf('pad_geometry') >= 0) return __LCEDA_PAD_GEOM_MOD__; if (String(id).indexOf('route_drc') >= 0) return __LCEDA_ROUTE_DRC_MOD__; if (String(id).indexOf('gnd_island') >= 0) return __LCEDA_GND_ISLAND_MOD__; if (String(id).indexOf('evidence_status') >= 0) return __LCEDA_EVIDENCE_STATUS_MOD__; if (String(id).indexOf('mutation_outcome') >= 0) return __LCEDA_MUTATION_OUTCOME_MOD__; if (String(id).indexOf('review_checks_v58') >= 0) return __LCEDA_REVIEW_CHECKS_V58_MOD__; if (String(id).indexOf('sch_multipage') >= 0) return __LCEDA_SCH_MULTIPAGE_MOD__; if (String(id).indexOf('sch_contract') >= 0) return __LCEDA_SCH_CONTRACT_MOD__; if (String(id).indexOf('sch_geometry_check') >= 0) return __LCEDA_SCH_GEOMETRY_CHECK_MOD__; throw new Error('Unsupported require in invoke runtime: ' + id); };`n"
+    $libPreamble += "const require = (id) => { if (String(id).indexOf('pad_geometry') >= 0) return __LCEDA_PAD_GEOM_MOD__; if (String(id).indexOf('route_drc') >= 0) return __LCEDA_ROUTE_DRC_MOD__; if (String(id).indexOf('gnd_island') >= 0) return __LCEDA_GND_ISLAND_MOD__; if (String(id).indexOf('evidence_status') >= 0) return __LCEDA_EVIDENCE_STATUS_MOD__; if (String(id).indexOf('mutation_outcome') >= 0) return __LCEDA_MUTATION_OUTCOME_MOD__; if (String(id).indexOf('review_checks_v58') >= 0) return __LCEDA_REVIEW_CHECKS_V58_MOD__; if (String(id).indexOf('sch_multipage') >= 0) return __LCEDA_SCH_MULTIPAGE_MOD__; if (String(id).indexOf('sch_contract') >= 0) return __LCEDA_SCH_CONTRACT_MOD__; if (String(id).indexOf('sch_geometry_check') >= 0) return __LCEDA_SCH_GEOMETRY_CHECK_MOD__; if (String(id).indexOf('command_group_guard') >= 0) return __LCEDA_COMMAND_GROUP_GUARD_MOD__; throw new Error('Unsupported require in invoke runtime: ' + id); };`n"
   }
   if ($argsJson.Length -gt 10000) {
     $wrapSrc = "const __LCEDA_WRAP_ARGS__ = " + $argsJson + ";`nreturn await (async (__CLI__) => {`n" + $libPreamble + $origBody + "`n})({ args: __LCEDA_WRAP_ARGS__ });`n"
