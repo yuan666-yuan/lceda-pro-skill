@@ -1,6 +1,6 @@
 {
   "name": "dsh-lceda-pro-skill",
-  "version": "6.0.0",
+  "version": "6.0.1",
   "description": "LCEDA Pro PCB and schematic automation skill via the official CLI, with placement, deterministic routing, high-speed checks and board review.",
   "type": "module",
   "main": "index.js",
@@ -19,6 +19,9 @@
     "dsh": ">=0.1.0"
   },
   "author": "yuan666-yuan",
+  "repository": {"type": "git", "url": "git+https://github.com/yuan666-yuan/lceda-pro-skill.git"},
+  "homepage": "https://github.com/yuan666-yuan/lceda-pro-skill#readme",
+  "bugs": {"url": "https://github.com/yuan666-yuan/lceda-pro-skill/issues"},
   "keywords": [
     "agent-skill",
     "easyeda",
